@@ -1,0 +1,517 @@
+"""A box on a table in 3D, moved by point fingers, with quasi-static force balance.
+
+The world frame W has x and y horizontal and z up, and the table top is the plane z = 0. The object
+frame B has its origin at the box's center of mass and its axes along the box's edges. The box has
+half extents h = (h₀, h₁, h₂) and corners c = (±h₀, ±h₁, ±h₂) in B. Face 2a has the outward normal
++e_a and face 2a + 1 the outward normal −e_a, for a = 0, 1, 2. The pose is (p, R) with p ∈ R³ and
+R ∈ R³ˣ³ as 9 variables, so corner c is at p + R c, which is linear in (p, R).
+
+Rotations. R is in SO(3), with the quadratic equalities
+
+    RᵀR = I,  RRᵀ = I,  rᵢ × rⱼ = r_k
+
+where r₀, r₁, r₂ are the rows of R and (i, j, k) runs over the cyclic permutations of (0, 1, 2).
+The row cross products imply det R = 1, and RRᵀ = I follows from RᵀR = I.
+
+NOTE: RRᵀ = I is redundant in the nonconvex program but tightens the semidefinite relaxation.
+
+Object states. The corners on the table are the corners that lie on every face of a set of faces:
+one face when the box is flat on it, two adjacent faces when it pivots on their shared edge. The
+contacts stick: a corner on the table is at height 0 and keeps its x and y. Every corner stays at
+or above height 0.
+
+Table forces. Each corner on the table gets a force λ = (λ_x, λ_y, λ_z) in W, in the friction
+pyramid
+
+    λ_z ≥ 0,   |λ_x| ≤ μ_T λ_z,   |λ_y| ≤ μ_T λ_z
+
+where μ_T is the friction coefficient of the table, and each component of λ is bounded by
+TABLE_FORCE_COMPONENT_BOUND in absolute value.
+
+Force balance. With F and τ the summed force and torque of the fingers on the box, in B,
+
+    F + Rᵀ(Σ_c λ_c + m g) = 0
+    τ + Σ_c c × (Rᵀ λ_c) = 0
+
+where λ_c are the forces at the corners on the table and m g = (0, 0, −m g₀) the weight, which acts
+at the origin of B. Every product is of two of the box's variables, and F and τ enter linearly.
+
+Fingers. A finger is a sphere of radius r with center x in B. It is in contact with face i, or free
+beyond face i, where nᵢ is the face's outward normal and the face lies in the plane nᵢᵀy = dᵢ. In
+contact, the finger sticks: x is fixed over the segment, with nᵢᵀx = dᵢ + r and x within the face
+along the face's two tangents t. Its force f in B lies in the friction pyramid of the face,
+
+    −nᵢᵀf ≥ 0,   |tᵀf| ≤ μ_F (−nᵢᵀf)   for both tangents t
+
+and it adds (x − r nᵢ) × f to τ. Free, nᵢᵀx ≥ dᵢ + r. A finger at w = p + R x in W stays above the
+table top, w_z ≥ r, which is bilinear in R and x.
+
+The box's position p and the position x of a free finger are bounded by the workspace half
+width in each coordinate.
+
+A trajectory has segments of n knot points, and consecutive segments share their boundary instant.
+Forces act at the first n − 1 knot points of a segment.
+"""
+
+import itertools
+import time
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import numpy as np
+import numpy.typing as npt
+from pydrake.solvers import (
+    MakeSemidefiniteRelaxation,
+    MathematicalProgram,
+    MathematicalProgramResult,
+    MosekSolver,
+    SemidefiniteRelaxationOptions,
+    SnoptSolver,
+    SolverOptions,
+)
+from pydrake.symbolic import Variable, Variables
+
+from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
+    make_relaxation as make_equality_coordinate_relaxation,
+)
+from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
+from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    TABLE_FORCE_COMPONENT_BOUND,
+    RelaxationMethod,
+    RestrictionSolution,
+    SnoptSolution,
+)
+
+# The corners (±1, ±1, ±1), to be scaled by the half extents.
+CORNER_SIGNS = np.array(list(itertools.product([1.0, -1.0], repeat=3)))
+
+
+@dataclass(frozen=True)
+class SpatialManipulationProblem:
+    """A box on a table in 3D, with fingers and quasi-static balance.
+
+    Forces are in newtons. Positions are bounded by workspace_half_width in each coordinate. The cost
+    weights multiply the squared terms of the cost between consecutive knot points: the box's
+    displacement, ½‖ΔR‖²_F (which is ‖Δ(cos θ, sin θ)‖² for a rotation about one axis), each
+    finger's displacement in B, and the finger and table forces.
+    """
+
+    half_extents: npt.NDArray[np.float64]
+    mass: float
+    gravity: float
+    table_friction_coeff: float
+    num_fingers: int
+    finger_radius: float
+    finger_object_friction_coeff: float
+    workspace_half_width: float
+    object_displacement_weight: float
+    rotation_change_weight: float
+    finger_displacement_weight: float
+    force_weight: float
+    table_force_weight: float
+
+    @property
+    def corners(self) -> npt.NDArray[np.float64]:
+        """Returns the 8 corners in B, one per row."""
+        return CORNER_SIGNS * self.half_extents
+
+    def face(self, i: int) -> tuple[npt.NDArray[np.float64], float, list[npt.NDArray[np.float64]]]:
+        """Returns (nᵢ, dᵢ, tangents) of face i: its outward normal, its plane nᵢᵀy = dᵢ, and the
+        unit vectors along its two edges."""
+        axis, sign = i // 2, 1.0 - 2.0 * (i % 2)
+        normal = sign * np.eye(3)[axis]
+        tangents = [np.eye(3)[a] for a in range(3) if a != axis]
+        return normal, float(self.half_extents[axis]), tangents
+
+    def corners_on_faces(self, faces: tuple[int, ...]) -> list[int]:
+        """Returns the indices of the corners that lie on every face in faces."""
+        return [
+            c
+            for c, corner in enumerate(self.corners)
+            if all(np.isclose(self.face(i)[0] @ corner, self.face(i)[1]) for i in faces)
+        ]
+
+
+class ObjectState(NamedTuple):
+    """The box rests on the table with the corners that lie on every face in faces: one face when
+    flat on it, two adjacent faces when pivoting on their shared edge. The contacts stick."""
+
+    faces: tuple[int, ...]
+
+    def name(self) -> str:
+        kind = {1: "flat", 2: "pivot"}[len(self.faces)]
+        return f"{kind}_{'_'.join(str(i) for i in self.faces)}"
+
+
+class ObjectSegmentVariables(NamedTuple):
+    """The box's variables at the n knot points of a segment.
+
+    poses has rows (p, R) with R flattened row by row. table_forces[k, c] is the force of corner c in
+    W, or 0 when the corner is not on the table or k = n − 1. finger_forces and finger_torques hold F
+    and τ in B, or 0 at k = n − 1.
+    """
+
+    poses: npt.NDArray[np.object_]
+    table_forces: npt.NDArray[np.object_]
+    finger_forces: npt.NDArray[np.object_]
+    finger_torques: npt.NDArray[np.object_]
+
+
+def pose_values(p: npt.NDArray[np.float64], R: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Returns (p, R) with R flattened row by row."""
+    return np.concatenate([p, R.flatten()])
+
+
+def knot_point_values(
+    pose: npt.NDArray[np.float64],
+    finger_positions: npt.NDArray[np.float64],
+    finger_forces: npt.NDArray[np.float64],
+    table_forces: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    """Returns (p, R, x₀, …, f₀, …, λ₀, …, λ₇), with R flattened row by row and one λ per corner, 0
+    when the corner is not on the table."""
+    return np.concatenate([pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten()])
+
+
+def distance_to_rotation(R: npt.NDArray[np.float64]) -> float:
+    """Returns ‖R − Q‖_F for Q the rotation nearest to R in the Frobenius norm.
+
+    With R = U Σ Vᵀ, Q = U diag(1, 1, det(U Vᵀ)) Vᵀ.
+    """
+    U, _, Vt = np.linalg.svd(R)
+    Q = U @ np.diag([1.0, 1.0, np.linalg.det(U @ Vt)]) @ Vt
+    return float(np.linalg.norm(R - Q))
+
+
+def add_object_segment_variables(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, n: int
+) -> ObjectSegmentVariables:
+    """Returns new variables for the box over a segment of n knot points, with F and τ."""
+    table_forces = np.zeros((n, len(problem.corners), 3), dtype=object)
+    for k in range(n - 1):
+        for c in problem.corners_on_faces(state.faces):
+            table_forces[k, c] = prog.NewContinuousVariables(3, f"lambda_{k}_{c}")
+    return ObjectSegmentVariables(
+        poses=prog.NewContinuousVariables(n, 12, "pose"),
+        table_forces=table_forces,
+        finger_forces=np.vstack([prog.NewContinuousVariables(n - 1, 3, "F"), np.zeros((1, 3))]),
+        finger_torques=np.vstack([prog.NewContinuousVariables(n - 1, 3, "tau"), np.zeros((1, 3))]),
+    )
+
+
+def add_rotation_constraints(prog: MathematicalProgram, R: npt.NDArray[np.object_]) -> None:
+    """Adds RᵀR = I, RRᵀ = I and rᵢ × rⱼ = r_k on R, for its rows r₀, r₁, r₂ and every cyclic
+    permutation (i, j, k) of (0, 1, 2), and −1 ≤ R ≤ 1 entrywise."""
+    prog.AddBoundingBoxConstraint(-1, 1, R.flatten())
+    for product in [R.T @ R, R @ R.T]:
+        for i, j in zip(*np.triu_indices(3)):
+            prog.AddConstraint(product[i, j] == float(i == j))
+    for i, j, k in [(0, 1, 2), (1, 2, 0), (2, 0, 1)]:
+        for row in _cross(R[i], R[j]) - R[k]:
+            prog.AddConstraint(row == 0)
+
+
+def add_object_segment_constraints(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    variables: ObjectSegmentVariables,
+) -> None:
+    """Adds the box's constraints and cost of the state, with F and τ as given in variables."""
+    n = len(variables.poses)
+    on_table = problem.corners_on_faces(state.faces)
+    weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
+    for k, pose in enumerate(variables.poses):
+        p, R = pose[:3], pose[3:].reshape(3, 3)
+        add_rotation_constraints(prog, R)
+        prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, p)
+        for c, corner in enumerate(problem.corners):
+            height = (p + R @ corner)[2]
+            if c in on_table:
+                prog.AddLinearEqualityConstraint(height == 0)
+            else:
+                prog.AddLinearConstraint(height >= 0)
+        if k == n - 1:
+            continue
+        total_table_force = sum(variables.table_forces[k, c] for c in on_table)
+        for row in variables.finger_forces[k] + R.T @ (total_table_force + weight):
+            prog.AddConstraint(row == 0)
+        table_torque = sum(_cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in on_table)
+        for row in variables.finger_torques[k] + table_torque:
+            prog.AddConstraint(row == 0)
+        for c in on_table:
+            _add_table_force_constraints(prog, problem.table_friction_coeff, variables.table_forces[k, c])
+
+    for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
+        for c in on_table:
+            corner = problem.corners[c]
+            change = _point_in_world(next_pose, corner)[:2] - _point_in_world(pose, corner)[:2]
+            prog.AddLinearEqualityConstraint(change, np.zeros(2))
+        displacement = next_pose[:3] - pose[:3]
+        rotation_change = next_pose[3:] - pose[3:]
+        prog.AddQuadraticCost(
+            problem.object_displacement_weight * (displacement @ displacement)
+            + 0.5 * problem.rotation_change_weight * (rotation_change @ rotation_change),
+            is_convex=True,
+        )
+    table_forces = np.array([f for k in range(n - 1) for c in on_table for f in variables.table_forces[k, c]])
+    prog.AddQuadraticCost(problem.table_force_weight * (table_forces @ table_forces), is_convex=True)
+
+
+def solve_state_sequence_restriction(
+    problem: SpatialManipulationProblem,
+    object_states: list[ObjectState],
+    finger_states: list[tuple[FingerState, ...]],
+    n: int,
+    initial_pose: npt.NDArray[np.float64],
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    relaxation_method: RelaxationMethod,
+    num_mosek_threads: int,
+) -> tuple[RestrictionSolution, MathematicalProgram, MathematicalProgramResult]:
+    """Solves the semidefinite relaxation of the program of solve_state_sequence_with_snopt.
+
+    The relaxation has one moment matrix per segment and pair of consecutive knot points, over all
+    the variables of those knot points, and the products of linear constraints that
+    relaxation_method names. Also returns the relaxation and Mosek's result, from which the second
+    moments can be read.
+    """
+    build_start = time.time()
+    prog, segments, entries = _build_state_sequence_program(
+        problem,
+        object_states,
+        finger_states,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+    )
+
+    def knot_point_variables(
+        obj: ObjectSegmentVariables, xs: npt.NDArray[np.object_], fs: npt.NDArray[np.object_], k: int
+    ) -> list[Variable]:
+        knot_entries = np.concatenate(
+            [
+                knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k]),
+                obj.finger_forces[k],
+                obj.finger_torques[k],
+            ]
+        )
+        return [e for e in knot_entries if isinstance(e, Variable)]
+
+    variable_groups = [
+        Variables(knot_point_variables(obj, xs, fs, k) + knot_point_variables(obj, xs, fs, k + 1))
+        for obj, xs, fs in segments
+        for k in range(n - 1)
+    ]
+    # TODO: share the building and solving of the relaxation with solve_state_sequence_restriction
+    # of vertical_plane_manipulation, once a helper there is public.
+    if relaxation_method == RelaxationMethod.EQUALITY_COORDINATES:
+        relaxation = make_equality_coordinate_relaxation(prog, variable_groups, "pivot")
+    else:
+        relaxation_options = SemidefiniteRelaxationOptions()
+        if relaxation_method == RelaxationMethod.NO_PRODUCTS:
+            relaxation_options.set_to_weakest()
+        relaxation = MakeSemidefiniteRelaxation(prog, variable_groups, relaxation_options)
+    build_wall_time = time.time() - build_start
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    solve_start = time.time()
+    result = MosekSolver().Solve(relaxation, solver_options=options)
+    solve_wall_time = time.time() - solve_start
+    solution = RestrictionSolution(
+        result.get_optimal_cost(),
+        result.is_success(),
+        result.get_solver_details().optimizer_time,
+        build_wall_time,
+        solve_wall_time,
+        [_evaluate(result, knot) for knot in entries],
+    )
+    return solution, relaxation, result
+
+
+def solve_state_sequence_with_snopt(
+    problem: SpatialManipulationProblem,
+    object_states: list[ObjectState],
+    finger_states: list[tuple[FingerState, ...]],
+    n: int,
+    initial_pose: npt.NDArray[np.float64],
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    initial_guess: list[npt.NDArray[np.float64]],
+) -> SnoptSolution:
+    """Solves the nonconvex program of one object state and one state per finger per segment.
+
+    Consecutive segments share the pose and finger positions at their shared instant. The first
+    instant has initial_pose and initial_finger_positions, and the last has target_pose, both
+    ordered as pose_values. initial_guess has one entry per segment and knot point, ordered as
+    knot_point_values.
+    """
+    prog, _, entries = _build_state_sequence_program(
+        problem,
+        object_states,
+        finger_states,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+    )
+    # TODO: share the initial guess and the SNOPT solve with solve_state_sequence_with_snopt of
+    # vertical_plane_manipulation, once a helper there is public.
+    guess = np.zeros(prog.num_vars())
+    for knot_entries, values in zip(entries, initial_guess):
+        for entry, value in zip(knot_entries, values):
+            if isinstance(entry, Variable):
+                guess[prog.FindDecisionVariableIndex(entry)] = value
+    start = time.time()
+    result = SnoptSolver().Solve(prog, guess)
+    wall_time = time.time() - start
+    knot_points = [_evaluate(result, knot) for knot in entries]
+    return SnoptSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
+
+
+def _build_state_sequence_program(
+    problem: SpatialManipulationProblem,
+    object_states: list[ObjectState],
+    finger_states: list[tuple[FingerState, ...]],
+    n: int,
+    initial_pose: npt.NDArray[np.float64],
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+) -> tuple[
+    MathematicalProgram,
+    list[tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]],
+    list[npt.NDArray[np.object_]],
+]:
+    """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
+    ordered as knot_point_values, one per segment and knot point."""
+    prog = MathematicalProgram()
+    segments = [
+        _add_segment(prog, problem, object_state, fingers, n)
+        for object_state, fingers in zip(object_states, finger_states)
+    ]
+    for (obj, xs, _), (next_obj, next_xs, _) in zip(segments[:-1], segments[1:]):
+        prog.AddLinearEqualityConstraint(next_obj.poses[0] - obj.poses[-1], np.zeros(12))
+        for x, next_x in zip(xs, next_xs):
+            prog.AddLinearEqualityConstraint(next_x[0] - x[-1], np.zeros(3))
+    prog.AddLinearEqualityConstraint(segments[0][0].poses[0], initial_pose)
+    for x, initial_x in zip(segments[0][1], initial_finger_positions):
+        prog.AddLinearEqualityConstraint(x[0], initial_x)
+    prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
+    entries = [
+        knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k])
+        for obj, xs, fs in segments
+        for k in range(n)
+    ]
+    return prog, segments, entries
+
+
+def _add_segment(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    object_state: ObjectState,
+    finger_states: tuple[FingerState, ...],
+    n: int,
+) -> tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]:
+    """Adds one segment of the nonconvex program and returns the box's variables and the fingers'
+    positions and forces, indexed [finger, knot point]."""
+    obj = add_object_segment_variables(prog, problem, object_state, n)
+    xs = np.zeros((problem.num_fingers, n, 3), dtype=object)
+    fs = np.zeros((problem.num_fingers, n, 3), dtype=object)
+    torque = np.zeros((n - 1, 3), dtype=object)
+    for j, state in enumerate(finger_states):
+        if state.beyond_table_edge:
+            raise ValueError("The table has no edge, so no finger state can be beyond it.")
+        normal, _, _ = problem.face(state.face_idx)
+        if state.is_contact:
+            x = prog.NewContinuousVariables(3, f"x{j}")
+            _add_contact_position_constraints(prog, problem, x, state.face_idx)
+            for k in range(n):
+                xs[j, k] = x
+            for k in range(n - 1):
+                f = prog.NewContinuousVariables(3, f"f{j}_{k}")
+                _add_contact_force_constraints(prog, problem, f, state.face_idx)
+                fs[j, k] = f
+                torque[k] = torque[k] + _cross(x - problem.finger_radius * normal, f)
+        else:
+            for k in range(n):
+                xs[j, k] = prog.NewContinuousVariables(3, f"x{j}_{k}")
+                _add_free_constraints(prog, problem, xs[j, k], state.face_idx)
+        for k in range(n):
+            finger_height = _point_in_world(obj.poses[k], xs[j, k])[2]
+            prog.AddConstraint(finger_height >= problem.finger_radius)
+        for k in range(n - 1):
+            step = xs[j, k + 1] - xs[j, k]
+            prog.AddQuadraticCost(
+                problem.finger_displacement_weight * (step @ step)
+                + problem.force_weight * (fs[j, k] @ fs[j, k]),
+                is_convex=True,
+            )
+    for k in range(n - 1):
+        total = sum(fs[j, k] for j in range(problem.num_fingers))
+        prog.AddLinearEqualityConstraint(obj.finger_forces[k] - total, np.zeros(3))
+        for row in obj.finger_torques[k] - torque[k]:
+            prog.AddConstraint(row == 0)
+    add_object_segment_constraints(prog, problem, object_state, obj)
+    return obj, xs, fs
+
+
+def _add_contact_position_constraints(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, x: npt.NDArray[np.object_], face_idx: int
+) -> None:
+    """Adds nᵢᵀx = dᵢ + r and |tᵀx| ≤ h_t for both tangents t of face i, with h_t the half extent
+    along t."""
+    normal, offset, tangents = problem.face(face_idx)
+    prog.AddLinearEqualityConstraint(normal @ x, offset + problem.finger_radius)
+    for tangent in tangents:
+        half_extent = tangent @ problem.half_extents
+        prog.AddLinearConstraint(tangent @ x, -half_extent, half_extent)
+
+
+def _add_contact_force_constraints(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, f: npt.NDArray[np.object_], face_idx: int
+) -> None:
+    """Adds −nᵢᵀf ≥ 0 and |tᵀf| ≤ μ_F (−nᵢᵀf) for both tangents t of face i."""
+    normal, _, tangents = problem.face(face_idx)
+    normal_force = -(normal @ f)
+    prog.AddLinearConstraint(normal_force >= 0)
+    for tangent in tangents:
+        tangential_force = tangent @ f
+        prog.AddLinearConstraint(tangential_force <= problem.finger_object_friction_coeff * normal_force)
+        prog.AddLinearConstraint(-problem.finger_object_friction_coeff * normal_force <= tangential_force)
+
+
+def _add_free_constraints(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, x: npt.NDArray[np.object_], face_idx: int
+) -> None:
+    """Adds nᵢᵀx ≥ dᵢ + r and the workspace bounds on x."""
+    normal, offset, _ = problem.face(face_idx)
+    bound = problem.workspace_half_width
+    prog.AddLinearConstraint(normal @ x >= offset + problem.finger_radius)
+    prog.AddBoundingBoxConstraint(-bound, bound, x)
+
+
+def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: npt.NDArray[np.object_]) -> None:
+    """Adds λ_z ≥ 0 and |λ_x|, |λ_y| ≤ μ_T λ_z, with μ_T = mu, and bounds each component."""
+    normal = force[2]
+    prog.AddLinearConstraint(normal >= 0)
+    prog.AddBoundingBoxConstraint(-TABLE_FORCE_COMPONENT_BOUND, TABLE_FORCE_COMPONENT_BOUND, force)
+    for tangential in force[:2]:
+        prog.AddLinearConstraint(tangential <= mu * normal)
+        prog.AddLinearConstraint(-mu * normal <= tangential)
+
+
+def _point_in_world(pose: npt.NDArray[np.object_], point: npt.NDArray) -> npt.NDArray[np.object_]:
+    """Returns p + R y, for a point y in B."""
+    return pose[:3] + pose[3:].reshape(3, 3) @ point
+
+
+# TODO: import _evaluate of vertical_plane_manipulation once it is public.
+def _evaluate(result: MathematicalProgramResult, entries: npt.NDArray[np.object_]) -> npt.NDArray[np.float64]:
+    """Returns the values of entries, each a variable or a constant, in result."""
+    return np.array([result.GetSolution(e) if isinstance(e, Variable) else float(e) for e in entries])
+
+
+def _cross(a: npt.NDArray, b: npt.NDArray) -> npt.NDArray:
+    """Returns a × b, for arrays of expressions, on which np.cross warns."""
+    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])

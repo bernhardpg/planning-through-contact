@@ -1,0 +1,113 @@
+import numpy as np
+import pytest
+from pydrake.solvers import MathematicalProgram
+
+from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
+from planning_through_contact.planning.planar.vertical_plane_manipulation import RelaxationMethod
+from planning_through_contact.planning.spatial.spatial_manipulation import (
+    ObjectState,
+    SpatialManipulationProblem,
+    add_rotation_constraints,
+    distance_to_rotation,
+    pose_values,
+    solve_state_sequence_restriction,
+    solve_state_sequence_with_snopt,
+)
+
+PROBLEM = SpatialManipulationProblem(
+    half_extents=np.array([0.05, 0.05, 0.05]),
+    mass=0.1,
+    gravity=9.81,
+    table_friction_coeff=0.5,
+    num_fingers=1,
+    finger_radius=0.015,
+    finger_object_friction_coeff=0.5,
+    workspace_half_width=0.5,
+    object_displacement_weight=100.0,
+    rotation_change_weight=100.0,
+    finger_displacement_weight=10.0,
+    force_weight=1.0,
+    table_force_weight=0.1,
+)
+REFLECTION = np.diag([1.0, 1.0, -1.0])
+
+
+def test_corners_on_faces() -> None:
+    """A face of a box holds 4 corners and the edge of two adjacent faces holds 2, all on those faces."""
+    bottom = PROBLEM.corners_on_faces((5,))
+    edge = PROBLEM.corners_on_faces((0, 5))
+    assert len(bottom) == 4 and len(edge) == 2
+    assert np.allclose(PROBLEM.corners[edge][:, [0, 2]], [0.05, -0.05])
+
+
+def test_distance_to_rotation() -> None:
+    """A rotation has distance 0 to the nearest rotation, and a reflection has distance 2, since
+    the nearest rotation flips the sign of one singular direction."""
+    angle = 0.3
+    rotation = np.array([[np.cos(angle), -np.sin(angle), 0], [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
+    assert distance_to_rotation(rotation) == pytest.approx(0.0, abs=1e-12)
+    assert distance_to_rotation(REFLECTION) == pytest.approx(2.0)
+
+
+def test_rotation_constraints_reject_a_reflection() -> None:
+    """The identity satisfies the rotation constraints, and a reflection, which is orthogonal with
+    determinant −1, does not, so the constraints describe SO(3) and not O(3)."""
+    prog = MathematicalProgram()
+    R = prog.NewContinuousVariables(3, 3, "R")
+    add_rotation_constraints(prog, R)
+    assert prog.CheckSatisfied(prog.GetAllConstraints(), np.eye(3).flatten())
+    assert not prog.CheckSatisfied(prog.GetAllConstraints(), REFLECTION.flatten())
+
+
+def test_finger_beyond_table_edge_raises() -> None:
+    """The table has no edge, so a finger state beyond it is rejected."""
+    pose = pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3))
+    with pytest.raises(ValueError, match="no edge"):
+        solve_state_sequence_with_snopt(
+            PROBLEM,
+            [ObjectState((5,))],
+            [(FingerState(4, False, beyond_table_edge=True),)],
+            3,
+            pose,
+            np.array([[0.0, 0.0, 0.15]]),
+            pose,
+            [],
+        )
+
+
+def test_pivot_relaxation_bounds_snopt_cost() -> None:
+    """On a 90° pivot of the cube about a bottom edge, the relaxation and SNOPT from its first
+    moments both succeed, and SNOPT's rotations lie in SO(3). The relaxation's cost L is a lower
+    bound on the cost of every feasible point, so L ≤ U for SNOPT's cost U."""
+    top_face = 4
+    object_states = [ObjectState((5,)), ObjectState((0, 5)), ObjectState((0,))]
+    finger_states = [(FingerState(top_face, False),), (FingerState(top_face, True),), (FingerState(top_face, True),)]
+    initial_pose = pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3))
+    target_pose = pose_values(
+        np.array([0.1, 0.0, 0.05]), np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    )
+    initial_finger_positions = np.array([[0.0, 0.0, 0.15]])
+    restriction, _, _ = solve_state_sequence_restriction(
+        PROBLEM,
+        object_states,
+        finger_states,
+        3,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        RelaxationMethod.EQUALITY_COORDINATES,
+        1,
+    )
+    rounded = solve_state_sequence_with_snopt(
+        PROBLEM,
+        object_states,
+        finger_states,
+        3,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        restriction.knot_points,
+    )
+    assert restriction.success and rounded.success
+    assert restriction.cost <= rounded.cost + 1e-6
+    assert max(distance_to_rotation(z[3:12].reshape(3, 3)) for z in rounded.knot_points) < 1e-6

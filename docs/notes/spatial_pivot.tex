@@ -1,0 +1,157 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+
+\title{Pivoting a Cube on a Table in 3D with One Finger}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+We extend the model of \texttt{vertical\_plane\_manipulation.tex} to 3D and test whether the
+semidefinite relaxation of a fixed sequence of states stays tight. One point finger pivots a cube
+by $90^\circ$ about a bottom edge. The relaxation of \texttt{equality\_coordinate\_moment\_relaxation}
+gives $L = 63.78$ against SNOPT's $U = 65.30$, a gap of 2.3\,\%, in 0.1\,s of Mosek time. The
+relaxed rotations lie within $3 \times 10^{-10}$ of SO(3), so the gap does not come from the
+rotation. As in 2D, the relaxation spreads the finger's position on the top face in the pivot
+segments. The method does not close this gap. Drake's relaxation
+with all products of linear constraints gives the same bound to three digits, in about 1{,}000\,s
+of Mosek time, roughly $10^4$ times longer.
+
+\section{Model}
+
+\paragraph{Frames and object.} The world frame W has $x$ and $y$ horizontal and $z$ up, and the
+table top is the plane $z = 0$. The object frame B has its origin at the cube's center of mass.
+The cube has half extent $h = 0.05$\,m, mass $m = 0.1$\,kg and corners $c \in \{\pm h\}^3$ in B.
+Its pose is $(p, R)$ with $p \in \mathbb{R}^3$ and $R \in \mathbb{R}^{3 \times 3}$ as 9 variables,
+so corner $c$ is at $p + R c$, which is linear in $(p, R)$.
+
+\paragraph{Rotations.} We constrain $R$ to SO(3) with the quadratic equalities
+\begin{equation}
+  R^T R = I, \quad R R^T = I, \quad r_i \times r_j = r_k
+  \text{ for } (i, j, k) \in \{(0,1,2), (1,2,0), (2,0,1)\}, \label{eq:so3}
+\end{equation}
+where $r_0, r_1, r_2$ are the rows of $R$. The row cross products imply $\det R = 1$, so
+\eqref{eq:so3} excludes reflections. The equalities $R R^T = I$ follow from $R^T R = I$. Every
+entry of $R$ is also bounded by $[-1, 1]$.
+
+\paragraph{Table contacts.} The corners on the table are at height 0 and stick: they keep their
+$x$ and $y$. They are the four corners of the bottom face when the cube is flat, and the two
+corners of the pivot edge when it pivots. Every other corner stays at or above height 0. Each corner
+on the table gets a force $\lambda \in \mathbb{R}^3$ in W in the friction pyramid
+$\lambda_z \ge 0$, $|\lambda_x| \le \mu_T \lambda_z$, $|\lambda_y| \le \mu_T \lambda_z$, with
+$\mu_T = 0.5$. Each component of $\lambda$ is bounded by 20\,N in absolute value, and each
+coordinate of $p$ and of a free finger's position by 0.5\,m.
+
+\paragraph{Force balance.} Let $F$ and $\tau$ be the summed force and torque of the fingers on the
+cube, in B, and $m g = (0, 0, -9.81\,m)$ the weight. At every knot point that carries forces,
+\begin{align}
+  F + R^T \Big( \sum_c \lambda_c + m g \Big) &= 0, \label{eq:force} \\
+  \tau + \sum_c c \times (R^T \lambda_c) &= 0, \label{eq:torque}
+\end{align}
+which are bilinear in $R$ and $\lambda$, as in 2D.
+
+\paragraph{Finger.} The finger is a sphere of radius $r = 0.015$\,m with center $x$ in B. Free
+beyond a face with outward normal $n$ and plane $n^T y = h$, it satisfies $n^T x \ge h + r$. In
+contact, it sticks: $x$ is fixed over a segment, with $n^T x = h + r$ and $|x_t| \le h$ along both
+tangents of the face. Its force $f$ in B lies in the face's friction pyramid,
+$-n^T f \ge 0$ and $|t^T f| \le \mu_F (-n^T f)$ for both tangents $t$, with $\mu_F = 0.5$, and it
+adds $(x - r n) \times f$ to $\tau$. The finger stays above the table, $(p + R x)_z \ge r$, which is
+bilinear in $R$ and $x$.
+
+\paragraph{Cost.} As in 2D, summed over consecutive knot points: $100 \|\Delta p\|^2 + 50 \|\Delta
+R\|_F^2$, $10 \|\Delta x\|^2$, $\|f\|^2$ per finger force and $0.1 \|\lambda\|^2$ per table force.
+For a rotation about one axis, $\frac{1}{2} \|\Delta R\|_F^2 = \|\Delta(\cos\theta, \sin\theta)\|^2$,
+so the rotation term equals the 2D one.
+
+\paragraph{Relaxation.} For a fixed sequence of states the program is a QCQP. Its relaxation has
+one moment matrix per segment and pair of consecutive knot points, as in 2D. We compare Drake's
+\texttt{MakeSemidefiniteRelaxation} with its default options, which add the products of every pair
+of linear constraints in a moment matrix, and the relaxation of
+\texttt{equality\_coordinate\_moment\_relaxation} with products chosen by \texttt{name\_free}.
+SNOPT solves the nonconvex program from the relaxation's first moments as initial guess, which
+gives the upper bound $U$.
+
+\section{The pivot}
+
+The cube starts flat at $p = (0, 0, 0.05)$ with $R = I$. The target is $p = (0.1, 0, 0.05)$ with
+$R$ the rotation by $90^\circ$ about $y$, which takes the top face to $+x$: the cube pivots about
+its bottom edge at $x = 0.05$ and ends on its $+x$ face. There are 5 segments of 3 knot points:
+flat, flat, pivoting on the edge, pivoting on the edge, flat on the $+x$ face. The finger starts at
+$x = (0, 0, 0.15)$ in B, is free above the top face in the first two segments and presses the top
+face in the last three, as in the 2D one-finger pivot.
+
+The finger presses the top face. To tip the cube, the finger's friction pushes the top toward $+x$
+while the finger presses down. Pressing down at a point behind the pivot edge resists the tip, so
+the finger sits as close to the edge as it can: SNOPT puts it at $x = (0.035, 0, 0.065)$, where the
+finger-table constraint at the target pose, $0.05 - x_0 \ge r$, is active. At the first pivot knot
+point it pushes with $f = (0.70, 0, -1.40)$\,N, on the edge of its friction pyramid. Unlike the
+2D box, which is twice as wide as it is tall, the cube can also be pivoted by pushing its $-x$
+face: that sequence is feasible with $\mu_T = 0.5$ too. We did not study it further, but its gap is
+larger: $L = 62.57$ and SNOPT rounds to $U = 79.99$, a gap of 22\,\%.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+  relaxation & $L$ & $U$ & gap & Mosek time \\
+  \hline
+  equality coordinates & 63.775 & 65.302 & 2.34\,\% & 0.09\,s \\
+  all products (Drake) & 63.776 & 65.302 & 2.34\,\% & 1034\,s \\
+\end{tabular}
+\end{center}
+
+Mosek ran on 4 threads, on a machine shared with other runs, so the times are rough. The rounded
+cost is $U = 65.3019$ in both rows.
+
+\paragraph{The rotation stays tight.} The largest distance of a relaxed rotation to SO(3),
+$\|\bar R - Q\|_F$ with $Q$ the rotation nearest to the first moment $\bar R$, is at most
+$3 \times 10^{-10}$ in both rows. So the relaxed rotations are rotations.
+
+\paragraph{Where the gap comes from: the finger position.} The gap of 2.3\,\% has the same cause
+as the gap of the 2D one-finger pivot. The finger-table constraint at the target pose bounds the
+finger's position along the top face, $x_0 \le 0.035$. Each contact segment has its own copy of
+$x$, tied to the next by a linear equality, and the bound reaches only the copy of the last
+segment. In the pivot segments the relaxation spreads $x_0$ over the face, so the torque
+$(x - r n) \times f$ balances the table forces with a smaller finger force. At the first pivot knot point the relaxed finger force is
+$(0.49, 0, -0.98)$\,N against $(0.70, 0, -1.40)$\,N after rounding.
+In the moment matrices of Drake's relaxation, the standard deviation
+$\sqrt{E[y^2] - E[y]^2}$ is at most $7 \times 10^{-5}$ for every entry of $R$ and
+$8 \times 10^{-5}$ for every table force, but up to 0.040 for the finger position in contact, on a
+face of half width 0.05, and up to 0.41\,N for the finger force. The position $p$ and the free
+finger's position also spread, by up to 0.32, but each spreads equally at both knot points of a
+moment matrix, which the constraints and the cost do not see.
+
+\paragraph{Diagnosis with sequence-specific changes (not part of the method).} The two changes
+below use the known state sequence, so they do not carry over to a graph over states, where the
+sequence is unknown. They serve only to confirm where the gap comes from, and neither the model nor
+the script uses them. Adding $x_0 \le 0.035$ to the contact copies of $x$ in the pivot segments,
+which carries the target pose's bound back through the sticking finger contact, gives
+$L = 65.3019$, a gap of 0.0\,\%. The fixed variable substitution of the 2D note, which substitutes
+the variables that the linear equalities of the whole sequence fix, such as the target pose, into
+the quadratic constraints of every segment, also gives a gap of 0.0\,\%, in 0.04\,s of Mosek
+time.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{figures/spatial_pivot.png}
+  \caption{Knot points of the pivot with equality coordinates: the relaxed first moments (top)
+  and SNOPT's rounding (bottom). Black arrows are forces, at 0.05\,m per N.}
+  \label{fig:pivot}
+\end{figure}
+
+\paragraph{Conclusions.} The rotation part of the relaxation stays tight in 3D on this pivot: the
+relaxed rotations are rotations. The gap of 2.3\,\% comes from the spread of the finger position
+across contact segments, as in 2D. The method leaves this gap open. Only changes specific to the
+known sequence close it. The case has one finger, one pivot edge and a fixed sequence. The pivot by a push on the
+side face has a gap of 22\,\% that we have not explained.
+
+\paragraph{Code.} The model is \texttt{planning/spatial/spatial\_manipulation.py}, the figures
+are drawn by \texttt{visualize/spatial\_manipulation.py}, and the script is
+\texttt{scripts/spatial\_manipulation/pivot\_cube.py}, with outputs under
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/pivot\_cube/}. Figure~\ref{fig:pivot} comes from run
+\texttt{2026-12-01\_15-40-08}.
+
+\end{document}
