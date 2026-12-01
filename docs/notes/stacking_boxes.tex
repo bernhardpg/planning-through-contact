@@ -1,0 +1,207 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+
+\title{Stacking Boxes in a Vertical Plane with Fingers}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+We extend the model of one box on a table in a vertical plane
+(\texttt{vertical\_plane\_manipulation.tex}) to several boxes, where a box can rest on the top of
+another. We test the semidefinite relaxation of a fixed sequence of states on two cases. Two
+fingers lift a box and place it on a fixed box, and the relaxation is tight, with a gap of
+0.01~\%. A finger pushes a box with a second box on its top, and the gap is 0.7~\%. That gap comes
+from the lever arm of the upper box's contact forces in the lower box's torque balance: the
+relaxation sees the position of the upper box relative to the lower one only through bilinear
+equalities. With the relative position fixed by linear equalities the gap drops to 0.01~\%.
+
+\section{Model}
+
+\paragraph{Objects.} The world frame W has $x$ horizontal and $z$ up, with the table top at
+$z = 0$. Each object $o$ is a convex polygon with vertices $c$ in its frame $B_o$, whose origin is
+its center of mass. Face $j$ of an object goes from $v_j$ to $v_{j+1}$, with outward unit normal
+$n_j$ and tangent $t_j$. An object is either fixed at a given pose or movable, with pose
+$(p_o, \cos\theta_o, \sin\theta_o)$ and rotation $R_o$. The coordinates in $B_k$ of a point $s$
+in W are $d = R_k^T (s - p_k)$. For a corner $s = p_o + R_o c$ of object $o$, $d$ is quadratic in
+the poses of $o$ and $k$.
+
+\paragraph{Supports.} In each segment a movable object rests on its support: the table, or a face
+$j$ of another object $k$. The object state of the one-box model (flat on a face, pivoting on a
+corner, or not touching, with the contacts sticking or sliding) comes with this support. On
+the table the object has the constraints and forces of the one-box model. On face $j$ of object $k$,
+a corner of $o$ in contact has $n_j^T d = n_j^T v_j$ and $t_j^T v_j \le t_j^T d \le t_j^T v_{j+1}$,
+and a force $\lambda$ in W from $k$ onto $o$. Its normal component $(R_k n_j)^T \lambda$ is
+nonnegative. The force lies in the friction cone of coefficient $\mu_O$ about $R_k n_j$ when
+sticking, and on the cone's edge when sliding. Sticking keeps $t_j^T d$ the same at consecutive knot
+points. When $k$ is fixed, all of these are linear in the pose of $o$.
+
+\paragraph{Separation.} Two convex polygons do not overlap if the corners of one lie on the outer
+side of the line of a face of the other. This is the separating axis theorem with the axis fixed to
+that face's normal, and it is sufficient for no overlap. Each segment names, per movable object,
+the faces of other objects whose lines its corners stay beyond, $n_j^T d \ge n_j^T v_j$. The
+corners not in contact with the support face stay beyond that face's line too. A finger stays beyond the named faces of fixed objects by its radius
+$r$. For a face of a movable object other than the finger's own, the finger's constraint has
+products of three variables, and the model does not allow it. All of these hold at the knot
+points only.
+
+\paragraph{Force balance.} Each movable object has the balance of the one-box model, where the
+summed force $F$ and torque $\tau$ in $B$ cover the fingers and the other objects. A force
+$\lambda$ in W from object $k$ onto corner $c$ of object $o$, at $s = p_o + R_o c$, adds
+$R_o^T \lambda$ to $F_o$ and $c \times (R_o^T \lambda)$ to $\tau_o$. If $k$ is movable, it adds
+$-R_k^T \lambda$ to $F_k$ and $(s - p_k) \times (-\lambda)$ to $\tau_k$. A cross product in the plane
+does not change under rotation, so this is the torque in $B_k$. The lever arm
+$s - p_k = p_o + R_o c - p_k$ holds the poses of both objects, and every term is a product of two
+variables.
+
+\paragraph{Cost.} The cost is that of the one-box model, plus $0.1 \|\lambda\|^2$ for every force
+between two objects, as for every table force.
+
+\section{Cases}
+
+Faces of a box are numbered counterclockwise from the right face: right (0), top (1), left (2) and
+bottom (3). All friction coefficients are 0.5, and the finger radius is 0.015 m.
+
+\paragraph{Placing a box on a fixed box.} Box A ($0.2 \times 0.1$ m) is fixed on the table at
+$x \in [-0.2, 0]$. Box B ($0.1 \times 0.1$ m, 0.1 kg) lies on the table at $x \in [0.05, 0.15]$.
+The sequence has six segments: B flat on the table with the fingers free, then in contact with B's
+left and right faces, B lifted, B moved over A, B flat on A's top, and the fingers released. B
+stays beyond A's right face in the first three segments and beyond A's top in the fourth. The
+fingers stay beyond A's right face while B is right of A, and beyond A's top after that.
+
+\paragraph{Pushing a box with a box on top.} Box A ($0.2 \times 0.1$ m, 0.2 kg) is movable, with
+B on its top. One finger approaches A's left face, then pushes it, and A slides 0.1 m to the right
+over two segments while B sticks to A's top. The finger needs no separating face from B: it stays
+beyond A's left face, and B's corners on A's top lie within the top, so the line of A's left face
+also separates the finger from B.
+
+\section{Results}
+
+We compare two relaxations, each with one moment matrix per segment and pair of consecutive knot
+points. All products is Drake's semidefinite relaxation with the products of every pair of linear
+constraints. Equality coordinates writes each moment matrix in the coordinates of the affine set of
+the linear equalities, so that the moments satisfy the products of the linear equalities with every
+variable of the matrix, and adds the products of selected pairs of linear inequalities. We use 3
+knot points per segment, MOSEK on 2 threads, and SNOPT rounding from the relaxation's first
+moments:
+
+\begin{center}
+\begin{tabular}{llrrrr}
+  case & relaxation & $L$ & $U$ & gap $(U - L)/U$ & MOSEK time \\
+  \hline
+  place on a fixed box & equality coordinates & 12.149 & 12.151 & 0.01 \% & 0.04 s \\
+  place on a fixed box & all products & 12.149 & 12.151 & 0.01 \% & 25.5 s \\
+  push with a box on top & equality coordinates & 10.055 & 10.128 & 0.73 \% & 0.18 s \\
+  push with a box on top & all products & 10.055 & 10.128 & 0.72 \% & 42.9 s
+\end{tabular}
+\end{center}
+
+SNOPT succeeded in all four, and its trajectories match the relaxed ones. The relaxation with
+equality coordinates gives the same bound as Drake's relaxation with all products, 240 to 640
+times faster. With A fixed, most constraints are linear, which explains the small MOSEK time of
+the first case. The run is \texttt{SCRIPT\_OUTPUTS/vertical\_plane\_manipulation/stack\_boxes/}
+\texttt{2026-12-01\_15-45-25}, made by \texttt{scripts/vertical\_plane\_manipulation/stack\_boxes.py}.
+\texttt{make\_eval\_page.py} builds the interactive page of a run, with the fixed box drawn in
+grey.
+
+\section{Where the gap of the push comes from}
+\label{sec:gap}
+
+The whole gap of the push is in the first sliding segment. There the relaxed first moments split
+A's table force equally between A's two bottom corners, $(-0.59, 1.18)$~N each, while the rounded
+plan has $(-0.78, 1.56)$~N and $(-0.40, 0.80)$~N. The finger presses A's left face low and to the
+right, so balancing A's torque needs the unequal split. The equal split costs 0.037 less per knot
+point, and over the two knot points with forces that is the gap $U - L = 0.074$. The first moments
+violate A's torque balance by 0.077 N\,m, and the violated constraint is the one that sums the
+torques of the finger and of B's contact forces on A.
+
+To find which products the relaxation does not tie to the first moments, we fixed groups of variables by linear equalities and solved the
+relaxation with equality coordinates again:
+
+\begin{center}
+\begin{tabular}{lr}
+  fixed by linear equalities & $L$ \\
+  \hline
+  nothing & 10.055 \\
+  the finger's contact position & 10.055 \\
+  the rotations of A and B & 10.055 \\
+  the finger's contact position and both rotations & 10.055 \\
+  $p_B - p_A = (0, 0.1)$ & 10.127
+\end{tabular}
+\end{center}
+
+Only fixing the relative position of the boxes closes the gap, to 0.01~\% of $U = 10.128$. Its
+lever arm $p_B + R_B c - p_A$ enters A's torque through the products $(p_B - p_A) \times \lambda$.
+In the true program, B's contact and sticking constraints fix $p_B - p_A$ to $(0, 0.1)$ through
+the whole push. They do so through bilinear equalities in A's rotation, such as
+equal $t^T R_A^T (p_B + R_B c - p_A)$ at consecutive knot points. The relaxation multiplies linear
+equalities by the other variables of a moment matrix, but not these bilinear ones. So the moments
+of $p_B - p_A$ with $\lambda$ are tied to the first moments only through positive semidefiniteness,
+and the relaxation picks a lever arm that lets A balance with the equal split. Even with both
+rotations fixed, the contact and sticking constraints stay quadratic constraints of the program, so
+the relaxation does not see them as linear equalities either.
+
+\section{Contact variables in the frame of the object below}
+
+We tested a second way to write the contact of a corner of B on A's top. It applies to every
+state sequence. The corner's coordinate along the face, $u = t^T R_A^T (p_B + R_B c - p_A)$, and
+the force in A's frame, $\lambda^A = R_A^T \lambda$, are variables, tied to the poses and to the
+force $\lambda$ in W by quadratic equalities. The face's range, the friction cone and sticking,
+$u_{k+1} = u_k$, are then linear, and so is $u$ at the instant two segments share when both have
+the contact. A's balance includes $-\lambda^A$ and the torque $-q \times \lambda^A$, with
+$q = (-u, h_A/2)$ the contact point in A's frame and $h_A$ A's height. B's balance still includes
+$R_B^T \lambda$. The cost is on $\lambda^A$.
+
+\begin{center}
+\begin{tabular}{lllrrrr}
+  case & relaxation & contact variables & $L$ & $U$ & gap & MOSEK time \\
+  \hline
+  place & equality coordinates & W & 12.149 & 12.151 & 0.01 \% & 0.03 s \\
+  place & equality coordinates & A's frame & 11.469$^*$ & 12.151 & 5.6 \% & 0.05 s \\
+  place & all products & W & 12.149 & 12.151 & 0.01 \% & 57.5 s \\
+  place & all products & A's frame & 12.149 & 12.151 & 0.01 \% & 132.1 s \\
+  push & equality coordinates & W & 10.055 & 10.128 & 0.73 \% & 0.18 s \\
+  push & equality coordinates & A's frame & 4.915 & 10.128 & 51.5 \% & 0.11 s \\
+  push & all products & W & 10.055 & 10.128 & 0.72 \% & 93.7 s \\
+  push & all products & A's frame & 6.465$^*$ & 10.128 & 36.2 \% & 603.8 s
+\end{tabular}
+\end{center}
+
+$^*$ MOSEK did not report success, so this value is not a valid bound. The run is
+\texttt{2026-12-01\_15-18-00}, in the folder of the run above. The code of this second way is
+not in the repository.
+
+The second way is looser, not tighter. In the push, $L$ falls from 10.055 to 4.915 with equality
+coordinates. The relaxed first moments violate B's vertical force balance by B's weight, 0.981 N,
+at every knot point with forces. B's balance sees the force only through the moments of
+$R_B^T \lambda$, and $\lambda$ is tied to $\lambda^A$, which A's balance and the cost see, only
+through the moments of $R_A \lambda^A$. So the relaxation holds B up with a force that A does not
+carry and that costs nothing. A's torque balance is also violated, by 0.025 N\,m, so the linear
+sticking of $u$ does not tie the moments of $u$ with $\lambda^A$ either: $u$ is pinned only through
+the quadratic equality at the first knot point. For placing B on the fixed A, $R_A$ is a constant,
+so all contact constraints are linear. With all products the bound matches the first way, but with
+equality coordinates MOSEK stops with an unknown status. With all products on the push, MOSEK ran
+for 604 s and also stopped with an unknown status.
+
+What closes the gap is a relative position of the boxes that the linear equalities fix, as fixing
+$p_B - p_A = (0, 0.1)$ did in Section~\ref{sec:gap}. That needs the relative pose of B in A's frame as the variables of B's motion while it
+rests on A, which we have not tried.
+
+\section{Limitations}
+
+\begin{itemize}
+  \item Separation is checked only at the knot points, with the separating faces of each segment
+  named in the state sequence.
+  \item A finger can stay beyond the faces of fixed objects only. In the push, the separation of
+  the finger from B follows from the states, as argued above.
+  \item An object resting on another object cannot overhang it. Every object must have the same
+  number of corners.
+  \item Both cases are short and symmetric. The fixed-box case is mostly linear, and the push has
+  no rotation, so neither tests the relaxation where the boxes rotate against each other.
+\end{itemize}
+
+\end{document}

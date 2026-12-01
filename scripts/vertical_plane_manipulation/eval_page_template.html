@@ -63,7 +63,11 @@ table.res th:first-child, table.res td:first-child { text-align: left; }
 table.res td { font-family: var(--font-mono); }
 table.res tr.click { cursor: pointer; }
 table.res tr.click:hover td { background: color-mix(in oklab, var(--accent) 10%, transparent); }
-table.res.rd td:first-child { white-space: normal; min-width: 110px; font-family: var(--font-text); }
+table.res.rd { width: 100%; table-layout: fixed; font-size: 12px; }
+table.res.rd th, table.res.rd td { white-space: normal; overflow-wrap: break-word; padding: 3px 5px; }
+table.res.rd td:first-child { text-align: right; }
+table.res.rd td.label { text-align: left; font-family: var(--font-text); }
+table.res.rd tr.label td { border-bottom: 0; padding-bottom: 0; color: var(--muted); }
 table.res th.ctr { text-align: center; }
 table.res th.sect { text-align: left; color: var(--fg); padding-top: 8px; }
 table.res tr.cur td { background: color-mix(in oklab, var(--accent) 14%, transparent); }
@@ -155,7 +159,8 @@ details summary { cursor: pointer; font-weight: 600; }
         <div class="infobox" id="i-scene"><ul>
           <li>World frame: x horizontal, z up, table top at z = 0.</li>
           <li>Relaxed: the relaxation's first moments, with the pose drawn from the first moments of cos θ and sin θ as they are, which need not be a rotation.</li>
-          <li>Friction cones: at a finger contact, the forces −c_n n + c_t t with |c_t| ≤ ν c_n, where n is the face normal and ν the finger and object coefficient. At a table contact (a corner on the table or the edge point), the forces with |λ_t| ≤ μ λ_n, where μ is the table's coefficient. A sliding contact has λ_t = −d μ λ_n on the cone's boundary.</li>
+          <li>Friction cones: at a finger contact, the forces −c_n n + c_t t with |c_t| ≤ ν c_n, where n and t are the face's normal and tangent and ν the friction coefficient between finger and object. At a table contact (a corner on the table or the edge point), the forces with |λ_t| ≤ μ λ_n, where λ_n and λ_t are the vertical and horizontal components and μ is the table's coefficient. At a corner resting on another object's face, the same with λ_n and λ_t along that face's normal and tangent and the coefficient between objects. A contact sliding in direction σ = ±1 has λ_t = −σ μ λ_n, on the cone's boundary.</li>
+          <li>With several objects, fixed objects are drawn in grey.</li>
           <li>Forces act at the first n − 1 knot points of a segment, so the last knot point has none.</li>
         </ul></div>
         <div id="scene"></div>
@@ -168,7 +173,7 @@ details summary { cursor: pointer; font-weight: 600; }
           <li>Table force in the world frame: λ_n vertical, λ_t horizontal. Friction use = |λ_t| / (μ λ_n).</li>
           <li>Cost terms: the weighted terms of the cost between this knot point and the next, with the weights below. For the relaxed solution they are evaluated at the first moments and do not add up to L.</li>
         </ul><div id="weights"></div></div>
-        <div class="scroll" id="readout"></div>
+        <div id="readout"></div>
       </div>
     </div>
     <div class="card">
@@ -192,6 +197,9 @@ const TIME_PARTS = [
   { key: "t_solve", label: "solve relaxation, wall", value: (r) => r.relaxation.solve_wall_time, opacity: 0.75 },
   { key: "t_snopt", label: "SNOPT rounding, wall", value: (r) => r.rounding.snopt_wall_time, opacity: 1.0 },
 ]
+// Widths in px of the readout's label column and of one column of values.
+const READOUT_LABEL_WIDTH = 150
+const READOUT_VALUE_WIDTH = 90
 const LAYERS = [
   ["target", "target pose"], ["trails", "paths"], ["cones", "friction cones"], ["forces", "forces"],
 ]
@@ -297,24 +305,30 @@ function faceOf(vertices, i) {
   const t = [(b[0] - a[0]) / len, (b[1] - a[1]) / len]
   return { start: a, end: b, t, n: [t[1], -t[0]] }
 }
+const fingerObject = (c, j) => c.segments[0].fingers[j].object
+const isFixed = (c, o) => c.problem.objects[o].fixed_pose !== null
+const verticesOf = (c, o) => c.problem.objects[o].object_vertices
+const fingerInWorld = (c, k, j) => toWorld(k.poses[fingerObject(c, j)], k.finger_positions[j])
+// Labels name the object only when a case has several.
+const objectLabel = (c, o) => (c.problem.objects.length > 1 ? `object ${o} ` : "")
 const segmentOf = (c, i) => Math.min(Math.floor(i / (N_PER_SEGMENT - 1)), c.segments.length - 1)
 const numKnots = (c) => c.results[SETTINGS[0]].rounding.knot_points.length
 
 // The bounds of everything drawn for a case, in the world frame.
 function caseBounds(c) {
   const pts = []
-  const V = c.problem.object_vertices
   const r = c.problem.finger_radius
+  const objects = range(c.problem.objects.length)
   for (const s of SETTINGS) for (const kind of KINDS) {
     for (const k of c.results[s][kind].knot_points) {
-      V.forEach((v) => pts.push(toWorld(k.pose, v)))
-      k.finger_positions.forEach((x) => {
-        const w = toWorld(k.pose, x)
+      objects.forEach((o) => verticesOf(c, o).forEach((v) => pts.push(toWorld(k.poses[o], v))))
+      k.finger_positions.forEach((_, j) => {
+        const w = fingerInWorld(c, k, j)
         pts.push([w[0] - r, w[1] - r], [w[0] + r, w[1] + r])
       })
     }
   }
-  V.forEach((v) => pts.push(toWorld(c.target_pose, v)))
+  objects.forEach((o) => verticesOf(c, o).forEach((v) => pts.push(toWorld(c.target_poses[o], v))))
   pts.push([pts[0][0], 0])
   if (c.problem.table_edge_x !== null) pts.push([c.problem.table_edge_x, 0])
   const xs = pts.map((p) => p[0])
@@ -353,17 +367,24 @@ function drawTable(svg, c, view) {
   }
 }
 function drawTarget(svg, c, view, width) {
-  const pts = c.problem.object_vertices.map((v) => toWorld(c.target_pose, v))
-  el("polygon", { points: ptsAttr(view, pts), fill: "none", stroke: "var(--target)", "stroke-width": width, "stroke-dasharray": "4 3" }, svg)
+  range(c.problem.objects.length).filter((o) => !isFixed(c, o)).forEach((o) => {
+    const pts = verticesOf(c, o).map((v) => toWorld(c.target_poses[o], v))
+    el("polygon", { points: ptsAttr(view, pts), fill: "none", stroke: "var(--target)", "stroke-width": width, "stroke-dasharray": "4 3" }, svg)
+  })
 }
-function drawObject(svg, c, view, knotPoint, stroke, dash, opacity, width) {
-  const pts = c.problem.object_vertices.map((v) => toWorld(knotPoint.pose, v))
-  return el("polygon", { points: ptsAttr(view, pts), fill: stroke, "fill-opacity": 0.06 * opacity, stroke, "stroke-opacity": opacity, "stroke-width": width, "stroke-dasharray": dash, "stroke-linejoin": "round" }, svg)
+// Draws every object, the fixed ones in grey, and returns their polygons.
+function drawObjects(svg, c, view, knotPoint, stroke, dash, opacity, width) {
+  return range(c.problem.objects.length).map((o) => {
+    const fixed = isFixed(c, o)
+    const strokeColour = fixed ? "var(--muted)" : stroke
+    const pts = verticesOf(c, o).map((v) => toWorld(knotPoint.poses[o], v))
+    return el("polygon", { points: ptsAttr(view, pts), fill: strokeColour, "fill-opacity": (fixed ? 0.15 : 0.06) * opacity, stroke: strokeColour, "stroke-opacity": fixed ? 1 : opacity, "stroke-width": width, "stroke-dasharray": fixed ? "" : dash, "stroke-linejoin": "round" }, svg)
+  })
 }
 function drawFingers(svg, c, view, knotPoint, stroke, dash, width) {
   const r = c.problem.finger_radius
-  return knotPoint.finger_positions.map((x, j) => {
-    const w = toWorld(knotPoint.pose, x)
+  return knotPoint.finger_positions.map((_, j) => {
+    const w = fingerInWorld(c, knotPoint, j)
     const g = el("g", {}, svg)
     el("circle", { cx: view.X(w[0]), cy: view.Z(w[1]), r: Math.max(2, r * view.k), fill: "var(--surface)", "fill-opacity": 0.7, stroke, "stroke-width": width, "stroke-dasharray": dash }, g)
     if (view.k * r > 6) {
@@ -375,17 +396,18 @@ function drawFingers(svg, c, view, knotPoint, stroke, dash, width) {
 }
 function drawPaths(svg, c, view, knotPoints, stroke, dash, width, opacity) {
   for (const j of range(c.problem.num_fingers)) {
-    const pts = knotPoints.map((k) => toWorld(k.pose, k.finger_positions[j]))
+    const pts = knotPoints.map((k) => fingerInWorld(c, k, j))
     el("polyline", { points: ptsAttr(view, pts), fill: "none", stroke, "stroke-width": width, "stroke-dasharray": dash, "stroke-opacity": opacity }, svg)
   }
-  const com = knotPoints.map((k) => [k.pose[0], k.pose[1]])
-  el("polyline", { points: ptsAttr(view, com), fill: "none", stroke, "stroke-width": width * 0.8, "stroke-dasharray": dash, "stroke-opacity": opacity * 0.6 }, svg)
+  range(c.problem.objects.length).filter((o) => !isFixed(c, o)).forEach((o) => {
+    const com = knotPoints.map((k) => [k.poses[o][0], k.poses[o][1]])
+    el("polyline", { points: ptsAttr(view, com), fill: "none", stroke, "stroke-width": width * 0.8, "stroke-dasharray": dash, "stroke-opacity": opacity * 0.6 }, svg)
+  })
 }
 
 // The contacts of knot point i of a case: where each acts, its cone and its force, in the world frame.
 function contactsAt(c, i, knotPoint) {
   const seg = c.segments[segmentOf(c, i)]
-  const V = c.problem.object_vertices
   const r = c.problem.finger_radius
   const nu = c.problem.finger_object_friction_coeff
   const mu = c.problem.table_friction_coeff
@@ -393,32 +415,51 @@ function contactsAt(c, i, knotPoint) {
   const out = []
   seg.fingers.forEach((f, j) => {
     if (!f.is_contact) return
-    const face = faceOf(V, f.face)
+    const pose = knotPoint.poses[f.object]
+    const face = faceOf(verticesOf(c, f.object), f.face)
     const x = knotPoint.finger_positions[j]
-    const point = toWorld(knotPoint.pose, [x[0] - r * face.n[0], x[1] - r * face.n[1]])
+    const point = toWorld(pose, [x[0] - r * face.n[0], x[1] - r * face.n[1]])
     const fB = knotPoint.finger_forces[j]
     const cn = -(face.n[0] * fB[0] + face.n[1] * fB[1])
     const ct = face.t[0] * fB[0] + face.t[1] * fB[1]
     out.push({
-      label: `finger ${j} on face ${f.face}`, kind: "finger", point,
-      axis: rot(knotPoint.pose, [-face.n[0], -face.n[1]]), coeff: nu, isLast,
-      force: rot(knotPoint.pose, fB), normal: cn, tangential: ct,
+      label: `finger ${j} on ${objectLabel(c, f.object)}face ${f.face}`, kind: "finger", point,
+      axis: rot(pose, [-face.n[0], -face.n[1]]), coeff: nu, isLast,
+      force: rot(pose, fB), normal: cn, tangential: ct,
     })
   })
-  seg.corners_on_table.forEach((ci) => {
-    const lam = knotPoint.table_forces[ci]
-    out.push({
-      label: `corner ${ci} on table`, kind: "table", point: toWorld(knotPoint.pose, V[ci]),
-      axis: [0, 1], coeff: mu, isLast, force: lam, normal: lam[1], tangential: lam[0],
+  seg.objects.forEach((state, o) => {
+    if (state === null) return
+    const pose = knotPoint.poses[o]
+    const V = verticesOf(c, o)
+    state.corners_on_table.forEach((ci) => {
+      const lam = knotPoint.table_forces[o][ci]
+      out.push({
+        label: `${objectLabel(c, o)}corner ${ci} on table`, kind: "table", point: toWorld(pose, V[ci]),
+        axis: [0, 1], coeff: mu, isLast, force: lam, normal: lam[1], tangential: lam[0],
+      })
+    })
+    if (state.edge_contact) {
+      const lam = knotPoint.edge_forces[o]
+      out.push({
+        label: `${objectLabel(c, o) ? `${objectLabel(c, o)}on ` : ""}table edge point`, kind: "edge", point: [c.problem.table_edge_x, 0],
+        axis: [0, 1], coeff: mu, isLast, force: lam, normal: lam[1], tangential: lam[0],
+      })
+    }
+    if (state.support === null) return
+    const supportObject = state.support.object
+    const face = faceOf(verticesOf(c, supportObject), state.support.face)
+    const n = rot(knotPoint.poses[supportObject], face.n)
+    const t = rot(knotPoint.poses[supportObject], face.t)
+    state.corners_on_support.forEach((ci) => {
+      const lam = knotPoint.support_forces[o][ci]
+      out.push({
+        label: `object ${o} corner ${ci} on object ${supportObject} face ${state.support.face}`, kind: "object", point: toWorld(pose, V[ci]),
+        axis: n, coeff: c.problem.object_friction_coeff, isLast, force: lam,
+        normal: n[0] * lam[0] + n[1] * lam[1], tangential: t[0] * lam[0] + t[1] * lam[1],
+      })
     })
   })
-  if (seg.edge_contact) {
-    const lam = knotPoint.edge_force
-    out.push({
-      label: "table edge point", kind: "edge", point: [c.problem.table_edge_x, 0],
-      axis: [0, 1], coeff: mu, isLast, force: lam, normal: lam[1], tangential: lam[0],
-    })
-  }
   return out
 }
 function maxForce(c) {
@@ -668,7 +709,7 @@ function renderThumbs() {
       const kps = res[kind].knot_points
       const dash = dashOf(res, kind)
       if (!hidden.has("trails")) drawPaths(svg, c, view, kps, colour(si), dash, 1.1, 0.8)
-      boundaries.forEach((b, bi) => drawObject(svg, c, view, kps[b], colour(si), dash, 0.25 + (0.75 * bi) / (boundaries.length - 1), 1.2))
+      boundaries.forEach((b, bi) => drawObjects(svg, c, view, kps[b], colour(si), dash, 0.25 + (0.75 * bi) / (boundaries.length - 1), 1.2))
       drawFingers(svg, c, view, kps[K - 1], colour(si), dash, 1)
       if (kind === "rounding" && !res.rounding.success) {
         const t = el("text", { x: 4, y: 12 + 12 * failedLabels, "font-size": 10, fill: colour(si) }, svg)
@@ -696,15 +737,18 @@ function renderCaseButtons() {
     b.addEventListener("click", () => openCase(ci))
   })
 }
-function describeObjectState(name) {
-  if (name === "no_table_contact") return "not touching the table"
-  const [contact, index, motion] = name.split("_")
+function describeObjectState(state) {
+  const onWhat = state.support === null ? "the table" : `face ${state.support.face} of object ${state.support.object}`
+  if (state.state === "no_table_contact") return `not touching ${onWhat}`
+  const [contact, index, motion] = state.state.split("_")
   const where = { flat: `flat on face ${index}`, pivot: `pivoting on corner ${index}`, overhang: `overhanging on face ${index}` }[contact] || contact
-  const how = { stick: "sticking", "slide+": "sliding in +x", "slide-": "sliding in −x" }[motion] || motion
-  return `${where}, ${how}`
+  // On the table a sliding object moves along ±x, and on a face along ± the face's tangent t.
+  const axis = state.support === null ? "x" : "t"
+  const how = { stick: "sticking", "slide+": `sliding in +${axis}`, "slide-": `sliding in −${axis}` }[motion] || motion
+  return state.support === null ? `${where}, ${how}` : `${where}, ${how}, on ${onWhat}`
 }
-function describeFinger(f) {
-  const s = f.is_contact ? `in contact with face ${f.face}` : `free beyond face ${f.face}`
+function describeFinger(c, f) {
+  const s = f.is_contact ? `in contact with ${objectLabel(c, f.object)}face ${f.face}` : `free beyond ${objectLabel(c, f.object)}face ${f.face}`
   return f.beyond_table_edge ? `${s}, past the table edge` : s
 }
 function renderStepBar(c) {
@@ -718,11 +762,14 @@ function renderStepBar(c) {
   const chips = document.getElementById("statechips")
   chips.innerHTML = ""
   const S = c.segments[seg]
-  h("span", { class: "chip", title: describeObjectState(S.object_state) }, chips, `object ${S.object_state}`)
-  h("span", { class: "sub" }, chips, describeObjectState(S.object_state))
+  S.objects.forEach((state, o) => {
+    if (state === null) return
+    h("span", { class: "chip", title: describeObjectState(state) }, chips, `${objectLabel(c, o) || "object "}${state.state}`)
+    h("span", { class: "sub" }, chips, describeObjectState(state))
+  })
   S.fingers.forEach((f, j) => {
-    h("span", { class: "chip", title: describeFinger(f) }, chips, `finger ${j} ${f.state}`)
-    h("span", { class: "sub" }, chips, describeFinger(f))
+    h("span", { class: "chip", title: describeFinger(c, f) }, chips, `finger ${j} ${f.state}`)
+    h("span", { class: "sub" }, chips, describeFinger(c, f))
   })
 }
 function renderScene(c) {
@@ -754,11 +801,13 @@ function renderScene(c) {
       contacts.forEach((ct) => drawCone(svg, view, ct, colour(si), coneLen))
       contacts.forEach((ct) => drawn.cones.add(ct.kind))
     }
-    const poly = drawObject(svg, c, view, kp, colour(si), dash, 1, 2)
-    hover(poly, `<b>${seriesLabel(s, kind, res)}</b><br>x ${fmt(kp.pose[0])}, z ${fmt(kp.pose[1])}<br>θ ${(Math.atan2(kp.pose[3], kp.pose[2]) * 180 / Math.PI).toFixed(1)}°, ‖(cos θ, sin θ)‖ ${fmt(Math.hypot(kp.pose[2], kp.pose[3]))}`)
+    drawObjects(svg, c, view, kp, colour(si), dash, 1, 2).forEach((poly, o) => {
+      const pose = kp.poses[o]
+      hover(poly, `<b>${seriesLabel(s, kind, res)}</b><br>${objectLabel(c, o)}${isFixed(c, o) ? "(fixed)<br>" : ""}x ${fmt(pose[0])}, z ${fmt(pose[1])}<br>θ ${(Math.atan2(pose[3], pose[2]) * 180 / Math.PI).toFixed(1)}°, ‖(cos θ, sin θ)‖ ${fmt(Math.hypot(pose[2], pose[3]))}`)
+    })
     drawFingers(svg, c, view, kp, colour(si), dash, 1.6).forEach((g, j) => {
-      const w = toWorld(kp.pose, kp.finger_positions[j])
-      hover(g, `<b>${seriesLabel(s, kind, res)}</b><br>finger ${j}: world (${fmt(w[0])}, ${fmt(w[1])})<br>object frame (${fmt(kp.finger_positions[j][0])}, ${fmt(kp.finger_positions[j][1])})`)
+      const w = fingerInWorld(c, kp, j)
+      hover(g, `<b>${seriesLabel(s, kind, res)}</b><br>finger ${j}: world (${fmt(w[0])}, ${fmt(w[1])})<br>${objectLabel(c, fingerObject(c, j))}object frame (${fmt(kp.finger_positions[j][0])}, ${fmt(kp.finger_positions[j][1])})`)
     })
     if (!hidden.has("forces")) contacts.forEach((ct) => {
       const v = [ct.force[0] * forceScale, ct.force[1] * forceScale]
@@ -774,27 +823,37 @@ function renderScene(c) {
   legendButton(lg, "trails", swatchLine("", "var(--muted)"), "paths of the fingers and the center of mass")
   const coneSym = el("svg", { width: 16, height: 12 })
   el("polygon", { points: "8,11 1,1 15,1", fill: "var(--fg)", "fill-opacity": 0.18, stroke: "var(--fg)", "stroke-opacity": 0.4 }, coneSym)
-  const kinds = [...drawn.cones].map((k) => ({ finger: `finger ν = ${c.problem.finger_object_friction_coeff}`, table: `table corner μ = ${c.problem.table_friction_coeff}`, edge: `table edge μ = ${c.problem.table_friction_coeff}` }[k]))
+  const kinds = [...drawn.cones].map((k) => ({ finger: `finger ν = ${c.problem.finger_object_friction_coeff}`, table: `table corner μ = ${c.problem.table_friction_coeff}`, edge: `table edge μ = ${c.problem.table_friction_coeff}`, object: `between objects μ = ${c.problem.object_friction_coeff}` }[k]))
   legendButton(lg, "cones", coneSym, kinds.length ? `friction cones (${kinds.join(", ")})` : "friction cones (none at this knot point)")
   const arrowSym = el("svg", { width: 22, height: 10 })
   el("line", { x1: 1, y1: 5, x2: 15, y2: 5, stroke: "var(--fg)", "stroke-width": 2 }, arrowSym)
   el("polygon", { points: "21,5 14,1 14,9", fill: "var(--fg)" }, arrowSym)
   const arrowLen = (forceScale * view.k)
   legendButton(lg, "forces", arrowSym, drawn.forces || hidden.has("forces") ? `contact forces, 1 N = ${arrowLen.toFixed(0)} px` : "contact forces (none at this knot point)")
+  if (c.problem.objects.some((_, o) => isFixed(c, o))) {
+    const fixedSym = el("svg", { width: 16, height: 12 })
+    el("rect", { x: 1, y: 1, width: 14, height: 10, fill: "var(--muted)", "fill-opacity": 0.15, stroke: "var(--muted)", "stroke-width": 1.5 }, fixedSym)
+    const fx = h("span", { class: "lg static" }, lg)
+    fx.appendChild(fixedSym)
+    h("span", {}, fx, "fixed object")
+  }
   const tableSym = el("svg", { width: 16, height: 10 })
   el("rect", { x: 1, y: 3, width: 14, height: 6, fill: "var(--table)", stroke: "var(--tableline)" }, tableSym)
   const tb = h("span", { class: "lg static" }, lg)
   tb.appendChild(tableSym)
   h("span", {}, tb, c.problem.table_edge_x === null ? "table" : "table and its edge point")
 }
-function readoutRows() {
-  // Each row: [label, function of the knot point giving its cell].
+function readoutRows(c) {
+  // Each row: [label, function of the knot point giving its cell], per movable object.
   const rows = []
-  const pose = (k) => k.pose
-  rows.push(["center of mass x", (k) => fmt(pose(k)[0])])
-  rows.push(["center of mass z", (k) => fmt(pose(k)[1])])
-  rows.push(["θ (deg)", (k) => (Math.atan2(pose(k)[3], pose(k)[2]) * 180 / Math.PI).toFixed(2)])
-  rows.push(["‖(cos θ, sin θ)‖", (k) => fmt(Math.hypot(pose(k)[2], pose(k)[3]))])
+  range(c.problem.objects.length).filter((o) => !isFixed(c, o)).forEach((o) => {
+    const pose = (k) => k.poses[o]
+    const name = objectLabel(c, o)
+    rows.push([`${name}center of mass x`, (k) => fmt(pose(k)[0])])
+    rows.push([`${name}center of mass z`, (k) => fmt(pose(k)[1])])
+    rows.push([`${name}θ (deg)`, (k) => (Math.atan2(pose(k)[3], pose(k)[2]) * 180 / Math.PI).toFixed(2)])
+    rows.push([`${name}‖(cos θ, sin θ)‖`, (k) => fmt(Math.hypot(pose(k)[2], pose(k)[3]))])
+  })
   return rows
 }
 function renderReadout(c) {
@@ -806,13 +865,17 @@ function renderReadout(c) {
     h("div", { class: "sub" }, box, "every series is hidden")
     return
   }
+  // When the labels and the series do not fit side by side, each label gets a row of its own above its values.
+  const labelsAbove = box.clientWidth < READOUT_LABEL_WIDTH + series.length * READOUT_VALUE_WIDTH
+  const numColumns = series.length + (labelsAbove ? 0 : 1)
   const t = h("table", { class: "res rd" }, box)
-  let head = "<th></th>"
+  let head = labelsAbove ? "" : `<th style="width:${READOUT_LABEL_WIDTH}px"></th>`
   series.forEach((x) => { head += `<th style="color:${colour(x.si)}">${x.s}<br>${x.kind === "relaxation" ? "relaxed" : (x.res.rounding.success ? "rounded" : "rounding failed")}</th>` })
   h("tr", {}, t, head)
-  const section = (title) => h("tr", {}, t, `<th colspan="${series.length + 1}" class="sect">${title}</th>`)
+  const section = (title) => h("tr", {}, t, `<th colspan="${numColumns}" class="sect">${title}</th>`)
   const row = (label, cell, cls) => {
-    let html = `<td>${label}</td>`
+    if (labelsAbove) h("tr", { class: "label" }, t, `<td class="label" colspan="${numColumns}">${label}</td>`)
+    let html = labelsAbove ? "" : `<td class="label">${label}</td>`
     series.forEach((x) => { html += `<td class="${cls ? cls(x) : ""}">${cell(x)}</td>` })
     h("tr", {}, t, html)
   }
@@ -822,13 +885,13 @@ function renderReadout(c) {
   row("U (SNOPT cost)", (x) => x.kind === "rounding" ? fmt(x.res.rounding.cost) : "")
   row("gap (U − L)/U", (x) => x.kind === "rounding" ? fmtPct(x.res.gap) : "")
   section("pose")
-  readoutRows().forEach(([label, f]) => row(label, (x) => f(kpOf(x))))
+  readoutRows(c).forEach(([label, f]) => row(label, (x) => f(kpOf(x))))
   const contactsOf = (x) => contactsAt(c, knot, kpOf(x))
   const K = numKnots(c)
   section(knot === K - 1 ? "forces (none at the last knot point)" : "forces")
   if (knot < K - 1) {
     const labels = contactsOf(series[0]).map((ct) => ct.label)
-    if (!labels.length) h("tr", {}, t, `<td colspan="${series.length + 1}" class="sub">no contacts in this segment</td>`)
+    if (!labels.length) h("tr", {}, t, `<td colspan="${numColumns}" class="label sub">no contacts in this segment</td>`)
     labels.forEach((label, li) => {
       const isFinger = label.startsWith("finger")
       row(`${label}: ${isFinger ? "c_n" : "λ_n"}`, (x) => fmt(contactsOf(x)[li].normal, 3))
@@ -970,7 +1033,7 @@ function setupStatic() {
   const w = DATA.cost_weights
   document.getElementById("runline").textContent = `run ${DATA.run_name} · ${CASES.length} cases · settings ${SETTINGS.join(", ")} · n = ${N_PER_SEGMENT} knot points per segment · MOSEK ${DATA.num_mosek_threads} thread${DATA.num_mosek_threads === 1 ? "" : "s"}`
   document.getElementById("i-run").innerHTML = "<ul>"
-    + "<li>Each case is an object on a table in a vertical plane, moved by point fingers with quasi-static force balance, over a fixed sequence of segments. Each segment has an object state (how the object touches the table) and a state per finger.</li>"
+    + "<li>Each case is one or more objects on a table in a vertical plane, moved by point fingers with quasi-static force balance, over a fixed sequence of segments. Each segment has a state per movable object (how it touches the table, or the object it rests on) and a state per finger. Fixed objects do not move.</li>"
     + "<li>Settings: all products = the semidefinite relaxation includes the products of every pair of linear constraints. no products = it does not.</li>"
     + "<li>Each setting's relaxation is solved with MOSEK, and SNOPT is started from its first moments (the rounding).</li>"
     + `<li>Knot point i belongs to segment min(⌊i / (n − 1)⌋, T − 1), with T segments. Instants shared by two segments appear once.</li></ul>`
@@ -997,6 +1060,7 @@ function setupStatic() {
     moves[ev.key]()
   })
   window.addEventListener("hashchange", () => { if (readHash()) render() })
+  window.addEventListener("resize", () => renderReadout(CASES[caseIdx]))
 }
 
 setupStatic()

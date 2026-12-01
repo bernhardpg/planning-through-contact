@@ -52,7 +52,7 @@ def all_cases() -> list[Case]:
     ]
 
 
-def _box_problem(
+def box_problem(
     width: float,
     height: float,
     mass: float,
@@ -115,7 +115,7 @@ def _pivot_one_finger() -> Case:
         name="pivot_one_finger",
         description="A 0.2 x 0.1 m box pivoted by -90 degrees about its bottom right corner onto its short "
         "side, with one finger pressing the top face.",
-        problem=_box_problem(0.2, 0.1, 0.1, 1, 0.5, 0.5, np.inf),
+        problem=box_problem(0.2, 0.1, 0.1, 1, 0.5, 0.5, np.inf),
         object_states=[_flat(3), _flat(3), _pivot(0), _pivot(0), _flat(0)],
         finger_states=[(_free(2),), (_free(1),), (_contact(1),), (_contact(1),), (_contact(1),)],
         initial_pose=PlanarPose(0.0, 0.05, 0.0),
@@ -128,7 +128,7 @@ def _pivot_two_fingers() -> Case:
     return Case(
         name="pivot_two_fingers",
         description="The same pivot with two fingers, one on the left face and one on the top face.",
-        problem=_box_problem(0.2, 0.1, 0.1, 2, 0.5, 0.5, np.inf),
+        problem=box_problem(0.2, 0.1, 0.1, 2, 0.5, 0.5, np.inf),
         object_states=[_flat(3), _flat(3), _pivot(0), _pivot(0), _flat(0)],
         finger_states=[
             (_free(2), _free(1)),
@@ -148,7 +148,7 @@ def _slide_box() -> Case:
         name="slide_box",
         description="A 0.2 x 0.1 m box pushed 0.1 m to the right along the table by one finger on "
         "its left face, with the table contact sliding.",
-        problem=_box_problem(0.2, 0.1, 0.1, 1, 0.5, 0.5, np.inf),
+        problem=box_problem(0.2, 0.1, 0.1, 1, 0.5, 0.5, np.inf),
         object_states=[_flat(3), _flat(3, sliding=1), _flat(3, sliding=1), _flat(3, sliding=1)],
         finger_states=[(_free(2),), (_contact(2),), (_contact(2),), (_contact(2),)],
         initial_pose=PlanarPose(0.0, 0.05, 0.0),
@@ -162,7 +162,7 @@ def _grasp_and_lift_box() -> Case:
         name="grasp_and_lift_box",
         description="A 0.1 x 0.1 m box squeezed between two fingers on its left and right faces and "
         "lifted 0.05 m off the table.",
-        problem=_box_problem(0.1, 0.1, 0.1, 2, 0.5, 0.5, np.inf),
+        problem=box_problem(0.1, 0.1, 0.1, 2, 0.5, 0.5, np.inf),
         object_states=[_flat(3), _flat(3), NO_TABLE_CONTACT, NO_TABLE_CONTACT],
         finger_states=[
             (_free(2), _free(0)),
@@ -181,7 +181,7 @@ def _pick_up_card() -> Case:
         name="pick_up_card",
         description="A 0.2 x 0.01 m card dragged by one finger on its top face over the table's "
         "edge at x = 0.15, then pinched from below by the second finger past the edge, and lifted.",
-        problem=_box_problem(0.2, 0.01, 0.02, 2, 0.3, 1.0, 0.15),
+        problem=box_problem(0.2, 0.01, 0.02, 2, 0.3, 1.0, 0.15),
         object_states=[
             _flat(3),
             _flat(3, sliding=1),

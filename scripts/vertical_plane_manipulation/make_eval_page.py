@@ -1,4 +1,5 @@
-"""Writes eval_page.html, a debug page of one run of solve_cases.py, into the run folder.
+"""Writes eval_page.html, a debug page of one run of solve_cases.py or stack_boxes.py, into the run
+folder.
 
 The page shows, per case and relaxation setting, the relaxation's cost L, the cost U of its SNOPT
 rounding, the gap (U − L)/U and the times, a thumbnail of every case, and a step-through over the
@@ -6,6 +7,10 @@ knot points of one case with the object, the fingers, the friction cones and the
 The page draws its figures from the run's data, which this script puts into
 eval_page_template.html. It also lists the GIFs of the run folder, which the page shows next to
 the step-through.
+
+A run of solve_cases.py has one object per case. A run of stack_boxes.py has several objects per
+case, and an object can be fixed. The script writes the cases of both with a list of objects, a list
+of target poses and per segment a list of object states.
 
 The cost terms per knot point use the weights in cases.py. The script checks that they add up to
 SNOPT's cost U of every rounding, and raises otherwise.
@@ -39,22 +44,46 @@ COST_TOLERANCE = 1e-6
 
 
 class KnotPointLayout(NamedTuple):
-    """The number of fingers and of object corners, which fix the entries of a knot point."""
+    """The numbers of objects, fingers and corners per object, and whether the knot points hold
+    support forces, which fix the entries of a knot point.
 
+    A knot point of a run of solve_cases.py is (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e), with xⱼ
+    and fⱼ the position and force of finger j, λ_c the table force at corner c and λ_e the force at
+    the table's edge point. A knot point of a run of stack_boxes.py is the poses, the finger
+    positions, the finger forces, and per object the table forces at its corners, the force at the
+    table's edge point and the support forces at its corners from the object it rests on.
+    """
+
+    # TODO: Read the sizes from split_knot_point_values of vertical_plane_stacking, which orders the
+    # entries the same way.
+
+    num_objects: int
     num_fingers: int
     num_corners: int
+    has_support_forces: bool
 
     @property
-    def length(self) -> int:
-        return 4 + 4 * self.num_fingers + 2 * self.num_corners + 2
+    def sizes(self) -> list[int]:
+        """Returns the number of entries of the poses, finger positions, finger forces, table forces,
+        edge forces and support forces."""
+        corner_forces = 2 * self.num_objects * self.num_corners
+        return [
+            4 * self.num_objects,
+            2 * self.num_fingers,
+            2 * self.num_fingers,
+            corner_forces,
+            2 * self.num_objects,
+            corner_forces if self.has_support_forces else 0,
+        ]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("run_dir", type=Path, help="A run folder of solve_cases.py.")
+    parser.add_argument("run_dir", type=Path, help="A run folder of solve_cases.py or stack_boxes.py.")
     run_dir = parser.parse_args().run_dir
     run = json.loads((run_dir / "run.json").read_text())
     settings = run["settings"]
+    is_from_stack_boxes = any("objects" in case["problem"] for case in run["cases"])
     cases = [_case_data(case, settings, run_dir) for case in run["cases"]]
     index = {
         "run_name": run_dir.name,
@@ -67,6 +96,8 @@ def main() -> None:
             "finger displacement": FINGER_DISPLACEMENT_WEIGHT,
             "finger force": FORCE_WEIGHT,
             "table force": TABLE_FORCE_WEIGHT,
+            # vertical_plane_stacking weighs the support forces with the table force weight.
+            **({"support force": TABLE_FORCE_WEIGHT} if is_from_stack_boxes else {}),
         },
         "summary": [_setting_summary(cases, setting) for setting in settings],
         "cases": cases,
@@ -84,10 +115,17 @@ def main() -> None:
 
 
 def _case_data(case: dict, settings: list[str], run_dir: Path) -> dict:
-    """Returns the case with each knot point split into its parts, the cost terms per knot point,
-    the gap per setting and the names of the case's GIFs."""
+    """Returns the case with a list of objects, with each knot point split into its parts, the cost
+    terms per knot point, the gap per setting and the names of the case's GIFs."""
+    is_from_stack_boxes = "objects" in case["problem"]
+    case = case if is_from_stack_boxes else _case_with_one_object(case)
     problem = case["problem"]
-    layout = KnotPointLayout(problem["num_fingers"], len(problem["object_vertices"]))
+    layout = KnotPointLayout(
+        len(problem["objects"]),
+        problem["num_fingers"],
+        len(problem["objects"][0]["object_vertices"]),
+        is_from_stack_boxes,
+    )
     results = {}
     for setting in settings:
         result = case["results"][setting]
@@ -95,13 +133,13 @@ def _case_data(case: dict, settings: list[str], run_dir: Path) -> dict:
         rounding = result["rounding"]
         relaxed_knot_points = [_split_knot_point(z, layout) for z in relaxation["knot_points"]]
         rounded_knot_points = [_split_knot_point(z, layout) for z in rounding["knot_points"]]
-        rounded_cost_terms = _cost_terms(rounding["knot_points"], layout)
+        rounded_cost_terms = _cost_terms(rounded_knot_points)
         _check_cost_terms(rounded_cost_terms, rounding["cost"], f"{case['name']}, {setting}")
         results[setting] = {
             "relaxation": {
                 **{k: v for k, v in relaxation.items() if k != "knot_points"},
                 "knot_points": relaxed_knot_points,
-                "cost_terms": _cost_terms(relaxation["knot_points"], layout),
+                "cost_terms": _cost_terms(relaxed_knot_points),
             },
             "rounding": {
                 **{k: v for k, v in rounding.items() if k != "knot_points"},
@@ -122,51 +160,87 @@ def _case_data(case: dict, settings: list[str], run_dir: Path) -> dict:
     }
 
 
-def _split_knot_point(z: list[float], layout: KnotPointLayout) -> dict:
-    """Returns the parts of a knot point (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e)."""
-    if len(z) != layout.length:
-        raise ValueError(
-            f"A knot point has {len(z)} entries, but {layout.num_fingers} fingers and "
-            f"{layout.num_corners} corners give {layout.length}."
-        )
-    num_fingers, num_corners = layout
-    z = np.asarray(z)
-    finger_end = 4 + 2 * num_fingers
-    force_end = finger_end + 2 * num_fingers
-    table_end = force_end + 2 * num_corners
+def _case_with_one_object(case: dict) -> dict:
+    """Returns a case of solve_cases.py in the form of stack_boxes.py: a list of objects in the
+    problem, a list of target poses, and per segment a list of object states."""
+    problem = case["problem"]
+    shared = {k: v for k, v in problem.items() if k not in ("object_vertices", "mass")}
     return {
-        "pose": z[:4].tolist(),
-        "finger_positions": z[4:finger_end].reshape(num_fingers, 2).tolist(),
-        "finger_forces": z[finger_end:force_end].reshape(num_fingers, 2).tolist(),
-        "table_forces": z[force_end:table_end].reshape(num_corners, 2).tolist(),
-        "edge_force": z[table_end:].tolist(),
+        **{k: v for k, v in case.items() if k not in ("problem", "target_pose", "segments")},
+        "problem": {
+            **shared,
+            "objects": [{"object_vertices": problem["object_vertices"], "mass": problem["mass"], "fixed_pose": None}],
+            "object_friction_coeff": None,
+        },
+        "target_poses": [case["target_pose"]],
+        "segments": [
+            {
+                "objects": [
+                    {
+                        "state": segment["object_state"],
+                        "support": None,
+                        "corners_on_table": segment["corners_on_table"],
+                        "corners_on_support": [],
+                        "edge_contact": segment["edge_contact"],
+                    }
+                ],
+                "fingers": [{**finger, "object": 0} for finger in segment["fingers"]],
+            }
+            for segment in case["segments"]
+        ],
     }
 
 
-def _cost_terms(
-    knot_points: list[list[float]], layout: KnotPointLayout
-) -> dict[str, npt.NDArray[np.float64]]:
+def _split_knot_point(z: list[float], layout: KnotPointLayout) -> dict:
+    """Returns the parts of a knot point, ordered as KnotPointLayout says, with the forces between
+    objects 0 when the layout has none."""
+    if len(z) != sum(layout.sizes):
+        raise ValueError(
+            f"A knot point has {len(z)} entries, but the layout {layout} gives {sum(layout.sizes)}. "
+            "Check that the knot points of run.json match the objects and fingers of its problem."
+        )
+    num_objects, num_fingers, num_corners, _ = layout
+    parts = np.split(np.asarray(z), np.cumsum(layout.sizes)[:-1])
+    corner_forces = (num_objects, num_corners, 2)
+    return {
+        "poses": parts[0].reshape(num_objects, 4).tolist(),
+        "finger_positions": parts[1].reshape(num_fingers, 2).tolist(),
+        "finger_forces": parts[2].reshape(num_fingers, 2).tolist(),
+        "table_forces": parts[3].reshape(corner_forces).tolist(),
+        "edge_forces": parts[4].reshape(num_objects, 2).tolist(),
+        "support_forces": (
+            parts[5].reshape(corner_forces) if layout.has_support_forces else np.zeros(corner_forces)
+        ).tolist(),
+    }
+
+
+def _cost_terms(knot_points: list[dict]) -> dict[str, npt.NDArray[np.float64]]:
     """Returns each weighted term of the cost between knot points i and i + 1, for every i.
 
-    With pᵢ the object's position, rᵢ = (cos θᵢ, sin θᵢ), xᵢⱼ and fᵢⱼ the position and force of
-    finger j, and λᵢ the table forces at the corners and at the edge point, the terms are
+    With pᵢₒ the position of object o, rᵢₒ = (cos θᵢₒ, sin θᵢₒ), xᵢⱼ and fᵢⱼ the position and force
+    of finger j, λᵢ the table forces at the corners and at the edge point, and λ'ᵢ the support
+    forces, the terms are
 
-        w_p ‖pᵢ₊₁ − pᵢ‖²        object displacement
-        w_r ‖rᵢ₊₁ − rᵢ‖²        rotation change
+        w_p Σₒ ‖pᵢ₊₁ₒ − pᵢₒ‖²   object displacement
+        w_r Σₒ ‖rᵢ₊₁ₒ − rᵢₒ‖²   rotation change
         w_x Σⱼ ‖xᵢ₊₁ⱼ − xᵢⱼ‖²   finger displacement
         w_f Σⱼ ‖fᵢⱼ‖²           finger force
         w_λ ‖λᵢ‖²               table force
+        w_λ ‖λ'ᵢ‖²              support force
     """
-    num_fingers = layout.num_fingers
-    Z = np.asarray(knot_points)
-    finger_end = 4 + 2 * num_fingers
-    force_end = finger_end + 2 * num_fingers
+    poses = np.array([k["poses"] for k in knot_points])
+
+    def flat(key: str) -> npt.NDArray[np.float64]:
+        return np.array([np.ravel(k[key]) for k in knot_points])
+
+    table_forces = np.hstack([flat("table_forces"), flat("edge_forces")])
     return {
-        "object displacement": OBJECT_DISPLACEMENT_WEIGHT * _squared_steps(Z[:, :2]),
-        "rotation change": ROTATION_CHANGE_WEIGHT * _squared_steps(Z[:, 2:4]),
-        "finger displacement": FINGER_DISPLACEMENT_WEIGHT * _squared_steps(Z[:, 4:finger_end]),
-        "finger force": FORCE_WEIGHT * np.sum(Z[:-1, finger_end:force_end] ** 2, axis=1),
-        "table force": TABLE_FORCE_WEIGHT * np.sum(Z[:-1, force_end:] ** 2, axis=1),
+        "object displacement": OBJECT_DISPLACEMENT_WEIGHT * _squared_steps(poses[:, :, :2].reshape(len(poses), -1)),
+        "rotation change": ROTATION_CHANGE_WEIGHT * _squared_steps(poses[:, :, 2:].reshape(len(poses), -1)),
+        "finger displacement": FINGER_DISPLACEMENT_WEIGHT * _squared_steps(flat("finger_positions")),
+        "finger force": FORCE_WEIGHT * np.sum(flat("finger_forces")[:-1] ** 2, axis=1),
+        "table force": TABLE_FORCE_WEIGHT * np.sum(table_forces[:-1] ** 2, axis=1),
+        "support force": TABLE_FORCE_WEIGHT * np.sum(flat("support_forces")[:-1] ** 2, axis=1),
     }
 
 
