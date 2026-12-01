@@ -1,0 +1,231 @@
+"""Plans test cases of cases.py with the time-expanded graphs, which choose the states themselves.
+
+The graph has the object's flat and pivoting states, with sticking table contacts, and the
+fingers' states, over as many segments as the case's hand-picked sequence. Each case is planned
+without and with the set per pair of states (PAIRWISE_COUPLING_SETTINGS). Rounding tries the
+sequence that follows the largest flow and up to NUM_SAMPLED_PATHS sequences sampled from the
+flows, and keeps the best. The script prints the graph's bound and every tried sequence, saves a
+GIF of the best rounded plan, and writes run.json, with one entry per case and pairs setting.
+
+Run from the repo root:
+    PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
+        scripts/vertical_plane_manipulation/plan_cases_with_graph.py [case ...]
+"""
+
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+
+from cases import Case, all_cases
+from planning_through_contact.geometry.planar.planar_pose import PlanarPose
+from planning_through_contact.planning.planar.multi_finger_pushing import (
+    FingerState,
+    drop_repeated_knot_points,
+)
+from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    ObjectState,
+    RelaxationMethod,
+    TableContact,
+)
+from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
+    plan,
+)
+from planning_through_contact.visualize.vertical_plane_manipulation import animate_trajectories
+
+# The cases whose hand-picked states are all in the graph: flat or pivoting, sticking, with the
+# fingers above the table.
+CASES_IN_GRAPH = ["pivot_one_finger", "pivot_two_fingers"]
+PAIRWISE_COUPLING_SETTINGS = [False, True]
+NUM_SAMPLED_PATHS = 10
+NUM_KNOT_POINTS_PER_SEGMENT = 3
+NUM_MOSEK_THREADS = 4
+OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/vertical_plane_manipulation_graph")
+SETTING = "graph"
+
+
+def main() -> None:
+    names = sys.argv[1:] or CASES_IN_GRAPH
+    cases = [case for case in all_cases() if case.name in names]
+    if len(cases) != len(names):
+        raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
+    output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    output_dir.mkdir(parents=True)
+    print(f"Output folder: {output_dir}")
+    entries = [
+        _plan_and_save(case, pairwise_coupling, output_dir)
+        for case in cases
+        for pairwise_coupling in PAIRWISE_COUPLING_SETTINGS
+    ]
+    run = {
+        "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
+        "num_mosek_threads": NUM_MOSEK_THREADS,
+        "settings": [SETTING],
+        "cases": entries,
+    }
+    (output_dir / "run.json").write_text(json.dumps(run, indent=1))
+    print(f"Wrote {output_dir / 'run.json'}")
+
+
+def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dict:
+    """Plans the case, prints and saves the outcome, and returns its run.json entry."""
+    n = NUM_KNOT_POINTS_PER_SEGMENT
+    result = plan(
+        case.problem,
+        len(case.object_states),
+        n,
+        case.initial_pose,
+        case.initial_finger_positions,
+        case.target_pose,
+        allow_sliding=False,
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        pairwise_coupling=pairwise_coupling,
+        num_sampled_paths=NUM_SAMPLED_PATHS,
+        num_mosek_threads=NUM_MOSEK_THREADS,
+    )
+    pairs = "with pairs" if pairwise_coupling else "without pairs"
+    print(
+        f"{case.name}, {pairs}: graph success={result.relaxed_success} "
+        f"L={result.relaxed_cost:.4g} mosek_time={result.relaxed_mosek_time:.2f}s "
+        f"build_wall_time={result.graph_build_wall_time:.1f}s",
+        flush=True,
+    )
+    for candidate in result.candidates:
+        print(
+            f"  {_source(candidate.is_largest_flow)}: "
+            f"restriction success={candidate.restriction.success} "
+            f"L={candidate.restriction.cost:.4g} | SNOPT success={candidate.rounded.success} "
+            f"U={candidate.rounded.cost:.4g} | object {[s.name() for s in candidate.object_states]}"
+            f" | fingers {[[f.name() for f in s] for s in candidate.finger_states]}",
+            flush=True,
+        )
+    best = result.best
+    succeeded = [c for c in result.candidates if c.rounded.success]
+    print(
+        f"  best: success={best.rounded.success} U={best.rounded.cost:.4g}, "
+        f"{len(succeeded)} of {len(result.candidates)} sequences rounded",
+        flush=True,
+    )
+    name = f"{case.name}_{pairs.replace(' ', '_')}"
+    restriction_knot_points = drop_repeated_knot_points(best.restriction.knot_points, n)
+    rounded_knot_points = drop_repeated_knot_points(best.rounded.knot_points, n)
+    animate_trajectories(
+        case.problem,
+        case.target_pose,
+        best.object_states,
+        best.finger_states,
+        [
+            ("restriction to the best sequence (first moments)", restriction_knot_points),
+            (
+                f"rounded (SNOPT {'succeeded' if best.rounded.success else 'FAILED'})",
+                rounded_knot_points,
+            ),
+        ],
+        output_dir / f"{name}_{SETTING}.gif",
+    )
+    graph_status = "optimal" if result.relaxed_success else "MOSEK not optimal"
+    return {
+        "name": name,
+        "description": (
+            f"{case.description} Planned by the graph {pairs}: graph bound "
+            f"L = {result.relaxed_cost:.4g} ({graph_status}), {len(succeeded)} of "
+            f"{len(result.candidates)} tried sequences rounded, the best is shown."
+        ),
+        "problem": _problem_data(case),
+        "initial_pose": _pose_values(case.initial_pose),
+        "target_pose": _pose_values(case.target_pose),
+        "segments": _segments_data(case, best.object_states, best.finger_states),
+        "graph": {
+            "pairwise_coupling": pairwise_coupling,
+            "cost": _finite_or_none(result.relaxed_cost),
+            "success": result.relaxed_success,
+            "mosek_reported_solve_time": result.relaxed_mosek_time,
+            "build_wall_time": result.graph_build_wall_time,
+            "candidates": [
+                {
+                    "source": _source(c.is_largest_flow),
+                    "object_states": [s.name() for s in c.object_states],
+                    "finger_states": [[f.name() for f in s] for s in c.finger_states],
+                    "restriction_cost": _finite_or_none(c.restriction.cost),
+                    "restriction_success": c.restriction.success,
+                    "rounded_cost": _finite_or_none(c.rounded.cost),
+                    "rounded_success": c.rounded.success,
+                }
+                for c in result.candidates
+            ],
+        },
+        "results": {
+            SETTING: {
+                "relaxation": {
+                    "success": best.restriction.success,
+                    "cost": _finite_or_none(best.restriction.cost),
+                    "mosek_reported_solve_time": best.restriction.mosek_time,
+                    "build_wall_time": best.restriction.build_wall_time,
+                    "solve_wall_time": best.restriction.solve_wall_time,
+                    "knot_points": [z.tolist() for z in restriction_knot_points],
+                },
+                "rounding": {
+                    "success": best.rounded.success,
+                    "cost": _finite_or_none(best.rounded.cost),
+                    "snopt_wall_time": best.rounded.wall_time,
+                    "knot_points": [z.tolist() for z in rounded_knot_points],
+                },
+            },
+        },
+    }
+
+
+def _problem_data(case: Case) -> dict:
+    problem = case.problem
+    return {
+        "object_vertices": problem.object_vertices.tolist(),
+        "mass": problem.mass,
+        "table_friction_coeff": problem.table_friction_coeff,
+        "finger_object_friction_coeff": problem.finger_object_friction_coeff,
+        "table_edge_x": problem.table_edge_x if np.isfinite(problem.table_edge_x) else None,
+        "num_fingers": problem.num_fingers,
+        "finger_radius": problem.finger_radius,
+    }
+
+
+def _segments_data(
+    case: Case,
+    object_states: list[ObjectState],
+    finger_states: list[tuple[FingerState, ...]],
+) -> list[dict]:
+    return [
+        {
+            "object_state": object_state.name(),
+            "corners_on_table": object_state.corners_on_table(case.problem.num_faces),
+            "edge_contact": object_state.contact == TableContact.OVERHANG,
+            "fingers": [
+                {
+                    "state": finger.name(),
+                    "face": finger.face_idx,
+                    "is_contact": finger.is_contact,
+                    "beyond_table_edge": finger.beyond_table_edge,
+                }
+                for finger in fingers
+            ],
+        }
+        for object_state, fingers in zip(object_states, finger_states)
+    ]
+
+
+def _source(is_largest_flow: bool) -> str:
+    return "largest flow" if is_largest_flow else "sampled"
+
+
+def _finite_or_none(value: float) -> float | None:
+    return float(value) if np.isfinite(value) else None
+
+
+def _pose_values(pose: PlanarPose) -> list[float]:
+    """Returns (x, z, cos theta, sin theta), with PlanarPose.y as the height z."""
+    return [pose.x, pose.y, float(np.cos(pose.theta)), float(np.sin(pose.theta))]
+
+
+if __name__ == "__main__":
+    main()

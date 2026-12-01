@@ -3,7 +3,9 @@
 A time-expanded graph has one vertex per segment s = 0, …, T − 1 and state σ. Each state has a
 convex set X_σ, the feasible set of a convex program over that state's variables in one segment.
 An edge goes from (s, σ) to (s + 1, σ′) when σ′ is a possible next state of σ. Source edges enter
-the given initial states of segment 0, and target edges leave every vertex of segment T − 1.
+the given initial states of segment 0, and target edges leave the given final states of segment
+T − 1. The graph has a vertex (s, σ) exactly when the vertex is allowed and is on a path from a
+source edge to a target edge through allowed vertices.
 
 The relaxation, as in a GCS, has a flow φₑ ∈ [0, 1] per edge and, per edge, a copy zₑ ∈ φₑ X of
 the set of each vertex it touches. At each vertex the flow and the copies are conserved: the
@@ -88,12 +90,15 @@ def add_time_expanded_graph_relaxation(
     state_programs: dict[Hashable, StateProgram],
     next_states: Callable[[Hashable], list[Hashable]],
     initial_states: list[Hashable],
+    final_states: list[Hashable],
+    is_vertex: Callable[[int, Hashable], bool],
     shared_entries: Callable[[Any], tuple[npt.NDArray[np.object_], npt.NDArray[np.object_]]],
     initial_values: npt.NDArray[np.float64] | None,
     final_values: npt.NDArray[np.float64] | None,
 ) -> list[GraphEdge]:
     """Adds the relaxation of the module docstring to prog and returns the edges.
 
+    is_vertex(s, σ) says whether the vertex (s, σ) is allowed.
     shared_entries maps a state's variables to (first, last), the entries at the segment's first
     and last instant that must agree across an edge. If given, initial_values fixes the first
     entries on source edges and final_values the last entries on target edges.
@@ -112,23 +117,32 @@ def add_time_expanded_graph_relaxation(
         for entry, value in zip(entries, values):
             prog.AddLinearEqualityConstraint(copy.scaled(entry) - value * copy.flow == 0)
 
+    vertices = vertices_on_paths(
+        states, num_segments, next_states, initial_states, final_states, is_vertex
+    )
     edges: list[GraphEdge] = []
     for state in initial_states:
+        if state not in vertices[0]:
+            continue
         phi = prog.NewContinuousVariables(1, "phi")[0]
         v = new_copy(0, state, phi)
         if initial_values is not None:
             add_scaled_equalities(v, shared_entries(v.variables)[0], initial_values)
         edges.append(GraphEdge(phi, None, v))
     for segment in range(num_segments - 1):
-        for state in states:
+        for state in vertices[segment]:
             for next_state in next_states(state):
+                if next_state not in vertices[segment + 1]:
+                    continue
                 phi = prog.NewContinuousVariables(1, "phi")[0]
                 u = new_copy(segment, state, phi)
                 v = new_copy(segment + 1, next_state, phi)
                 for last, first in zip(shared_entries(u.variables)[1], shared_entries(v.variables)[0]):
                     prog.AddLinearEqualityConstraint(u.scaled(last) - v.scaled(first) == 0)
                 edges.append(GraphEdge(phi, u, v))
-    for state in states:
+    for state in final_states:
+        if state not in vertices[num_segments - 1]:
+            continue
         phi = prog.NewContinuousVariables(1, "phi")[0]
         u = new_copy(num_segments - 1, state, phi)
         if final_values is not None:
@@ -139,9 +153,50 @@ def add_time_expanded_graph_relaxation(
         prog.AddBoundingBoxConstraint(0, 1, edge.phi)
     prog.AddLinearEqualityConstraint(sum(e.phi for e in edges if e.u is None) == 1)
     for segment in range(num_segments):
-        for state in states:
+        for state in vertices[segment]:
             _add_conservation_and_cost(prog, edges, segment, state)
     return edges
+
+
+def vertices_on_paths(
+    states: list[Hashable],
+    num_segments: int,
+    next_states: Callable[[Hashable], list[Hashable]],
+    initial_states: list[Hashable],
+    final_states: list[Hashable],
+    is_vertex: Callable[[int, Hashable], bool],
+) -> list[list[Hashable]]:
+    """Returns, per segment s, the states σ with is_vertex(s, σ) that are on a path from
+    initial_states in segment 0 to final_states in segment num_segments − 1 through such vertices.
+
+    The states of each segment are in the order of states.
+    """
+    allowed = [{state for state in states if is_vertex(s, state)} for s in range(num_segments)]
+    reachable = [set(initial_states) & allowed[0]]
+    for s in range(1, num_segments):
+        reachable.append({n for state in reachable[-1] for n in next_states(state)} & allowed[s])
+    reaching = [set(final_states) & reachable[-1]]
+    for s in reversed(range(num_segments - 1)):
+        reaching.insert(
+            0,
+            {state for state in reachable[s] if any(n in reaching[0] for n in next_states(state))},
+        )
+    return [[state for state in states if state in vertices] for vertices in reaching]
+
+
+def holds_values(
+    prog: MathematicalProgram, entries: npt.NDArray[np.object_], values: npt.NDArray[np.float64]
+) -> bool:
+    """Returns whether entries = values satisfies every constraint of prog over only entries that
+    are decision variables, such as the constraints at one knot point."""
+    value_of = {e.get_id(): v for e, v in zip(entries, values) if isinstance(e, Variable)}
+    return all(
+        binding.evaluator().CheckSatisfied(
+            np.array([value_of[v.get_id()] for v in binding.variables()]), 1e-9
+        )
+        for binding in prog.GetAllConstraints()
+        if all(v.get_id() in value_of for v in binding.variables())
+    )
 
 
 def incoming_copies(edges: list[GraphEdge], segment: int) -> list[VertexCopy]:
@@ -153,7 +208,30 @@ def follow_largest_flow(
     edges: list[GraphEdge], result: MathematicalProgramResult
 ) -> list[VertexCopy]:
     """Returns, per segment, the copy reached by taking the largest flow from the source."""
-    current = max((e for e in edges if e.u is None), key=lambda e: result.GetSolution(e.phi)).v
+    return _walk(edges, lambda candidates: max(candidates, key=lambda e: result.GetSolution(e.phi)))
+
+
+def sample_path(
+    edges: list[GraphEdge], result: MathematicalProgramResult, rng: np.random.Generator
+) -> list[VertexCopy]:
+    """Returns, per segment, the copy reached by a walk from the source that takes each outgoing
+    edge with probability proportional to max(φₑ, 0), or uniformly if every φₑ ≤ 0."""
+
+    def pick(candidates: list[GraphEdge]) -> GraphEdge:
+        flows = np.array([max(result.GetSolution(e.phi), 0.0) for e in candidates])
+        if flows.sum() <= 0:
+            return candidates[int(rng.integers(len(candidates)))]
+        return candidates[int(rng.choice(len(candidates), p=flows / flows.sum()))]
+
+    return _walk(edges, pick)
+
+
+def _walk(
+    edges: list[GraphEdge], pick: Callable[[list[GraphEdge]], GraphEdge]
+) -> list[VertexCopy]:
+    """Returns, per segment, the copy reached by a walk from the source that takes the edge
+    pick(candidates) among the source edges, and then among each vertex's outgoing edges."""
+    current = pick([e for e in edges if e.u is None]).v
     path = [current]
     while True:
         outgoing = [
@@ -161,10 +239,10 @@ def follow_largest_flow(
             for e in edges
             if e.u is not None and (e.u.segment, e.u.state) == (current.segment, current.state)
         ]
-        best = max(outgoing, key=lambda e: result.GetSolution(e.phi))
-        if best.v is None:
+        chosen = pick(outgoing)
+        if chosen.v is None:
             return path
-        current = best.v
+        current = chosen.v
         path.append(current)
 
 
@@ -185,10 +263,10 @@ def _add_conservation_and_cost(
     )
     if incoming:
         for cost in incoming[0].state_program.costs:
-            _add_scaled_cost(prog, cost, incoming)
+            add_scaled_cost(prog, cost, incoming)
 
 
-def _add_scaled_cost(prog: MathematicalProgram, cost: Binding, copies: list[VertexCopy]) -> None:
+def add_scaled_cost(prog: MathematicalProgram, cost: Binding, copies: list[VertexCopy]) -> None:
     """Adds the cost of a vertex set, scaled by the flow, summed over the copies of the vertex.
 
     A linear cost aᵀw + b becomes aᵀz + b φ. A convex quadratic cost ½ wᵀQw + bᵀw + c becomes

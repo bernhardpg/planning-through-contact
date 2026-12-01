@@ -27,7 +27,7 @@ vertices' scaled variables, which is linear. No product of a finger's and the ob
 appears.
 """
 
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -58,6 +58,7 @@ from planning_through_contact.planning.planar.time_expanded_graph import (
     VertexCopy,
     add_time_expanded_graph_relaxation,
     follow_largest_flow,
+    holds_values,
     incoming_copies,
 )
 
@@ -108,7 +109,15 @@ def plan(
         prog, problem, num_instants, initial_pose, target_pose
     )
     graphs = [
-        add_finger_graph_relaxation(prog, problem, num_segments, n, initial_finger_positions[j])
+        add_finger_graph_relaxation(
+            prog,
+            problem,
+            num_segments,
+            n,
+            initial_finger_positions[j],
+            lambda state: finger_segment_program(problem, state, n),
+            is_vertex=lambda segment, state: True,
+        )
         for j in range(problem.num_fingers)
     ]
     _add_coupling(prog, graphs, forces, torques, n)
@@ -147,39 +156,86 @@ def add_finger_graph_relaxation(
     num_segments: int,
     n: int,
     initial_finger_position: npt.NDArray[np.float64],
+    segment_program: Callable[[FingerState], StateProgram],
+    is_vertex: Callable[[int, FingerState], bool],
 ) -> list[GraphEdge]:
     """Adds the relaxation of one finger's time-expanded graph to prog and returns its edges.
 
-    The finger starts free, at initial_finger_position.
+    The graph's states are those of finger_graph_states. segment_program(σ) returns the variables
+    and the convex program of state σ over one segment. is_vertex(s, σ) says whether the graph may
+    have the vertex of σ in segment s.
     """
-    states = [
-        FingerState(face_idx, is_contact)
-        for face_idx in range(finger_model.num_faces)
-        for is_contact in (False, True)
-    ]
+    states, initial_states = finger_graph_states(finger_model, n, initial_finger_position)
     return add_time_expanded_graph_relaxation(
         prog,
         states,
         num_segments,
-        {state: finger_segment_program(finger_model, state, n) for state in states},
+        {state: segment_program(state) for state in states},
         lambda state: finger_next_states(finger_model, state),
-        [state for state in states if not state.is_contact],
+        initial_states,
+        states,
+        is_vertex,
         lambda variables: (variables.xs[0], variables.xs[-1]),
         initial_values=initial_finger_position,
         final_values=None,
     )
 
 
+def finger_graph_states(
+    finger_model: FingerModel, n: int, initial_finger_position: npt.NDArray[np.float64]
+) -> tuple[list[FingerState], list[FingerState]]:
+    """Returns the states of a finger's graph, in contact with or free beyond each face, and its
+    initial states: the free states whose constraints on x at the first knot point hold at
+    initial_finger_position."""
+    states = [
+        FingerState(face_idx, is_contact)
+        for face_idx in range(finger_model.num_faces)
+        for is_contact in (False, True)
+    ]
+    initial_states = [
+        state
+        for state in states
+        if not state.is_contact
+        and _holds_initial_position(finger_model, state, n, initial_finger_position)
+    ]
+    return states, initial_states
+
+
+def _holds_initial_position(
+    finger_model: FingerModel, state: FingerState, n: int, position: npt.NDArray[np.float64]
+) -> bool:
+    prog = MathematicalProgram()
+    variables = add_finger_segment_constraints(prog, finger_model, state, n)
+    return holds_values(prog, variables.xs[0], position)
+
+
 def finger_segment_program(finger_model: FingerModel, state: FingerState, n: int) -> StateProgram:
     """Returns the finger's variables over a segment of n knot points, and a convex program for them.
 
-    In contact with face i, x is fixed, fₖ is in the friction cone for k < n − 1, f at the last knot
-    point is 0, and τₖ = (x − r nᵢ) × fₖ. The convex program is the semidefinite relaxation of this
-    program. Free beyond face i, xₖ is beyond the face and f = τ = 0, which is convex, so the convex
-    program is the program itself. The cost is the weighted sum of ‖xₖ₊₁ − xₖ‖² and ‖s fₖ‖². The
-    costs are removed from the convex program and returned, so that it has only constraints.
+    The program is that of add_finger_segment_constraints. In contact, the convex program is its
+    semidefinite relaxation. Free, the program is already convex, and the convex program is the
+    program itself. The costs are removed from the convex program and returned, so that it has
+    only constraints.
     """
     prog = MathematicalProgram()
+    variables = add_finger_segment_constraints(prog, finger_model, state, n)
+    convex_program = MakeSemidefiniteRelaxation(prog) if state.is_contact else prog
+    costs = convex_program.GetAllCosts()
+    for cost in costs:
+        convex_program.RemoveCost(cost)
+    return StateProgram(variables, convex_program, costs)
+
+
+def add_finger_segment_constraints(
+    prog: MathematicalProgram, finger_model: FingerModel, state: FingerState, n: int
+) -> FingerSegmentVariables:
+    """Adds the finger's variables, constraints and cost over a segment of n knot points.
+
+    In contact with face i, x is fixed, fₖ is in the friction cone for k < n − 1, f at the last knot
+    point is 0, and τₖ = (x − r nᵢ) × fₖ, where r is the finger radius and nᵢ the normal of face i.
+    Free beyond face i, xₖ is beyond the face and f = τ = 0. The cost is the weighted sum of
+    ‖xₖ₊₁ − xₖ‖² and ‖s fₖ‖², where s is the force scale.
+    """
     if state.is_contact:
         x = prog.NewContinuousVariables(2, "x")
         add_contact_position_constraints(prog, finger_model, x, state.face_idx)
@@ -218,12 +274,7 @@ def finger_segment_program(finger_model: FingerModel, state: FingerState, n: int
             fs=np.zeros((n, 2), dtype=object),
             taus=np.zeros(n, dtype=object),
         )
-
-    convex_program = MakeSemidefiniteRelaxation(prog) if state.is_contact else prog
-    costs = convex_program.GetAllCosts()
-    for cost in costs:
-        convex_program.RemoveCost(cost)
-    return StateProgram(variables, convex_program, costs)
+    return variables
 
 
 def finger_next_states(finger_model: FingerModel, state: FingerState) -> list[FingerState]:

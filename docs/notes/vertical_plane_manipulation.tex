@@ -1,6 +1,7 @@
 \documentclass[11pt]{article}
 \usepackage{amsmath,amssymb}
 \usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
 
 \title{Manipulating an Object on a Table in a Vertical Plane with Fingers}
 \author{}
@@ -113,6 +114,104 @@ always larger than the friction the finger can apply. The case uses $\mu_F = 1$ 
 Adding the finger-table constraints raised the gap of the one-finger pivot from 0.0 \% to
 11.4 \%. Before, the rounded plan ended with the finger partly inside the table.
 
+\section{Where the gaps of the pivot and the card come from}
+\label{sec:gaps}
+
+With the finger-table constraints, the one-finger pivot and the card have gaps of 10.3 \% and
+14.2 \% (run \texttt{2026-12-01\_14-08-11}). Both gaps come from a loose relaxation, not from SNOPT.
+The pivot's gap closes at no cost. The card's gap falls to 1.4 \% by splitting both fingers'
+positions into 16 intervals each, and no family of constraints we tried closes it. The scripts are
+\texttt{snopt\_from\_many\_starts.py}, \texttt{compare\_tightened\_relaxations.py},
+\texttt{split\_finger\_position\_intervals.py} and \texttt{plot\_finger\_position\_moments.py} in
+\texttt{scripts/vertical\_plane\_manipulation/}, with outputs under
+\texttt{SCRIPT\_OUTPUTS/vertical\_plane\_manipulation/}. Mosek runs on one thread. The relaxation
+\texttt{EQUALITY\_COORDINATES} exists in two versions: the version of
+\texttt{equality\_coordinate\_moment\_relaxation.py} at commit \texttt{5c66c59} (old), and its
+faster rewrite, which gives the same bounds and keeps each variable only in the moment matrices
+that use it (new). Every number below says which version it comes from.
+
+\paragraph{The upper bounds hold.} SNOPT ran from 452 initial guesses per case: the first moments
+of \texttt{EQUALITY\_COORDINATES} (old) and of all products, each with Gaussian noise of 1, 3, 10
+and 30 \% (50 guesses each), and 50 random guesses. On the pivot, all 397 successful solves ended at
+$U = 80.943$. On the card, the lowest cost was 1.2230, against 1.2279 in the earlier run. SNOPT
+started from the tightened relaxations below reached $U = 1.2190$, and 231 further starts with the
+two fingers placed on a grid over the card's faces found nothing lower. The gaps below are against
+$U = 80.943$ and $U = 1.2190$.
+
+\paragraph{Pivot: a bound on the finger that the relaxation does not carry over.} At the target pose
+($\theta = -90^\circ$, $p_z = 0.1$) the finger-table constraint $p_z + \sin\theta\, x_1 + \cos\theta\,
+x_2 \ge r$ reads $x_1 \le 0.085$, where $x_1$ is the finger's coordinate along the top face. The
+finger keeps $x_1$ in all three contact segments, but each segment has its own copy of $x_1$, tied
+to the next by a linear equality. The bound enters the relaxation only through the last segment's
+first moments, so in the pivot segments the relaxation spreads $x_1$ over the face, with a
+standard deviation of 0.053 around the mean 0.085, and the torque $x \times f$ comes out too low.
+We therefore substitute the variables that the linear equalities fix into every quadratic
+constraint, add each constraint that becomes linear as a linear constraint, and copy it to every
+variable that the linear equalities make equal to one of its variables. This fixed variable
+substitution gives $L = 80.943$, a gap of 0.0 \%, in 0.014 s against 0.016 s without it (new
+version, run \texttt{compare\_tightened\_relaxations/2026-12-01\_14-39-46}). The old version gives
+the same. The relaxed finger position then has standard deviation 0 in the contact segments.
+
+\paragraph{Card: the finger positions spread.} In the relaxed solution the top finger sits near
+$x_0 = -0.02$ in the object frame, with a standard deviation of 0.06 over the pinch and the lift,
+while every rounded solution moves it to $x_0 = 0.075$. In the pinch the bottom finger must be past
+the table's edge, at $x_0 \ge 0.018$, and it pushes harder than the top finger by the card's
+weight. To balance the torque, the top finger must then sit further out on the card. The relaxation
+instead averages finger positions on both sides of the card, and the torque constraint holds only
+for the average. The table lists what each change gives. All added constraints held at 15 feasible
+SNOPT solutions, to within $3 \times 10^{-6}$.
+
+\begin{center}
+\begin{tabular}{llrrr}
+  relaxation & version & $L$ & gap & Mosek time \\
+  \hline
+  \texttt{EQUALITY\_COORDINATES} & both & 1.0525 & 13.7 \% & 0.09 s \\
+  all products of linear constraints (Drake) & & 1.0540 & 13.5 \% & 21 s \\
+  one moment matrix per segment & both & 1.0525 & 13.7 \% & 0.3 s \\
+  + fixed variable substitution & both & 1.0786 & 11.5 \% & 0.06 s \\
+  + products of affine quadratic constraints & old & 1.0707 & 12.2 \% & 0.5 s \\
+  + moment matrices over segment boundaries & old & 1.1017 & 9.6 \% & 0.4 s \\
+  + boundaries + affine products + substitution & old & 1.1242 & 7.8 \% & 0.8--1.2 s \\
+  \quad + all products of linear constraints & old & 1.1242 & 7.8 \% & 17 s \\
+  \quad + products of positions and forces of degree 3 and 4 & old & 1.1243 & 7.8 \% & 10 s \\
+  \quad + one moment matrix over the pinch and the lift & old & 1.1242 & 7.8 \% & 3.6 s \\
+  \quad split the top finger's $x_0$ into 16 intervals & old & 1.1714 & 3.9 \% & 20 s in total \\
+  \quad split both fingers' $x_0$ into 2 intervals each & old & 1.1579 & 5.0 \% & 4.3 s in total \\
+  substitution, split the top finger's $x_0$ into 16 intervals & new & 1.1514 & 5.5 \% & 1.4 s in total \\
+  substitution, split both fingers' $x_0$ into 8 intervals each & new & 1.1931 & 2.1 \% & 5.0 s in total \\
+  substitution, split both fingers' $x_0$ into 16 intervals each & new & 1.2018 & 1.4 \% & 19 s in total
+\end{tabular}
+\end{center}
+
+The products of affine quadratic constraints multiply, within a moment matrix, each quadratic
+constraint that is affine on the matrix's affine set (such as the finger-table constraint where the
+rotation is fixed) with the matrix's linear inequalities. The moment matrices over segment
+boundaries hold the last knot point of a segment and the first of the next, so that the two copies
+of that instant share second moments. Both act on the matrices' internals, and the scripts now
+implement neither. The new version drops variables from the boundary matrices, so there they change
+nothing. Mosek reported an unknown status for the boundary matrices alone and for the degree 3 and 4
+products. Splitting $x_0$ solves one relaxation per interval, with $a_i \le x_0 \le a_{i+1}$ in
+every contact segment, and takes the smallest bound. The result is a valid bound since every
+feasible point lies in one interval. With the top finger's $x_0$ fixed at 0.075 (old), the
+relaxation still gives only $L = 1.1795$ (3.2 \%), so the bottom finger's spread accounts for
+part of the remaining gap.
+
+\paragraph{Conclusions.} The pivot's gap is closed by the fixed variable substitution, at no cost.
+The bound it derives holds only for this fixed state sequence: it uses that the finger stays on
+the same face until the final pose. The method is the graph over states, where the sequence is not
+known, so this fix is not part of it. The card's gap comes from the spread of the two finger positions.
+At the first order no family we tried removes it: larger moment matrices, all products of linear
+constraints, and products of positions and forces of degree 3 and 4 each left the bound at 1.124
+(old). Splitting both finger positions into intervals, the first step of spatial branch and bound,
+brings the gap to 2.1 \% with 64 solves and 1.4 \% with 256 solves, at 5 s and 19 s of Mosek time
+in total (new, runs \texttt{split\_finger\_position\_intervals/2026-12-01\_14-39-59} and
+\texttt{2026-12-01\_14-40-13}). Splitting the top finger alone stops near 5.5 \%. The boundary matrices and the affine
+products gave the card 7.8 \% in the old version. Keeping them would need two changes in
+\texttt{equality\_coordinate\_moment\_relaxation.py}: keep the variables of a segment boundary
+together in one moment matrix, or share the variables of that instant between the two segments,
+and multiply the quadratic constraints that are affine on a group's affine set with the group's
+linear inequalities.
+
 \section{The graph over states}
 
 With one time-expanded graph for the object's table states (flat or pivoting on any face or
@@ -123,8 +222,95 @@ semidefinite blocks of 14 to 23 rows and 415{,}601 linear rows, while one finger
 edges, 52 blocks of 9 rows and 15{,}145 linear rows. Each object vertex set carries 2{,}000 to
 3{,}000 rows of products of linear constraints, and the graph puts a copy of it on each edge at the
 vertex. A cheaper relaxation of the object's sets therefore speeds up the graph about as much as
-the restriction. Making the graph version usable is open, and a hill (\texttt{.autolab/hills/pivot-relaxation}) is
-searching for a cheaper relaxation of the restriction, which is also each vertex set of the graph.
+the restriction. A hill (\texttt{.autolab/hills/pivot-relaxation}) then found a relaxation of the
+restriction, \texttt{equality\_coordinate\_moment\_relaxation.py}, with the same bound at 400 to
+700 times less Mosek time, and the object's vertex sets now use it.
+
+\paragraph{The formulation.} Figure~\ref{fig:graph} shows the graphs for the one-finger pivot. The
+object's graph has a vertex per segment and table state, each finger's graph a vertex per segment
+and finger state, and each graph is relaxed as a GCS: a flow per edge and copies of the vertex sets
+scaled by the flows. All graphs are written into one convex program. The only constraints between
+them are that, at each knot point, the object's summed finger force and torque, weighted by its
+flows, equal the fingers' forces and torques, weighted by theirs. The finger-table constraint is
+not in the graphs, since no vertex set holds both the object's pose and a finger's position.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=0.85\textwidth]{figures/graph_formulation.png}
+  \caption{The time-expanded graphs of the object and the finger for the one-finger pivot, with the
+  hand-picked sequence as one path through each.}
+  \label{fig:graph}
+\end{figure}
+
+\paragraph{Open problem: a finger under the box.} On the one-finger pivot (5 segments), the graph's
+bound was $L = 27.47$ in 5 s of Mosek time, against $L = 72.64$ for the restriction to the
+hand-picked sequence and a best plan of $U = 80.94$. The flows were fractional. In segment 2 the
+object's flow was 1.00 on pivoting about corner 0, and the finger's was 0.62 on the left face, 0.31
+free, and 0.07 on the bottom face. The constraints between the graphs only tie sums over all
+states, so the 0.07 on the bottom face is never checked against the object's pose. Whether a finger
+touching the bottom face is above the table depends on the box's tilt and on where along the face
+it touches (Figure~\ref{fig:under}): 3 cm from the lifted end it is inside the table up to a tilt of
+about $10^\circ$. Forbidding a finger on or beyond the face the box lies flat on, which is exact, did
+not change the bound, since in this solution the box was pivoting, not flat.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{figures/finger_under_box.png}
+  \caption{A finger touching the bottom face 3 cm from the lifted end, at four tilts of a box
+  pivoting on its bottom right corner.}
+  \label{fig:under}
+\end{figure}
+
+A set per pair of an object state and a finger state in each segment (Figure~\ref{fig:pairs}),
+holding both programs and the finger-table constraint, with weights that sum to the two graphs'
+flows, removed the bottom-face flow and raised the bound to 43.4. Mosek did not reach an optimal
+status, and the graph then put the finger on the left face, which with $\mu_T = 0.5$ slides the box
+rather than pivoting it. The pairs are per segment, and consecutive segments are tied only through
+the averaged copies, so a sequence that fails over the whole pivot can pass segment by segment.
+Linking the pairs across segments gives a graph per finger whose states are pairs of an object state
+and a finger state.
+
+\paragraph{Making the pairs converge.} Mosek's dual solution grew without bound, which means the
+primal had no strictly feasible point: some weights and flows could only be 0, and some
+coordinates were fixed in every plan, without the program saying so directly. Four changes, each
+valid for every sequence the graph allows, made it converge:
+\begin{itemize}
+  \item the graphs' vertex copies are only tied to the pairs, without their own sets, and each
+    pair carries its program's cost,
+  \item vertices that cannot carry flow are removed: off every path from the start to the goal,
+    with no feasible pair, or with source and target edges into states that cannot hold the
+    initial and target values,
+  \item values that the linear equalities of every pair of a segment fix are fixed at the start of
+    the next segment's pairs, carried forward from the initial values,
+  \item with several fingers, the pairs get bounds on $F$ and $\tau$, and $F = 0$ and $\tau = 0$ in
+    the segments where every finger vertex is free.
+\end{itemize}
+With these, and rounding the largest-flow sequence and 10 sequences sampled from the flows:
+
+\begin{center}
+\begin{tabular}{llrrr}
+  case & pairs & graph $L$ & best $U$ & sequences rounded \\
+  \hline
+  one finger & without & 27.47 & -- & 0 of 9 \\
+  one finger & with & 55.34 & 65.71 & 3 of 4 \\
+  two fingers & without & 27.35 (not optimal) & -- & 0 of 11 \\
+  two fingers & with & 32.88 & 33.16 & 3 of 11
+\end{tabular}
+\end{center}
+
+Mosek takes 0.8 to 1.3 s with pairs, and building the program 5 to 9 s. Without pairs, no sampled
+sequence is feasible: the flows point at strategies that cannot work, and sampling cannot correct
+that. With pairs the graph chose plans cheaper than the hand-picked ones (65.71 against 80.94 with
+one finger, 33.16 against 63.08 with two). The run is
+\texttt{SCRIPT\_OUTPUTS/vertical\_plane\_manipulation\_graph/2026-12-01\_15-09-11}.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{figures/pairwise_coupling.png}
+  \caption{One segment of the pivot, without and with a set per pair of states, with the flows of
+  the run without pairs.}
+  \label{fig:pairs}
+\end{figure}
 
 \section{Limitations}
 
