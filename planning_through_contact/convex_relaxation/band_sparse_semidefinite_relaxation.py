@@ -157,8 +157,49 @@ class BandSparseSemidefiniteRelaxation:
         return np.array(bounding_box_constraints)
 
     def make_relaxation(
-        self, trace_cost: Optional[float] = None, add_l2_norm_cost: bool = False
+        self,
+        trace_cost: Optional[float] = None,
+        add_l2_norm_cost: bool = False,
+        remove_duplicate_constraints: bool = False,
+        multiply_constraints_within_group: bool = True,
+        multiply_constraints_across_groups: bool = True,
+        multiply_bounding_box_constraints: bool = True,
     ) -> MathematicalProgram:
+        """
+        Returns the band sparse SDP relaxation of the program.
+
+        Let xₖ be the variables of group k and x̄ₖ = [1; xₖ]. For every pair of
+        consecutive groups (x, y) = (xₖ, xₖ₊₁) there is one PSD matrix
+
+            Y = L([1; x; y][1; x; y]ᵀ),
+
+        where L replaces each monomial by its own variable. The blocks of
+        consecutive matrices that both stand for xₖxₖᵀ are set equal. The linear constraints are multiplied in pairs: for A[1; x] ≥ 0
+        and B[1; y] ≥ 0 (A and B include the bounding boxes of the group),
+
+            L(A x̄ x̄ᵀ Aᵀ) ≥ 0      (products within a group)
+            L(A x̄ ȳᵀ Bᵀ) ≥ 0      (products across groups)
+            L(B ȳ ȳᵀ Bᵀ) ≥ 0      (products within a group)
+
+        and for the equality constraints A[1; x] = 0 and B[1; y] = 0,
+
+            L(A x̄ x̄ᵀ) = 0,   L(A x̄ ȳᵀ) = 0,   L(B ȳ ȳᵀ) = 0,   L(B ȳ x̄ᵀ) = 0.
+
+        Args:
+            remove_duplicate_constraints: If True, each distinct product is added
+                once. Only the upper triangle of the symmetric matrices is added,
+                the products within group k are added once even though two PSD
+                matrices contain group k, and the products of the equality
+                constraints with the entry 1 of x̄ or ȳ, which are the equality
+                constraints themselves, are left out. The relaxation is the same
+                as with False.
+            multiply_constraints_within_group: If False, the products within a
+                group are left out.
+            multiply_constraints_across_groups: If False, the products across
+                groups are left out.
+            multiply_bounding_box_constraints: If False, the bounding box
+                constraints are added to the relaxation but not multiplied.
+        """
         relaxed_prog = MathematicalProgram()
 
         # First gather variables
@@ -202,7 +243,7 @@ class BandSparseSemidefiniteRelaxation:
             # We enforce yy' == yy'
             y_len = len(self.xs[idx + 1])
             const = X[-y_len:, -y_len:] - X_next[:y_len, :y_len]
-            for c in const.flatten():
+            for c in _entries(const, remove_duplicate_constraints):
                 relaxed_prog.AddLinearEqualityConstraint(c, 0)
 
         # We add independent constraints without any fancy relaxation machinery
@@ -264,21 +305,31 @@ class BandSparseSemidefiniteRelaxation:
             x_bar_y_bar_T = np.block([[1, y.T], [x, xyT]])
             y_bar_y_bar_T = np.block([[1, y.T], [y, yyT]])
 
-            # TODO: Will be adding some constraints multiple times here!
+            # Column 0 of A x̄ x̄ᵀ, A x̄ ȳᵀ, B ȳ ȳᵀ and B ȳ x̄ᵀ is A x̄ or B ȳ, which is
+            # already a constraint.
+            first_col = 1 if remove_duplicate_constraints else 0
+            # The products within group idx are the products within group idx of
+            # the previous PSD matrix, since the blocks for group idx are equal.
+            add_products_within_x = multiply_constraints_within_group and (
+                idx == 0 or not remove_duplicate_constraints
+            )
 
             # A[1; x] = 0 => A[1; x][1; x]' = 0 and A[1; x][1; y]' = 0
-            for c in A.dot(x_bar_x_bar_T).flatten():
-                relaxed_prog.AddLinearEqualityConstraint(c, 0)
-            for c in A.dot(x_bar_y_bar_T).flatten():
-                relaxed_prog.AddLinearEqualityConstraint(c, 0)
-
             # B[1; y] = 0 => B[1; y][1; y]' = 0 and B[1; y][1; x]' = 0
-            for c in B.dot(y_bar_y_bar_T).flatten():
-                relaxed_prog.AddLinearEqualityConstraint(c, 0)
-            for c in B.dot(x_bar_y_bar_T.T).flatten():
-                relaxed_prog.AddLinearEqualityConstraint(c, 0)
+            products = []
+            if add_products_within_x:
+                products.append(A.dot(x_bar_x_bar_T)[:, first_col:])
+            if multiply_constraints_across_groups:
+                products.append(A.dot(x_bar_y_bar_T)[:, first_col:])
+            if multiply_constraints_within_group:
+                products.append(B.dot(y_bar_y_bar_T)[:, first_col:])
+            if multiply_constraints_across_groups:
+                products.append(B.dot(x_bar_y_bar_T.T)[:, first_col:])
+            for product in products:
+                for c in product.flatten():
+                    relaxed_prog.AddLinearEqualityConstraint(c, 0)
 
-        # Add constraints implied by linear equality constraints
+        # Add constraints implied by linear inequality constraints
         for idx in range(self.num_groups - 1):
             x = self.xs[idx]
             y = self.xs[idx + 1]
@@ -302,6 +353,9 @@ class BandSparseSemidefiniteRelaxation:
                 for ineq in self.linear_inequality_constraints[idx + 1]
                 if isinstance(ineq, Binding[BoundingBoxConstraint])
             ]
+            if not multiply_bounding_box_constraints:
+                bboxs_i = []
+                bboxs_j = []
 
             # [b A][1; x] >= 0
             A = linear_bindings_to_homogenuous_form(
@@ -325,14 +379,26 @@ class BandSparseSemidefiniteRelaxation:
             x_bar_y_bar_T = np.block([[1, y.T], [x, xyT]])
             y_bar_y_bar_T = np.block([[1, y.T], [y, yyT]])
 
-            # TODO: Will be adding some constraints multiple times here!
+            # The products within group idx are the products within group idx of
+            # the previous PSD matrix, since the blocks for group idx are equal.
+            add_products_within_x = multiply_constraints_within_group and (
+                idx == 0 or not remove_duplicate_constraints
+            )
+
             # A[1; x] >= 0 and B[1; y] >= 0
             # => A[1; x][1; x]'A' >= 0 and A[1; x][1; y]'B' >= 0 and B[1; y][1; y]'B' >=
-            for c in (A @ x_bar_x_bar_T @ A.T).flatten():
-                relaxed_prog.AddLinearConstraint(c, 0, np.inf)
-            for c in (A @ x_bar_y_bar_T @ B.T).flatten():
-                relaxed_prog.AddLinearConstraint(c, 0, np.inf)
-            for c in (B @ y_bar_y_bar_T @ B.T).flatten():
+            constraints = []
+            if add_products_within_x:
+                constraints.extend(
+                    _entries(A @ x_bar_x_bar_T @ A.T, remove_duplicate_constraints)
+                )
+            if multiply_constraints_across_groups:
+                constraints.extend((A @ x_bar_y_bar_T @ B.T).flatten())
+            if multiply_constraints_within_group:
+                constraints.extend(
+                    _entries(B @ y_bar_y_bar_T @ B.T, remove_duplicate_constraints)
+                )
+            for c in constraints:
                 relaxed_prog.AddLinearConstraint(c, 0, np.inf)
 
         # Quadratic constraints
@@ -508,3 +574,13 @@ class BandSparseSemidefiniteRelaxation:
             X = X.reshape((int(N), int(N)))
             self.relaxed_prog.AddLinearCost(trace_cost * np.trace(X))
         return self.relaxed_prog
+
+
+def _entries(M: NpExpressionArray, upper_triangle_only: bool) -> NpExpressionArray:
+    """
+    Returns the entries of the symmetric matrix M, or only the entries Mᵢⱼ with
+    i ≤ j if upper_triangle_only is True.
+    """
+    if upper_triangle_only:
+        return M[np.triu_indices(M.shape[0])]
+    return M.flatten()

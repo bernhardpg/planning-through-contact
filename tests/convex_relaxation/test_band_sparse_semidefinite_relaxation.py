@@ -136,3 +136,40 @@ def test_band_sparse_sdp_formulation() -> None:
         print(f"Elapsed time: {elapsed_time}")
 
         plot_cos_sine_trajs(r_val)
+
+
+def test_remove_duplicate_constraints_keeps_relaxation() -> None:
+    """
+    Checks that leaving out the duplicate products gives the same optimal cost with
+    fewer constraints. The program has inequalities, bounding boxes and equalities in
+    several groups, so every kind of product is formed.
+    """
+    num_groups = 4
+    prog = BandSparseSemidefiniteRelaxation(num_groups)
+    rs = [prog.new_variables(idx, 2, f"r_{idx}") for idx in range(num_groups)]
+    for idx, r in enumerate(rs):
+        prog.add_quadratic_constraint(idx, idx, r.T.dot(r) - 1, 0, 0)
+        prog.add_bounding_box_constraint(idx, -1, 1, r)
+        prog.add_linear_inequality_constraint(idx, r[0] + r[1] >= -0.5)
+    prog.add_linear_equality_constraint(0, rs[0][1] == 0.5)
+    prog.add_linear_equality_constraint(num_groups - 1, rs[-1][0] == 0.3)
+    for idx in range(num_groups - 1):
+        diff = rs[idx] - rs[idx + 1]
+        prog.add_quadratic_cost(idx, idx + 1, diff.dot(diff))
+
+    def solve(remove_duplicate_constraints: bool) -> tuple[float, int]:
+        relaxed_prog = prog.make_relaxation(
+            remove_duplicate_constraints=remove_duplicate_constraints
+        )
+        result = Solve(relaxed_prog)
+        assert result.is_success()
+        num_constraints = len(relaxed_prog.GetAllConstraints())
+        return result.get_optimal_cost(), num_constraints
+
+    cost, num_constraints = solve(remove_duplicate_constraints=False)
+    cost_no_duplicates, num_constraints_no_duplicates = solve(
+        remove_duplicate_constraints=True
+    )
+
+    assert np.isclose(cost, cost_no_duplicates, atol=1e-5)
+    assert num_constraints_no_duplicates < num_constraints

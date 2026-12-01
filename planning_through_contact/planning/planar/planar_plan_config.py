@@ -189,6 +189,13 @@ class ContactConfig:
     slider_rot_velocity_constraint: Optional[float] = None
     slider_velocity_constraint: Optional[float] = None
     keypoint_velocity_constraint: Optional[float] = None
+    # Add the redundant translational dynamics constraints Rᵀv = c·f next to v = R·c·f
+    add_redundant_dynamics_constraints: bool = True
+    # Options of BandSparseSemidefiniteRelaxation.make_relaxation
+    remove_duplicate_constraints: bool = False
+    multiply_constraints_within_knot_point: bool = True
+    multiply_constraints_across_knot_points: bool = True
+    multiply_bounding_box_constraints: bool = True
 
     def __str__(self) -> str:
         field_strings = [

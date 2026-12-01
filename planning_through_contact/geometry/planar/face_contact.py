@@ -473,16 +473,19 @@ class FaceContactMode(AbstractContactMode):
                 )
             self.constraints["translational_dynamics"].append(np.array(constraint))
 
-            trans_vel_constraint = R_WB.T @ v_WB - (c_f * f_c_B)
-            constraint = []
-            for c in trans_vel_constraint.flatten():
-                c = self.prog_wrapper.add_quadratic_constraint(
-                    k, k + 1, c, 0, 0, hessian_type=kIndefinite
-                )
-                constraint.append(c)
-                self.redundant_constraints.append(c)
+            if self.config.contact_config.add_redundant_dynamics_constraints:
+                trans_vel_constraint = R_WB.T @ v_WB - (c_f * f_c_B)
+                constraint = []
+                for c in trans_vel_constraint.flatten():
+                    c = self.prog_wrapper.add_quadratic_constraint(
+                        k, k + 1, c, 0, 0, hessian_type=kIndefinite
+                    )
+                    constraint.append(c)
+                    self.redundant_constraints.append(c)
 
-            self.constraints["translational_dynamics_red"].append(np.array(constraint))
+                self.constraints["translational_dynamics_red"].append(
+                    np.array(constraint)
+                )
 
             c_tau = self.config.dynamics_config.tau_max**-2
             torque = c_tau * cross_2d(p_Bc, f_c_B)
@@ -778,9 +781,14 @@ class FaceContactMode(AbstractContactMode):
             self.relaxed_prog = MakeSemidefiniteRelaxation(self.reduced_prog)
         else:
             if self.config.use_band_sparsity:
+                contact_config = self.config.contact_config
                 self.relaxed_prog = self.prog_wrapper.make_relaxation(
-                    trace_cost=self.config.contact_config.cost.trace,
+                    trace_cost=contact_config.cost.trace,
                     add_l2_norm_cost=add_l2_norm_cost,
+                    remove_duplicate_constraints=contact_config.remove_duplicate_constraints,
+                    multiply_constraints_within_group=contact_config.multiply_constraints_within_knot_point,
+                    multiply_constraints_across_groups=contact_config.multiply_constraints_across_knot_points,
+                    multiply_bounding_box_constraints=contact_config.multiply_bounding_box_constraints,
                 )
             else:
                 self.relaxed_prog = self.prog_wrapper.make_full_relaxation(
