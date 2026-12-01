@@ -1,0 +1,125 @@
+import numpy as np
+import numpy.typing as npt
+import pytest
+from pydrake.solvers import MathematicalProgram, MosekSolver, SolutionResult
+from pydrake.symbolic import Variables
+
+from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
+    make_relaxation,
+)
+
+
+def _bilinear_program() -> tuple[MathematicalProgram, list[Variables]]:
+    """Returns the program over x = (a, b, c, d, e) with
+
+        a + b = 2,  c = a d,  a − d ≤ 1.5,
+        a, b ∈ [0, 2],  c ∈ [−4, 4],  d ∈ [−1, 1],  e ∈ [−3, 3]
+
+    and the cost of _cost, and the groups {a, c, d}, {a, b, d} and {e}.
+    """
+    prog = MathematicalProgram()
+    a, b, c, d, e = prog.NewContinuousVariables(5, "x")
+    prog.AddBoundingBoxConstraint([0, 0, -4, -1, -3], [2, 2, 4, 1, 3], [a, b, c, d, e])
+    prog.AddLinearEqualityConstraint(a + b == 2)
+    prog.AddLinearConstraint(a - d <= 1.5)
+    # a d − c = 0, as ½ (a, c, d)ᵀ Q (a, c, d) + (0, −1, 0)ᵀ (a, c, d).
+    Q = np.zeros((3, 3))
+    Q[0, 2] = Q[2, 0] = 1.0
+    prog.AddQuadraticConstraint(Q, np.array([0.0, -1.0, 0.0]), 0.0, 0.0, [a, c, d])
+    prog.AddQuadraticCost(_cost(np.array([a, b, c, d, e])))
+    groups = [Variables([a, c, d]), Variables([a, b, d]), Variables([e])]
+    return prog, groups
+
+
+def _cost(x: npt.NDArray) -> object:
+    """Returns (a − d)² + c + (e − 1)² for x = (a, b, c, d, e)."""
+    a, _, c, d, e = x
+    return (a - d) ** 2 + c + (e - 1) ** 2
+
+
+def _feasible_points(num_points: int) -> list[npt.NDArray[np.float64]]:
+    """Returns feasible points of _bilinear_program, sampled with a fixed seed."""
+    rng = np.random.default_rng(0)
+    points = []
+    while len(points) < num_points:
+        a, d, e = rng.uniform(0, 2), rng.uniform(-1, 1), rng.uniform(-3, 3)
+        if a - d <= 1.5:
+            points.append(np.array([a, 2 - a, a * d, d, e]))
+    return points
+
+
+def test_every_feasible_point_is_a_first_moment():
+    """Fixing x to a feasible point x̄ leaves the relaxation feasible, with cost at most the
+    program's cost at x̄. A row that cut off the moments of x̄ could make the relaxation infeasible
+    or raise its cost, so this checks that no row does. The tolerance covers the ridge on convex
+    costs."""
+    prog, groups = _bilinear_program()
+    x = prog.decision_variables()
+    for xbar in _feasible_points(5):
+        relaxation = make_relaxation(prog, groups, "pivot")
+        relaxation.AddBoundingBoxConstraint(xbar, xbar, x)
+        result = MosekSolver().Solve(relaxation)
+        assert result.is_success()
+        assert result.get_optimal_cost() <= _cost(xbar) + 1e-6
+
+
+def test_bound_is_below_the_optimal_cost():
+    """The relaxation's optimal cost is at most the cost of every feasible point."""
+    prog, groups = _bilinear_program()
+    result = MosekSolver().Solve(make_relaxation(prog, groups, "pivot"))
+    assert result.is_success()
+    costs = [_cost(xbar) for xbar in _feasible_points(200)]
+    assert result.get_optimal_cost() <= min(costs) + 1e-6
+
+
+def test_unsupported_constraint_raises():
+    """A constraint that is not linear, a bounding box or quadratic raises."""
+    prog, groups = _bilinear_program()
+    prog.AddLorentzConeConstraint(prog.decision_variables()[:3])
+    with pytest.raises(ValueError, match="constraints"):
+        make_relaxation(prog, groups, "pivot")
+
+
+def test_unsupported_cost_raises():
+    """A cost that is not linear or quadratic raises."""
+    prog, groups = _bilinear_program()
+    prog.AddL2NormCost(np.eye(2), np.zeros(2), prog.decision_variables()[:2])
+    with pytest.raises(ValueError, match="costs"):
+        make_relaxation(prog, groups, "pivot")
+
+
+def test_nonconvex_cost_without_second_moments_raises():
+    """A nonconvex cost term on variables without second moments raises."""
+    prog, groups = _bilinear_program()
+    e = prog.decision_variables()[4]
+    prog.AddQuadraticCost(-(e**2))
+    with pytest.raises(ValueError, match="nonconvex"):
+        make_relaxation(prog, groups, "pivot")
+
+
+def test_quadratic_constraint_across_groups_raises():
+    """A quadratic constraint whose quadratic variables are in no single group raises."""
+    prog, groups = _bilinear_program()
+    a, e = prog.decision_variables()[[0, 4]]
+    prog.AddQuadraticConstraint(a * e, 0.0, 1.0)
+    with pytest.raises(ValueError, match="No group holds"):
+        make_relaxation(prog, groups, "pivot")
+
+
+def test_cost_term_across_groups_raises():
+    """A quadratic cost term whose variables are in no single group raises."""
+    prog, groups = _bilinear_program()
+    a, e = prog.decision_variables()[[0, 4]]
+    prog.AddQuadraticCost((a + e) ** 2)
+    with pytest.raises(ValueError, match="No group holds"):
+        make_relaxation(prog, groups, "pivot")
+
+
+def test_inconsistent_linear_equalities_give_an_infeasible_relaxation():
+    """Linear equalities with no solution give a relaxation that MOSEK reports infeasible."""
+    prog, groups = _bilinear_program()
+    a, b = prog.decision_variables()[:2]
+    prog.AddLinearEqualityConstraint(a + b == 3)
+    relaxation = make_relaxation(prog, groups, "pivot")
+    result = MosekSolver().Solve(relaxation)
+    assert result.get_solution_result() == SolutionResult.kInfeasibleConstraints

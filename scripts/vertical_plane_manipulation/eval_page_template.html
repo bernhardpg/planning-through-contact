@@ -1,0 +1,1007 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vertical Plane Cases</title>
+<style>
+:root {
+  --bg: #f5f6f7; --surface: #ffffff; --fg: #15181d; --muted: #5b606b; --line: #dde0e5; --grid: #eceef1;
+  --accent: #2a78d6; --bad: #d03b3b; --ok: #129a6a;
+  --s0: #2a78d6; --s1: #e0611f; --s2: #1baf7a; --s3: #b26fd6;
+  --table: #c9ccd2; --tableline: #8b919c; --target: #5b606b;
+  --font-text: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #131519; --surface: #1b1e23; --fg: #eceef1; --muted: #a2a7b1; --line: #2d3139; --grid: #24282f;
+    --accent: #4b93ea; --bad: #e66767; --ok: #2cc58c;
+    --s0: #4b93ea; --s1: #f07a3c; --s2: #2cc58c; --s3: #c58ff0;
+    --table: #3a3f48; --tableline: #6b717c; --target: #a2a7b1;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #131519; --surface: #1b1e23; --fg: #eceef1; --muted: #a2a7b1; --line: #2d3139; --grid: #24282f;
+  --accent: #4b93ea; --bad: #e66767; --ok: #2cc58c;
+  --s0: #4b93ea; --s1: #f07a3c; --s2: #2cc58c; --s3: #c58ff0;
+  --table: #3a3f48; --tableline: #6b717c; --target: #a2a7b1;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-text); font-size: 14px; line-height: 1.45; }
+.wrap { max-width: 1400px; margin: 0 auto; padding: 20px 16px 64px; display: grid; gap: 18px; min-width: 0; }
+h1 { font-size: 22px; font-weight: 600; margin: 0; }
+h2 { font-size: 16px; font-weight: 600; margin: 0; display: inline; }
+.sub { font-size: 12.5px; color: var(--muted); }
+.mono { font-family: var(--font-mono); }
+section { display: grid; gap: 8px; min-width: 0; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; display: grid; gap: 8px; min-width: 0; }
+.head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.info { font: inherit; font-size: 13px; border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 2px; }
+.info:hover { color: var(--accent); }
+.infobox { display: none; font-size: 12.5px; color: var(--muted); border-left: 3px solid var(--line); padding: 4px 10px; max-width: 100ch; }
+.infobox.open { display: block; }
+.infobox ul { margin: 0; padding-left: 18px; }
+.bar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 8px 0; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 6px; font-size: 12.5px; color: var(--fg); align-items: center; }
+.lg { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; background: var(--surface); cursor: pointer; font: inherit; font-size: 12.5px; color: var(--fg); }
+.lg.off { opacity: 0.4; text-decoration: line-through; }
+.lg.static { cursor: default; }
+.lg svg { flex: none; }
+.btn { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--fg); cursor: pointer; min-width: 34px; }
+.btn:hover { border-color: var(--accent); }
+.btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.scroll { overflow-x: auto; max-width: 100%; }
+table.res { border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+table.res th, table.res td { padding: 3px 9px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.res th { font-weight: 500; color: var(--muted); }
+table.res th:first-child, table.res td:first-child { text-align: left; }
+table.res td { font-family: var(--font-mono); }
+table.res tr.click { cursor: pointer; }
+table.res tr.click:hover td { background: color-mix(in oklab, var(--accent) 10%, transparent); }
+table.res.rd td:first-child { white-space: normal; min-width: 110px; font-family: var(--font-text); }
+table.res th.ctr { text-align: center; }
+table.res th.sect { text-align: left; color: var(--fg); padding-top: 8px; }
+table.res tr.cur td { background: color-mix(in oklab, var(--accent) 14%, transparent); }
+.no { color: var(--bad); }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+.thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.thumb { cursor: pointer; }
+.thumb:hover, .thumb.cur { border-color: var(--accent); }
+.thumb .name { font-weight: 600; font-size: 13px; }
+.thumb .nums { font-family: var(--font-mono); font-size: 11.5px; display: grid; gap: 1px; }
+svg { display: block; }
+svg text { font-family: var(--font-mono); }
+.charts { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.costpanels { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.costpanel { cursor: pointer; border: 1px solid transparent; border-radius: 6px; }
+.costpanel:hover, .costpanel.cur { border-color: var(--accent); }
+.stepbar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.stepbar input[type="range"] { flex: 1 1 200px; accent-color: var(--accent); }
+.main { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, 1fr); gap: 12px; align-items: start; }
+@media (max-width: 900px) { .main { grid-template-columns: minmax(0, 1fr); } }
+.chip { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); font-family: var(--font-mono); }
+.chips { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+#tip { position: fixed; z-index: 20; pointer-events: none; background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.15); max-width: 320px; display: none; font-family: var(--font-mono); }
+.gifs { display: flex; flex-wrap: wrap; gap: 10px; }
+.gifs figure { margin: 0; display: grid; gap: 4px; }
+.gifs img { max-width: min(100%, 420px); border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+details summary { cursor: pointer; font-weight: 600; }
+.casebtns { display: flex; flex-wrap: wrap; gap: 4px; }
+</style>
+</head>
+<body>
+<script type="application/json" id="data">/*DATA*/</script>
+<div class="wrap">
+  <header>
+    <h1>Vertical plane cases</h1>
+    <div class="head"><span class="sub" id="runline"></span><button class="info" data-info="i-run" aria-label="about this run">ⓘ</button></div>
+    <div class="infobox" id="i-run"></div>
+  </header>
+
+  <div class="bar" id="globalbar"></div>
+
+  <section>
+    <div class="head"><h2>Results per setting</h2><span class="sub">click a case row to open it</span><button class="info" data-info="i-sum" aria-label="about the tables">ⓘ</button></div>
+    <div class="infobox" id="i-sum"><ul>
+      <li>L: the cost of the semidefinite relaxation (a lower bound on the cost of the nonconvex program of this case's fixed state sequence, not of any other sequence).</li>
+      <li>U: the cost of SNOPT's rounding, started from the relaxation's first moments.</li>
+      <li>gap = (U − L)/U, from the same setting's L and U, only when both solves succeeded.</li>
+      <li>build wall and solve wall: wall times to build the relaxation and to solve it with MOSEK. MOSEK reported: MOSEK's own solve time. SNOPT wall: wall time of the rounding.</li>
+    </ul></div>
+    <div class="card scroll"><table class="res" id="sumtable"></table></div>
+    <div class="card scroll"><table class="res" id="casetable"></table></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Cost per case</h2><span class="sub">L faded bar, U mark, each case on its own scale</span></div>
+    <div class="card"><div class="legend" id="costlegend"></div><div class="costpanels" id="costpanels"></div></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Time per case</h2><span class="sub">wall times stacked, MOSEK's reported time as the outlined bar beside them</span><button class="info" data-info="i-time" aria-label="about the time chart">ⓘ</button></div>
+    <div class="infobox" id="i-time">The stack is the wall time to build the relaxation, to solve it, and of the SNOPT rounding. The outlined bar is MOSEK's reported solve time, drawn beside the stack and not inside it. On the log axis each part spans from the sum of the parts below it to the sum including it.</div>
+    <div class="card"><div class="legend" id="timelegend"></div><div class="scroll" id="timechart"></div></div>
+  </section>
+
+  <section>
+    <div class="head"><h2>Every case</h2><span class="sub">object at each segment boundary, finger paths, target dashed grey. Click to open</span></div>
+    <div class="legend" id="thumblegend"></div>
+    <div class="thumbs" id="thumbs"></div>
+  </section>
+
+  <section id="opened">
+    <div class="head"><h2 id="casetitle"></h2><span class="sub">↑ ↓ change case, ← → change knot point</span></div>
+    <div class="casebtns" id="casebtns"></div>
+    <div class="sub" id="casedesc"></div>
+    <div class="card">
+      <div class="stepbar">
+        <button class="btn" id="first" aria-label="first knot point">⏮</button>
+        <button class="btn" id="prev" aria-label="previous knot point">◀</button>
+        <button class="btn" id="next" aria-label="next knot point">▶</button>
+        <button class="btn" id="last" aria-label="last knot point">⏭</button>
+        <input type="range" id="slider" min="0" max="0" value="0" aria-label="knot point">
+        <span class="mono" id="stepnum"></span>
+      </div>
+      <div class="chips" id="statechips"></div>
+    </div>
+    <div class="main">
+      <div class="card">
+        <div class="head"><h2>Knot point</h2><button class="info" data-info="i-scene" aria-label="about the figure">ⓘ</button></div>
+        <div class="infobox" id="i-scene"><ul>
+          <li>World frame: x horizontal, z up, table top at z = 0.</li>
+          <li>Relaxed: the relaxation's first moments, with the pose drawn from the first moments of cos θ and sin θ as they are, which need not be a rotation.</li>
+          <li>Friction cones: at a finger contact, the forces −c_n n + c_t t with |c_t| ≤ ν c_n, where n is the face normal and ν the finger and object coefficient. At a table contact (a corner on the table or the edge point), the forces with |λ_t| ≤ μ λ_n, where μ is the table's coefficient. A sliding contact has λ_t = −d μ λ_n on the cone's boundary.</li>
+          <li>Forces act at the first n − 1 knot points of a segment, so the last knot point has none.</li>
+        </ul></div>
+        <div id="scene"></div>
+        <div class="legend" id="scenelegend"></div>
+      </div>
+      <div class="card">
+        <div class="head"><h2>Numbers at this knot point</h2><button class="info" data-info="i-read" aria-label="about the numbers">ⓘ</button></div>
+        <div class="infobox" id="i-read"><ul>
+          <li>Finger force in the object frame: normal c_n = −nᵀf and tangential c_t = tᵀf. Friction use = |c_t| / (ν c_n), at most 1.</li>
+          <li>Table force in the world frame: λ_n vertical, λ_t horizontal. Friction use = |λ_t| / (μ λ_n).</li>
+          <li>Cost terms: the weighted terms of the cost between this knot point and the next, with the weights below. For the relaxed solution they are evaluated at the first moments and do not add up to L.</li>
+        </ul><div id="weights"></div></div>
+        <div class="scroll" id="readout"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="head"><h2>Cost up to each knot point</h2><span class="sub">click to go to a knot point</span></div>
+      <div id="cumchart"></div>
+      <div class="legend" id="cumlegend"></div>
+    </div>
+    <details class="card" id="gifbox"><summary>GIFs of the run (matplotlib)</summary><div class="gifs" id="gifs"></div></details>
+  </section>
+</div>
+<div id="tip"></div>
+<script>
+const DATA = JSON.parse(document.getElementById("data").textContent)
+const SETTINGS = DATA.settings
+const CASES = DATA.cases
+const N_PER_SEGMENT = DATA.num_knot_points_per_segment
+const KINDS = ["relaxation", "rounding"]
+const KIND_LABEL = { relaxation: "relaxed (first moments)", rounding: "rounded (SNOPT)" }
+const TIME_PARTS = [
+  { key: "t_build", label: "build relaxation, wall", value: (r) => r.relaxation.build_wall_time, opacity: 0.35 },
+  { key: "t_solve", label: "solve relaxation, wall", value: (r) => r.relaxation.solve_wall_time, opacity: 0.75 },
+  { key: "t_snopt", label: "SNOPT rounding, wall", value: (r) => r.rounding.snopt_wall_time, opacity: 1.0 },
+]
+const LAYERS = [
+  ["target", "target pose"], ["trails", "paths"], ["cones", "friction cones"], ["forces", "forces"],
+]
+
+let caseIdx = 0
+let knot = 0
+let logTime = true
+const hidden = new Set()
+try {
+  JSON.parse(localStorage.getItem("vpmHidden") || "[]").forEach((k) => hidden.add(k))
+} catch (err) { /* storage unavailable */ }
+
+const SVGNS = "http://www.w3.org/2000/svg"
+function el(tag, attrs, parent) {
+  const node = document.createElementNS(SVGNS, tag)
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v)
+  if (parent) parent.appendChild(node)
+  return node
+}
+function h(tag, attrs, parent, html) {
+  const node = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v)
+  if (html !== undefined) node.innerHTML = html
+  if (parent) parent.appendChild(node)
+  return node
+}
+const colour = (si) => `var(--s${si % 4})`
+const fmt = (v, d = 4) => (v === null || v === undefined || !isFinite(v)) ? "–" : Number(v).toPrecision(d)
+const fmtS = (v) => (v === null || v === undefined) ? "–" : (v < 1 ? `${(v * 1000).toFixed(0)} ms` : `${v.toFixed(2)} s`)
+const fmtPct = (v) => (v === null || v === undefined) ? "–" : `${(100 * v).toFixed(1)} %`
+const settingOn = (s) => !hidden.has(s)
+const seriesOn = (s, kind) => settingOn(s) && !hidden.has(kind)
+
+function toggle(key) {
+  if (hidden.has(key)) hidden.delete(key)
+  else hidden.add(key)
+  try { localStorage.setItem("vpmHidden", JSON.stringify([...hidden])) } catch (err) { /* storage unavailable */ }
+  render()
+}
+
+const tip = document.getElementById("tip")
+function showTip(ev, html) {
+  tip.innerHTML = html
+  tip.style.display = "block"
+  const x = Math.min(ev.clientX + 14, window.innerWidth - tip.offsetWidth - 8)
+  tip.style.left = `${Math.max(4, x)}px`
+  tip.style.top = `${ev.clientY + 14}px`
+}
+function hideTip() { tip.style.display = "none" }
+function hover(node, html) {
+  node.addEventListener("mousemove", (ev) => showTip(ev, typeof html === "function" ? html() : html))
+  node.addEventListener("mouseleave", hideTip)
+}
+
+// Line styles: rounded solid, relaxed dashed, failed rounding dotted.
+function dashOf(result, kind) {
+  if (kind === "relaxation") return "6 4"
+  return result.rounding.success ? "" : "1.5 3"
+}
+function seriesLabel(s, kind, result) {
+  if (kind === "relaxation") return `${s}, relaxed`
+  return result.rounding.success ? `${s}, rounded` : `${s}, rounding failed`
+}
+
+// Legend entries. Each toggles a key of hidden.
+function swatchLine(dash, stroke, width = 26) {
+  const svg = el("svg", { width, height: 10 })
+  el("line", { x1: 1, y1: 5, x2: width - 1, y2: 5, stroke, "stroke-width": 2.2, "stroke-dasharray": dash || "" }, svg)
+  return svg
+}
+function legendButton(parent, key, symbol, label) {
+  const b = h("button", { class: "lg" + (hidden.has(key) ? " off" : ""), type: "button", "aria-pressed": String(!hidden.has(key)) }, parent)
+  b.appendChild(symbol)
+  h("span", {}, b, label)
+  b.addEventListener("click", () => toggle(key))
+  return b
+}
+function settingSwatch(si) {
+  const svg = el("svg", { width: 12, height: 12 })
+  el("rect", { x: 1, y: 1, width: 10, height: 10, rx: 2, fill: colour(si) }, svg)
+  return svg
+}
+function settingsAndKindsLegend(parent, withFailed) {
+  SETTINGS.forEach((s, si) => legendButton(parent, s, settingSwatch(si), s))
+  legendButton(parent, "relaxation", swatchLine("6 4", "var(--fg)"), "relaxed")
+  legendButton(parent, "rounding", swatchLine("", "var(--fg)"), "rounded")
+  if (withFailed) {
+    const b = legendButton(parent, "rounding", swatchLine("1.5 3", "var(--fg)"), "rounding failed")
+    b.title = "toggles with rounded"
+  }
+}
+
+// Geometry. A pose is (x, z, c, s) with R = [[c, −s], [s, c]], used as it is for first moments too.
+const rot = (pose, v) => [pose[2] * v[0] - pose[3] * v[1], pose[3] * v[0] + pose[2] * v[1]]
+function toWorld(pose, v) {
+  const r = rot(pose, v)
+  return [pose[0] + r[0], pose[1] + r[1]]
+}
+function faceOf(vertices, i) {
+  const a = vertices[i]
+  const b = vertices[(i + 1) % vertices.length]
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1])
+  const t = [(b[0] - a[0]) / len, (b[1] - a[1]) / len]
+  return { start: a, end: b, t, n: [t[1], -t[0]] }
+}
+const segmentOf = (c, i) => Math.min(Math.floor(i / (N_PER_SEGMENT - 1)), c.segments.length - 1)
+const numKnots = (c) => c.results[SETTINGS[0]].rounding.knot_points.length
+
+// The bounds of everything drawn for a case, in the world frame.
+function caseBounds(c) {
+  const pts = []
+  const V = c.problem.object_vertices
+  const r = c.problem.finger_radius
+  for (const s of SETTINGS) for (const kind of KINDS) {
+    for (const k of c.results[s][kind].knot_points) {
+      V.forEach((v) => pts.push(toWorld(k.pose, v)))
+      k.finger_positions.forEach((x) => {
+        const w = toWorld(k.pose, x)
+        pts.push([w[0] - r, w[1] - r], [w[0] + r, w[1] + r])
+      })
+    }
+  }
+  V.forEach((v) => pts.push(toWorld(c.target_pose, v)))
+  pts.push([pts[0][0], 0])
+  if (c.problem.table_edge_x !== null) pts.push([c.problem.table_edge_x, 0])
+  const xs = pts.map((p) => p[0])
+  const zs = pts.map((p) => p[1])
+  return { x0: Math.min(...xs), x1: Math.max(...xs), z0: Math.min(...zs, 0), z1: Math.max(...zs) }
+}
+
+// A view maps the world frame to SVG pixels, with z up.
+function makeView(c, width, pad, minAspect) {
+  const b = caseBounds(c)
+  const w = b.x1 - b.x0
+  let hgt = b.z1 - b.z0
+  const p = pad * Math.max(w, hgt)
+  const x0 = b.x0 - p
+  const x1 = b.x1 + p
+  let z0 = b.z0 - p
+  let z1 = b.z1 + p
+  if ((z1 - z0) / (x1 - x0) < minAspect) {
+    const extra = minAspect * (x1 - x0) - (z1 - z0)
+    z1 += extra * 0.75
+    z0 -= extra * 0.25
+  }
+  const k = width / (x1 - x0)
+  const height = (z1 - z0) * k
+  return { x0, x1, z0, z1, k, width, height, X: (x) => (x - x0) * k, Z: (z) => (z1 - z) * k }
+}
+const ptsAttr = (view, pts) => pts.map((p) => `${view.X(p[0]).toFixed(1)},${view.Z(p[1]).toFixed(1)}`).join(" ")
+
+function drawTable(svg, c, view) {
+  const edge = c.problem.table_edge_x
+  const right = edge === null ? view.x1 : edge
+  el("rect", { x: 0, y: view.Z(0), width: Math.max(0, view.X(right)), height: Math.max(0, view.height - view.Z(0)), fill: "var(--table)" }, svg)
+  el("line", { x1: 0, y1: view.Z(0), x2: view.X(right), y2: view.Z(0), stroke: "var(--tableline)", "stroke-width": 1.2 }, svg)
+  if (edge !== null) {
+    el("circle", { cx: view.X(edge), cy: view.Z(0), r: 2.5, fill: "var(--tableline)" }, svg)
+  }
+}
+function drawTarget(svg, c, view, width) {
+  const pts = c.problem.object_vertices.map((v) => toWorld(c.target_pose, v))
+  el("polygon", { points: ptsAttr(view, pts), fill: "none", stroke: "var(--target)", "stroke-width": width, "stroke-dasharray": "4 3" }, svg)
+}
+function drawObject(svg, c, view, knotPoint, stroke, dash, opacity, width) {
+  const pts = c.problem.object_vertices.map((v) => toWorld(knotPoint.pose, v))
+  return el("polygon", { points: ptsAttr(view, pts), fill: stroke, "fill-opacity": 0.06 * opacity, stroke, "stroke-opacity": opacity, "stroke-width": width, "stroke-dasharray": dash, "stroke-linejoin": "round" }, svg)
+}
+function drawFingers(svg, c, view, knotPoint, stroke, dash, width) {
+  const r = c.problem.finger_radius
+  return knotPoint.finger_positions.map((x, j) => {
+    const w = toWorld(knotPoint.pose, x)
+    const g = el("g", {}, svg)
+    el("circle", { cx: view.X(w[0]), cy: view.Z(w[1]), r: Math.max(2, r * view.k), fill: "var(--surface)", "fill-opacity": 0.7, stroke, "stroke-width": width, "stroke-dasharray": dash }, g)
+    if (view.k * r > 6) {
+      const t = el("text", { x: view.X(w[0]), y: view.Z(w[1]) + 3.5, "text-anchor": "middle", "font-size": 10, fill: stroke }, g)
+      t.textContent = j
+    }
+    return g
+  })
+}
+function drawPaths(svg, c, view, knotPoints, stroke, dash, width, opacity) {
+  for (const j of range(c.problem.num_fingers)) {
+    const pts = knotPoints.map((k) => toWorld(k.pose, k.finger_positions[j]))
+    el("polyline", { points: ptsAttr(view, pts), fill: "none", stroke, "stroke-width": width, "stroke-dasharray": dash, "stroke-opacity": opacity }, svg)
+  }
+  const com = knotPoints.map((k) => [k.pose[0], k.pose[1]])
+  el("polyline", { points: ptsAttr(view, com), fill: "none", stroke, "stroke-width": width * 0.8, "stroke-dasharray": dash, "stroke-opacity": opacity * 0.6 }, svg)
+}
+
+// The contacts of knot point i of a case: where each acts, its cone and its force, in the world frame.
+function contactsAt(c, i, knotPoint) {
+  const seg = c.segments[segmentOf(c, i)]
+  const V = c.problem.object_vertices
+  const r = c.problem.finger_radius
+  const nu = c.problem.finger_object_friction_coeff
+  const mu = c.problem.table_friction_coeff
+  const isLast = i === numKnots(c) - 1
+  const out = []
+  seg.fingers.forEach((f, j) => {
+    if (!f.is_contact) return
+    const face = faceOf(V, f.face)
+    const x = knotPoint.finger_positions[j]
+    const point = toWorld(knotPoint.pose, [x[0] - r * face.n[0], x[1] - r * face.n[1]])
+    const fB = knotPoint.finger_forces[j]
+    const cn = -(face.n[0] * fB[0] + face.n[1] * fB[1])
+    const ct = face.t[0] * fB[0] + face.t[1] * fB[1]
+    out.push({
+      label: `finger ${j} on face ${f.face}`, kind: "finger", point,
+      axis: rot(knotPoint.pose, [-face.n[0], -face.n[1]]), coeff: nu, isLast,
+      force: rot(knotPoint.pose, fB), normal: cn, tangential: ct,
+    })
+  })
+  seg.corners_on_table.forEach((ci) => {
+    const lam = knotPoint.table_forces[ci]
+    out.push({
+      label: `corner ${ci} on table`, kind: "table", point: toWorld(knotPoint.pose, V[ci]),
+      axis: [0, 1], coeff: mu, isLast, force: lam, normal: lam[1], tangential: lam[0],
+    })
+  })
+  if (seg.edge_contact) {
+    const lam = knotPoint.edge_force
+    out.push({
+      label: "table edge point", kind: "edge", point: [c.problem.table_edge_x, 0],
+      axis: [0, 1], coeff: mu, isLast, force: lam, normal: lam[1], tangential: lam[0],
+    })
+  }
+  return out
+}
+function maxForce(c) {
+  let m = 1e-9
+  for (const s of SETTINGS) for (const kind of KINDS) {
+    c.results[s][kind].knot_points.forEach((k, i) => {
+      contactsAt(c, i, k).forEach((ct) => { m = Math.max(m, Math.hypot(ct.force[0], ct.force[1])) })
+    })
+  }
+  return m
+}
+function drawCone(svg, view, contact, stroke, length) {
+  const a = Math.atan(contact.coeff)
+  const turn = (v, ang) => [Math.cos(ang) * v[0] - Math.sin(ang) * v[1], Math.sin(ang) * v[0] + Math.cos(ang) * v[1]]
+  const p = contact.point
+  const l = turn(contact.axis, a)
+  const rr = turn(contact.axis, -a)
+  const pts = [p, [p[0] + length * l[0], p[1] + length * l[1]], [p[0] + length * rr[0], p[1] + length * rr[1]]]
+  el("polygon", { points: ptsAttr(view, pts), fill: stroke, "fill-opacity": 0.16, stroke, "stroke-opacity": 0.35, "stroke-width": 0.8 }, svg)
+}
+function drawArrow(svg, view, from, vec, stroke, dash, width) {
+  const x1 = view.X(from[0])
+  const y1 = view.Z(from[1])
+  const x2 = view.X(from[0] + vec[0])
+  const y2 = view.Z(from[1] + vec[1])
+  const len = Math.hypot(x2 - x1, y2 - y1)
+  const g = el("g", {}, svg)
+  if (len < 1) return g
+  el("line", { x1, y1, x2, y2, stroke, "stroke-width": width, "stroke-dasharray": dash }, g)
+  const ux = (x2 - x1) / len
+  const uy = (y2 - y1) / len
+  const hs = Math.min(8, len * 0.5)
+  el("polygon", { points: `${x2},${y2} ${x2 - hs * ux - hs * 0.5 * uy},${y2 - hs * uy + hs * 0.5 * ux} ${x2 - hs * ux + hs * 0.5 * uy},${y2 - hs * uy - hs * 0.5 * ux}`, fill: stroke }, g)
+  return g
+}
+
+// Overview tables.
+function renderGlobalBar() {
+  const bar = document.getElementById("globalbar")
+  bar.innerHTML = ""
+  const lg = h("div", { class: "legend" }, bar)
+  h("span", { class: "sub" }, lg, "show:")
+  settingsAndKindsLegend(lg, false)
+}
+function renderSummaryTable() {
+  const t = document.getElementById("sumtable")
+  t.innerHTML = ""
+  h("tr", {}, t, "<th>setting</th><th>relaxations solved</th><th>roundings succeeded</th><th>median gap (U − L)/U</th><th>median build wall</th><th>median solve wall</th><th>median MOSEK reported</th><th>median SNOPT wall</th>")
+  DATA.summary.forEach((row, si) => {
+    if (!settingOn(row.setting)) return
+    h("tr", {}, t, `<td><span class="dot" style="background:${colour(si)}"></span>${row.setting}</td>`
+      + `<td>${row.num_relaxations_solved} of ${row.num_cases}</td>`
+      + `<td class="${row.num_roundings_succeeded < row.num_cases ? "no" : ""}">${row.num_roundings_succeeded} of ${row.num_cases}</td>`
+      + `<td>${fmtPct(row.median_gap)}</td><td>${fmtS(row.median_build_wall_time)}</td><td>${fmtS(row.median_solve_wall_time)}</td>`
+      + `<td>${fmtS(row.median_mosek_reported_solve_time)}</td><td>${fmtS(row.median_snopt_wall_time)}</td>`)
+  })
+}
+function renderCaseTable() {
+  const t = document.getElementById("casetable")
+  t.innerHTML = ""
+  const on = SETTINGS.map((s, si) => [s, si]).filter(([s]) => settingOn(s))
+  let top = "<th></th>"
+  let sub = "<th>case</th>"
+  on.forEach(([s, si]) => {
+    top += `<th colspan="6" class="ctr" style="color:${colour(si)}">${s}</th>`
+    sub += "<th>L</th><th>U</th><th>gap</th><th>build + solve wall</th><th>MOSEK reported</th><th>SNOPT wall</th>"
+  })
+  h("tr", {}, t, top)
+  h("tr", {}, t, sub)
+  CASES.forEach((c, ci) => {
+    let row = `<td>${c.name}</td>`
+    on.forEach(([s]) => {
+      const r = c.results[s]
+      const failU = r.rounding.success ? "" : " class=\"no\" title=\"SNOPT failed: cost of its last iterate\""
+      row += `<td${r.relaxation.success ? "" : " class=\"no\""}>${fmt(r.relaxation.cost)}</td>`
+        + `<td${failU}>${r.rounding.success ? fmt(r.rounding.cost) : "failed"}</td>`
+        + `<td>${fmtPct(r.gap)}</td><td>${fmtS(r.relaxation.build_wall_time + r.relaxation.solve_wall_time)}</td>`
+        + `<td>${fmtS(r.relaxation.mosek_reported_solve_time)}</td><td>${fmtS(r.rounding.snopt_wall_time)}</td>`
+    })
+    const tr = h("tr", { class: "click" + (ci === caseIdx ? " cur" : "") }, t, row)
+    tr.addEventListener("click", () => openCase(ci))
+  })
+}
+
+// Per-case cost panels: L as a faded bar, U as a mark.
+function renderCostPanels() {
+  const lg = document.getElementById("costlegend")
+  lg.innerHTML = ""
+  SETTINGS.forEach((s, si) => legendButton(lg, s, settingSwatch(si), s))
+  const lsym = el("svg", { width: 14, height: 12 })
+  el("rect", { x: 1, y: 1, width: 12, height: 10, fill: "var(--fg)", "fill-opacity": 0.25 }, lsym)
+  legendButton(lg, "relaxation", lsym, "L (relaxation)")
+  legendButton(lg, "rounding", swatchLine("", "var(--fg)", 16), "U (rounded)")
+  legendButton(lg, "rounding", swatchLine("1.5 3", "var(--fg)", 16), "U of a failed rounding").title = "toggles with U"
+  const box = document.getElementById("costpanels")
+  box.innerHTML = ""
+  const on = SETTINGS.map((s, si) => [s, si]).filter(([s]) => settingOn(s))
+  CASES.forEach((c, ci) => {
+    const div = h("div", { class: "costpanel" + (ci === caseIdx ? " cur" : "") }, box)
+    div.addEventListener("click", () => openCase(ci))
+    const W = 150
+    const H = 130
+    const top = 34
+    const bottom = 18
+    const svg = el("svg", { width: "100%", viewBox: `0 0 ${W} ${H}` }, div)
+    const vals = []
+    on.forEach(([s]) => vals.push(c.results[s].relaxation.cost || 0, c.results[s].rounding.cost || 0))
+    const ymax = Math.max(...vals, 1e-9) * 1.12
+    const Y = (v) => top + (H - top - bottom) * (1 - v / ymax)
+    const t = el("text", { x: 4, y: 11, "font-size": 10, fill: "var(--fg)" }, svg)
+    t.textContent = c.name
+    const yl = el("text", { x: 4, y: 22, "font-size": 9, fill: "var(--muted)" }, svg)
+    yl.textContent = `axis 0 to ${fmt(ymax, 3)}`
+    el("line", { x1: 4, x2: W - 4, y1: Y(0), y2: Y(0), stroke: "var(--line)" }, svg)
+    const slot = (W - 20) / Math.max(1, on.length)
+    on.forEach(([s, si], k) => {
+      const r = c.results[s]
+      const x = 12 + k * slot
+      const bw = slot * 0.6
+      const g = el("g", {}, svg)
+      if (!hidden.has("relaxation") && r.relaxation.cost !== null) {
+        el("rect", { x, y: Y(r.relaxation.cost), width: bw, height: Y(0) - Y(r.relaxation.cost), fill: colour(si), "fill-opacity": 0.3 }, g)
+      }
+      if (!hidden.has("rounding") && r.rounding.cost !== null) {
+        el("line", { x1: x - 3, x2: x + bw + 3, y1: Y(r.rounding.cost), y2: Y(r.rounding.cost), stroke: colour(si), "stroke-width": 3, "stroke-dasharray": r.rounding.success ? "" : "2 3" }, g)
+        if (!r.rounding.success) {
+          const ft = el("text", { x: x + bw / 2, y: Math.max(Y(r.rounding.cost) - 4, top - 2), "font-size": 9, "text-anchor": "middle", fill: "var(--bad)" }, g)
+          ft.textContent = "failed"
+        }
+      }
+      const lbl = el("text", { x: x + bw / 2, y: H - 5, "font-size": 9, "text-anchor": "middle", fill: "var(--muted)" }, g)
+      lbl.textContent = r.gap === null ? "–" : `${(100 * r.gap).toFixed(1)}%`
+      el("rect", { x: x - 4, y: top, width: bw + 8, height: H - top - bottom, fill: "transparent" }, g)
+      hover(g, `<b>${c.name}, ${s}</b><br>L ${fmt(r.relaxation.cost)}${r.relaxation.success ? "" : " (MOSEK failed)"}<br>U ${fmt(r.rounding.cost)}${r.rounding.success ? "" : " (SNOPT failed, cost of its last iterate)"}<br>gap (U − L)/U ${fmtPct(r.gap)}`)
+    })
+  })
+}
+
+// Time chart: stacked wall times, MOSEK's reported time beside.
+function renderTimeChart() {
+  const lg = document.getElementById("timelegend")
+  lg.innerHTML = ""
+  SETTINGS.forEach((s, si) => legendButton(lg, s, settingSwatch(si), s))
+  TIME_PARTS.forEach((p) => {
+    const sym = el("svg", { width: 14, height: 12 })
+    el("rect", { x: 1, y: 1, width: 12, height: 10, fill: "var(--fg)", "fill-opacity": p.opacity }, sym)
+    legendButton(lg, p.key, sym, p.label)
+  })
+  const msym = el("svg", { width: 14, height: 12 })
+  el("rect", { x: 2, y: 1, width: 10, height: 10, fill: "none", stroke: "var(--fg)", "stroke-width": 1.5 }, msym)
+  legendButton(lg, "t_mosek", msym, "MOSEK reported solve time")
+  const scaleBtn = h("button", { class: "btn", type: "button", "aria-pressed": String(logTime) }, lg, logTime ? "log axis" : "linear axis")
+  scaleBtn.addEventListener("click", () => {
+    logTime = !logTime
+    render()
+  })
+
+  const box = document.getElementById("timechart")
+  box.innerHTML = ""
+  const on = SETTINGS.map((s, si) => [s, si]).filter(([s]) => settingOn(s))
+  const parts = TIME_PARTS.filter((p) => !hidden.has(p.key))
+  const showMosek = !hidden.has("t_mosek")
+  let vmax = 1e-6
+  let vmin = Infinity
+  CASES.forEach((c) => on.forEach(([s]) => {
+    const r = c.results[s]
+    let sum = 0
+    parts.forEach((p) => {
+      sum += p.value(r)
+      vmin = Math.min(vmin, sum)
+    })
+    vmax = Math.max(vmax, sum, showMosek ? r.relaxation.mosek_reported_solve_time : 0)
+    if (showMosek) vmin = Math.min(vmin, r.relaxation.mosek_reported_solve_time)
+  }))
+  const lo = logTime ? Math.pow(10, Math.floor(Math.log10(Math.max(vmin, 1e-6)))) : 0
+  const hi = logTime ? Math.pow(10, Math.ceil(Math.log10(vmax))) : vmax * 1.1
+  const groupW = 30 * Math.max(1, on.length) + 70
+  const L = 52
+  const W = Math.max(560, L + CASES.length * groupW + 10)
+  const H = 240
+  const top = 10
+  const bottom = 34
+  const Y = (v) => {
+    if (logTime) return top + (H - top - bottom) * (1 - (Math.log10(Math.max(v, lo)) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo)))
+    return top + (H - top - bottom) * (1 - v / hi)
+  }
+  const svg = el("svg", { width: W, height: H }, box)
+  const ticks = logTime
+    ? range(Math.round(Math.log10(hi) - Math.log10(lo)) + 1).map((e) => lo * Math.pow(10, e))
+    : range(5).map((k) => (hi * k) / 4)
+  ticks.forEach((v) => {
+    el("line", { x1: L, x2: W - 4, y1: Y(v), y2: Y(v), stroke: "var(--grid)" }, svg)
+    const t = el("text", { x: L - 4, y: Y(v) + 3, "font-size": 10, "text-anchor": "end", fill: "var(--muted)" }, svg)
+    t.textContent = v >= 1 ? `${v.toFixed(v >= 10 ? 0 : 1)} s` : `${+(v * 1000).toPrecision(2)} ms`
+  })
+  const yt = el("text", { x: 10, y: H / 2, "font-size": 10, fill: "var(--muted)", transform: `rotate(-90 10 ${H / 2})`, "text-anchor": "middle" }, svg)
+  yt.textContent = "time (wall, and MOSEK reported)"
+  CASES.forEach((c, ci) => {
+    const gx = L + ci * groupW + 10
+    const g0 = el("g", { style: "cursor:pointer" }, svg)
+    g0.addEventListener("click", () => openCase(ci))
+    if (ci === caseIdx) el("rect", { x: gx - 6, y: top, width: groupW - 8, height: H - top - bottom, fill: "var(--accent)", "fill-opacity": 0.07 }, g0)
+    on.forEach(([s, si], k) => {
+      const r = c.results[s]
+      const x = gx + k * 30
+      let base = 0
+      parts.forEach((p) => {
+        const v = p.value(r)
+        el("rect", { x, y: Y(base + v), width: 14, height: Math.max(0.5, Y(base) - Y(base + v)), fill: colour(si), "fill-opacity": p.opacity }, g0)
+        base += v
+      })
+      if (showMosek) {
+        const m = r.relaxation.mosek_reported_solve_time
+        el("rect", { x: x + 15.5, y: Y(m), width: 7, height: Math.max(0.5, Y(lo) - Y(m)), fill: "none", stroke: colour(si), "stroke-width": 1.3 }, g0)
+      }
+      const hit = el("rect", { x: x - 2, y: top, width: 28, height: H - top - bottom, fill: "transparent" }, g0)
+      hover(hit, `<b>${c.name}, ${s}</b><br>build relaxation, wall ${fmtS(r.relaxation.build_wall_time)}<br>solve relaxation, wall ${fmtS(r.relaxation.solve_wall_time)}<br>SNOPT rounding, wall ${fmtS(r.rounding.snopt_wall_time)}<br>total wall ${fmtS(r.relaxation.build_wall_time + r.relaxation.solve_wall_time + r.rounding.snopt_wall_time)}<br>MOSEK reported solve time ${fmtS(r.relaxation.mosek_reported_solve_time)}`)
+    })
+    const t = el("text", { x: gx + 15 * on.length - 2, y: H - bottom + 14, "font-size": 10, "text-anchor": "middle", fill: "var(--fg)" }, g0)
+    t.textContent = c.name.length > 16 ? c.name.slice(0, 15) + "…" : c.name
+  })
+}
+
+// Thumbnails: the object at each segment boundary and the finger paths, per series.
+function renderThumbs() {
+  const lg = document.getElementById("thumblegend")
+  lg.innerHTML = ""
+  settingsAndKindsLegend(lg, CASES.some((c) => SETTINGS.some((s) => !c.results[s].rounding.success)))
+  legendButton(lg, "target", swatchLine("4 3", "var(--target)"), "target pose")
+  legendButton(lg, "trails", swatchLine("", "var(--muted)"), "finger and object paths")
+  const box = document.getElementById("thumbs")
+  box.innerHTML = ""
+  CASES.forEach((c, ci) => {
+    const card = h("div", { class: "card thumb" + (ci === caseIdx ? " cur" : "") }, box)
+    card.addEventListener("click", () => openCase(ci))
+    h("div", { class: "name" }, card, c.name)
+    const view = makeView(c, 300, 0.08, 0.5)
+    const svg = el("svg", { width: "100%", viewBox: `0 0 ${view.width} ${view.height}` }, card)
+    drawTable(svg, c, view)
+    if (!hidden.has("target")) drawTarget(svg, c, view, 1.2)
+    const K = numKnots(c)
+    const boundaries = c.segments.map((_, s) => s * (N_PER_SEGMENT - 1)).concat([K - 1])
+    let failedLabels = 0
+    SETTINGS.forEach((s, si) => KINDS.forEach((kind) => {
+      if (!seriesOn(s, kind)) return
+      const res = c.results[s]
+      const kps = res[kind].knot_points
+      const dash = dashOf(res, kind)
+      if (!hidden.has("trails")) drawPaths(svg, c, view, kps, colour(si), dash, 1.1, 0.8)
+      boundaries.forEach((b, bi) => drawObject(svg, c, view, kps[b], colour(si), dash, 0.25 + (0.75 * bi) / (boundaries.length - 1), 1.2))
+      drawFingers(svg, c, view, kps[K - 1], colour(si), dash, 1)
+      if (kind === "rounding" && !res.rounding.success) {
+        const t = el("text", { x: 4, y: 12 + 12 * failedLabels, "font-size": 10, fill: colour(si) }, svg)
+        t.textContent = `${s}: rounding failed`
+        failedLabels += 1
+      }
+    }))
+    const nums = h("div", { class: "nums" }, card)
+    SETTINGS.forEach((s, si) => {
+      if (!settingOn(s)) return
+      const r = c.results[s]
+      const tot = r.relaxation.build_wall_time + r.relaxation.solve_wall_time + r.rounding.snopt_wall_time
+      h("div", { style: `color:${colour(si)}` }, nums,
+        `L ${fmt(r.relaxation.cost)} · U ${r.rounding.success ? fmt(r.rounding.cost) : "failed"} · gap ${fmtPct(r.gap)} · wall ${fmtS(tot)}`)
+    })
+  })
+}
+
+// Opened case.
+function renderCaseButtons() {
+  const box = document.getElementById("casebtns")
+  box.innerHTML = ""
+  CASES.forEach((c, ci) => {
+    const b = h("button", { class: "btn", type: "button", "aria-pressed": String(ci === caseIdx) }, box, c.name)
+    b.addEventListener("click", () => openCase(ci))
+  })
+}
+function describeObjectState(name) {
+  if (name === "no_table_contact") return "not touching the table"
+  const [contact, index, motion] = name.split("_")
+  const where = { flat: `flat on face ${index}`, pivot: `pivoting on corner ${index}`, overhang: `overhanging on face ${index}` }[contact] || contact
+  const how = { stick: "sticking", "slide+": "sliding in +x", "slide-": "sliding in −x" }[motion] || motion
+  return `${where}, ${how}`
+}
+function describeFinger(f) {
+  const s = f.is_contact ? `in contact with face ${f.face}` : `free beyond face ${f.face}`
+  return f.beyond_table_edge ? `${s}, past the table edge` : s
+}
+function renderStepBar(c) {
+  const K = numKnots(c)
+  const seg = segmentOf(c, knot)
+  const slider = document.getElementById("slider")
+  slider.max = K - 1
+  slider.value = knot
+  const first = seg * (N_PER_SEGMENT - 1)
+  document.getElementById("stepnum").textContent = `knot point ${knot} of 0–${K - 1} · segment ${seg} of 0–${c.segments.length - 1} (knot points ${first}–${first + N_PER_SEGMENT - 1})`
+  const chips = document.getElementById("statechips")
+  chips.innerHTML = ""
+  const S = c.segments[seg]
+  h("span", { class: "chip", title: describeObjectState(S.object_state) }, chips, `object ${S.object_state}`)
+  h("span", { class: "sub" }, chips, describeObjectState(S.object_state))
+  S.fingers.forEach((f, j) => {
+    h("span", { class: "chip", title: describeFinger(f) }, chips, `finger ${j} ${f.state}`)
+    h("span", { class: "sub" }, chips, describeFinger(f))
+  })
+}
+function renderScene(c) {
+  const box = document.getElementById("scene")
+  box.innerHTML = ""
+  const view = makeView(c, 640, 0.12, 0.45)
+  const svg = el("svg", { width: "100%", viewBox: `0 0 ${view.width} ${view.height}`, role: "img", "aria-label": `${c.name} at knot point ${knot}` }, box)
+  drawTable(svg, c, view)
+  if (c.problem.table_edge_x !== null) {
+    const t = el("text", { x: view.X(c.problem.table_edge_x) - 4, y: view.Z(0) + 13, "font-size": 10, "text-anchor": "end", fill: "var(--muted)" }, svg)
+    t.textContent = `table edge x = ${c.problem.table_edge_x}`
+  }
+  if (!hidden.has("target")) drawTarget(svg, c, view, 1.4)
+  const fmax = maxForce(c)
+  const span = Math.min(view.x1 - view.x0, view.z1 - view.z0)
+  const forceScale = (0.3 * span) / fmax
+  const coneLen = 0.12 * span
+  const drawn = { cones: new Set(), forces: false, failed: false }
+  SETTINGS.forEach((s, si) => KINDS.forEach((kind) => {
+    if (!seriesOn(s, kind)) return
+    const res = c.results[s]
+    const kps = res[kind].knot_points
+    const kp = kps[knot]
+    const dash = dashOf(res, kind)
+    if (kind === "rounding" && !res.rounding.success) drawn.failed = true
+    if (!hidden.has("trails")) drawPaths(svg, c, view, kps, colour(si), dash, 1, 0.45)
+    const contacts = contactsAt(c, knot, kp)
+    if (!hidden.has("cones")) {
+      contacts.forEach((ct) => drawCone(svg, view, ct, colour(si), coneLen))
+      contacts.forEach((ct) => drawn.cones.add(ct.kind))
+    }
+    const poly = drawObject(svg, c, view, kp, colour(si), dash, 1, 2)
+    hover(poly, `<b>${seriesLabel(s, kind, res)}</b><br>x ${fmt(kp.pose[0])}, z ${fmt(kp.pose[1])}<br>θ ${(Math.atan2(kp.pose[3], kp.pose[2]) * 180 / Math.PI).toFixed(1)}°, ‖(cos θ, sin θ)‖ ${fmt(Math.hypot(kp.pose[2], kp.pose[3]))}`)
+    drawFingers(svg, c, view, kp, colour(si), dash, 1.6).forEach((g, j) => {
+      const w = toWorld(kp.pose, kp.finger_positions[j])
+      hover(g, `<b>${seriesLabel(s, kind, res)}</b><br>finger ${j}: world (${fmt(w[0])}, ${fmt(w[1])})<br>object frame (${fmt(kp.finger_positions[j][0])}, ${fmt(kp.finger_positions[j][1])})`)
+    })
+    if (!hidden.has("forces")) contacts.forEach((ct) => {
+      const v = [ct.force[0] * forceScale, ct.force[1] * forceScale]
+      const g = drawArrow(svg, view, ct.point, v, colour(si), dash, 2)
+      if (Math.hypot(ct.force[0], ct.force[1]) > 1e-9) drawn.forces = true
+      hover(g, `<b>${seriesLabel(s, kind, res)}</b><br>${ct.label}<br>force (world) (${fmt(ct.force[0], 3)}, ${fmt(ct.force[1], 3)}) N<br>normal ${fmt(ct.normal, 3)}, tangential ${fmt(ct.tangential, 3)}`)
+    })
+  }))
+  const lg = document.getElementById("scenelegend")
+  lg.innerHTML = ""
+  settingsAndKindsLegend(lg, drawn.failed)
+  legendButton(lg, "target", swatchLine("4 3", "var(--target)"), "target pose")
+  legendButton(lg, "trails", swatchLine("", "var(--muted)"), "paths of the fingers and the center of mass")
+  const coneSym = el("svg", { width: 16, height: 12 })
+  el("polygon", { points: "8,11 1,1 15,1", fill: "var(--fg)", "fill-opacity": 0.18, stroke: "var(--fg)", "stroke-opacity": 0.4 }, coneSym)
+  const kinds = [...drawn.cones].map((k) => ({ finger: `finger ν = ${c.problem.finger_object_friction_coeff}`, table: `table corner μ = ${c.problem.table_friction_coeff}`, edge: `table edge μ = ${c.problem.table_friction_coeff}` }[k]))
+  legendButton(lg, "cones", coneSym, kinds.length ? `friction cones (${kinds.join(", ")})` : "friction cones (none at this knot point)")
+  const arrowSym = el("svg", { width: 22, height: 10 })
+  el("line", { x1: 1, y1: 5, x2: 15, y2: 5, stroke: "var(--fg)", "stroke-width": 2 }, arrowSym)
+  el("polygon", { points: "21,5 14,1 14,9", fill: "var(--fg)" }, arrowSym)
+  const arrowLen = (forceScale * view.k)
+  legendButton(lg, "forces", arrowSym, drawn.forces || hidden.has("forces") ? `contact forces, 1 N = ${arrowLen.toFixed(0)} px` : "contact forces (none at this knot point)")
+  const tableSym = el("svg", { width: 16, height: 10 })
+  el("rect", { x: 1, y: 3, width: 14, height: 6, fill: "var(--table)", stroke: "var(--tableline)" }, tableSym)
+  const tb = h("span", { class: "lg static" }, lg)
+  tb.appendChild(tableSym)
+  h("span", {}, tb, c.problem.table_edge_x === null ? "table" : "table and its edge point")
+}
+function readoutRows() {
+  // Each row: [label, function of the knot point giving its cell].
+  const rows = []
+  const pose = (k) => k.pose
+  rows.push(["center of mass x", (k) => fmt(pose(k)[0])])
+  rows.push(["center of mass z", (k) => fmt(pose(k)[1])])
+  rows.push(["θ (deg)", (k) => (Math.atan2(pose(k)[3], pose(k)[2]) * 180 / Math.PI).toFixed(2)])
+  rows.push(["‖(cos θ, sin θ)‖", (k) => fmt(Math.hypot(pose(k)[2], pose(k)[3]))])
+  return rows
+}
+function renderReadout(c) {
+  const box = document.getElementById("readout")
+  box.innerHTML = ""
+  const series = []
+  SETTINGS.forEach((s, si) => KINDS.forEach((kind) => { if (seriesOn(s, kind)) series.push({ s, si, kind, res: c.results[s] }) }))
+  if (!series.length) {
+    h("div", { class: "sub" }, box, "every series is hidden")
+    return
+  }
+  const t = h("table", { class: "res rd" }, box)
+  let head = "<th></th>"
+  series.forEach((x) => { head += `<th style="color:${colour(x.si)}">${x.s}<br>${x.kind === "relaxation" ? "relaxed" : (x.res.rounding.success ? "rounded" : "rounding failed")}</th>` })
+  h("tr", {}, t, head)
+  const section = (title) => h("tr", {}, t, `<th colspan="${series.length + 1}" class="sect">${title}</th>`)
+  const row = (label, cell, cls) => {
+    let html = `<td>${label}</td>`
+    series.forEach((x) => { html += `<td class="${cls ? cls(x) : ""}">${cell(x)}</td>` })
+    h("tr", {}, t, html)
+  }
+  const kpOf = (x) => x.res[x.kind].knot_points[knot]
+  section("totals")
+  row("L (relaxation cost)", (x) => x.kind === "relaxation" ? fmt(x.res.relaxation.cost) : "")
+  row("U (SNOPT cost)", (x) => x.kind === "rounding" ? fmt(x.res.rounding.cost) : "")
+  row("gap (U − L)/U", (x) => x.kind === "rounding" ? fmtPct(x.res.gap) : "")
+  section("pose")
+  readoutRows().forEach(([label, f]) => row(label, (x) => f(kpOf(x))))
+  const contactsOf = (x) => contactsAt(c, knot, kpOf(x))
+  const K = numKnots(c)
+  section(knot === K - 1 ? "forces (none at the last knot point)" : "forces")
+  if (knot < K - 1) {
+    const labels = contactsOf(series[0]).map((ct) => ct.label)
+    if (!labels.length) h("tr", {}, t, `<td colspan="${series.length + 1}" class="sub">no contacts in this segment</td>`)
+    labels.forEach((label, li) => {
+      const isFinger = label.startsWith("finger")
+      row(`${label}: ${isFinger ? "c_n" : "λ_n"}`, (x) => fmt(contactsOf(x)[li].normal, 3))
+      row(`${label}: ${isFinger ? "c_t" : "λ_t"}`, (x) => fmt(contactsOf(x)[li].tangential, 3))
+      const use = (x) => {
+        const ct = contactsOf(x)[li]
+        return ct.normal > 1e-6 ? Math.abs(ct.tangential) / (ct.coeff * ct.normal) : null
+      }
+      row(`${label}: friction use`, (x) => use(x) === null ? "–" : use(x).toFixed(3), (x) => (use(x) !== null && use(x) > 1 + 1e-4) ? "no" : "")
+    })
+  }
+  section(knot === K - 1 ? "cost terms (none after the last knot point)" : `cost terms between knot points ${knot} and ${knot + 1}`)
+  const names = Object.keys(DATA.cost_weights)
+  if (knot < K - 1) {
+    names.forEach((n) => row(n, (x) => fmt(x.res[x.kind].cost_terms[n][knot], 3)))
+    row("sum", (x) => fmt(names.reduce((a, n) => a + x.res[x.kind].cost_terms[n][knot], 0), 4))
+  }
+  row(`cost up to knot point ${Math.min(knot + 1, K - 1)}`, (x) => fmt(cumulative(x.res[x.kind])[Math.min(knot + 1, K - 1)], 4))
+}
+function cumulative(part) {
+  const names = Object.keys(DATA.cost_weights)
+  const K = part.knot_points.length
+  const out = [0]
+  range(K - 1).forEach((i) => out.push(out[i] + names.reduce((a, n) => a + part.cost_terms[n][i], 0)))
+  return out
+}
+function renderCumChart(c) {
+  const box = document.getElementById("cumchart")
+  box.innerHTML = ""
+  const K = numKnots(c)
+  const W = Math.max(320, box.clientWidth || 640)
+  const H = 190
+  const L = 52
+  const R = 10
+  const top = 10
+  const bottom = 28
+  const svg = el("svg", { width: W, height: H }, box)
+  const lines = []
+  SETTINGS.forEach((s, si) => KINDS.forEach((kind) => {
+    if (seriesOn(s, kind)) lines.push({ s, si, kind, res: c.results[s], ys: cumulative(c.results[s][kind]) })
+  }))
+  const ymax = Math.max(1e-9, ...lines.map((l) => Math.max(...l.ys))) * 1.08
+  const X = (i) => L + ((W - L - R) * i) / Math.max(1, K - 1)
+  const Y = (v) => top + (H - top - bottom) * (1 - v / ymax)
+  c.segments.forEach((_, sIdx) => {
+    const a = sIdx * (N_PER_SEGMENT - 1)
+    if (sIdx % 2 === 1) el("rect", { x: X(a), y: top, width: X(Math.min(a + N_PER_SEGMENT - 1, K - 1)) - X(a), height: H - top - bottom, fill: "var(--grid)" }, svg)
+  })
+  for (const k of range(4)) {
+    const v = (ymax * k) / 3
+    el("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: "var(--grid)" }, svg)
+    const t = el("text", { x: L - 4, y: Y(v) + 3, "font-size": 10, "text-anchor": "end", fill: "var(--muted)" }, svg)
+    t.textContent = fmt(v, 3)
+  }
+  for (const i of range(K)) {
+    const t = el("text", { x: X(i), y: H - bottom + 13, "font-size": 9, "text-anchor": "middle", fill: "var(--muted)" }, svg)
+    t.textContent = i
+  }
+  const xl = el("text", { x: (L + W) / 2, y: H - 3, "font-size": 10, "text-anchor": "middle", fill: "var(--muted)" }, svg)
+  xl.textContent = "knot point (shaded bands: every other segment)"
+  lines.forEach((l) => {
+    el("polyline", { points: l.ys.map((y, i) => `${X(i)},${Y(y)}`).join(" "), fill: "none", stroke: colour(l.si), "stroke-width": 2, "stroke-dasharray": dashOf(l.res, l.kind) }, svg)
+  })
+  el("line", { x1: X(knot), x2: X(knot), y1: top, y2: H - bottom, stroke: "var(--fg)", "stroke-width": 1, "stroke-opacity": 0.6 }, svg)
+  for (const i of range(K)) {
+    const hit = el("rect", { x: X(i) - (W - L - R) / (2 * Math.max(1, K - 1)), y: top, width: (W - L - R) / Math.max(1, K - 1), height: H - top - bottom, fill: "transparent", style: "cursor:pointer" }, svg)
+    hit.addEventListener("click", () => goTo(i))
+    hover(hit, () => `<b>knot point ${i}</b>, segment ${segmentOf(c, i)}<br>` + lines.map((l) => `<span style="color:${colour(l.si)}">${seriesLabel(l.s, l.kind, l.res)}</span> ${fmt(l.ys[i], 4)}`).join("<br>"))
+  }
+  const lg = document.getElementById("cumlegend")
+  lg.innerHTML = ""
+  settingsAndKindsLegend(lg, SETTINGS.some((s) => !c.results[s].rounding.success))
+  h("span", { class: "sub" }, lg, "rounded lines end at U. Relaxed lines are evaluated at the first moments and end below L")
+}
+function renderGifs(c) {
+  const box = document.getElementById("gifs")
+  const key = c.name
+  if (box.dataset.case === key) return
+  box.dataset.case = key
+  box.innerHTML = ""
+  SETTINGS.forEach((s) => {
+    if (!c.gifs[s]) return
+    const f = h("figure", {}, box)
+    h("img", { src: c.gifs[s], alt: `${c.name}, ${s}`, loading: "lazy" }, f)
+    h("figcaption", { class: "sub" }, f, `${s}: ${c.gifs[s]}`)
+  })
+  document.getElementById("gifbox").style.display = box.children.length ? "" : "none"
+}
+
+const range = (n) => Array.from({ length: Math.max(0, n) }, (_, i) => i)
+function goTo(i) {
+  knot = i
+  render()
+}
+function goToCase(ci) {
+  caseIdx = ci
+  knot = 0
+  render()
+}
+function openCase(ci) {
+  if (ci !== caseIdx) knot = 0
+  caseIdx = ci
+  render()
+  document.getElementById("opened").scrollIntoView({ behavior: "smooth", block: "start" })
+}
+
+function render() {
+  hideTip()
+  caseIdx = Math.max(0, Math.min(CASES.length - 1, caseIdx))
+  const c = CASES[caseIdx]
+  knot = Math.max(0, Math.min(numKnots(c) - 1, knot))
+  renderGlobalBar()
+  renderSummaryTable()
+  renderCaseTable()
+  renderCostPanels()
+  renderTimeChart()
+  renderThumbs()
+  renderCaseButtons()
+  document.getElementById("casetitle").textContent = c.name
+  document.getElementById("casedesc").textContent = c.description
+  renderStepBar(c)
+  renderScene(c)
+  renderReadout(c)
+  renderCumChart(c)
+  renderGifs(c)
+  const hash = `#c${caseIdx}-s${knot}`
+  if (location.hash !== hash) history.replaceState(null, "", hash)
+}
+
+function readHash() {
+  const m = /^#c(\d+)-s(\d+)$/.exec(location.hash)
+  if (!m) return false
+  caseIdx = Number(m[1])
+  knot = Number(m[2])
+  return true
+}
+
+function setupStatic() {
+  const w = DATA.cost_weights
+  document.getElementById("runline").textContent = `run ${DATA.run_name} · ${CASES.length} cases · settings ${SETTINGS.join(", ")} · n = ${N_PER_SEGMENT} knot points per segment · MOSEK ${DATA.num_mosek_threads} thread${DATA.num_mosek_threads === 1 ? "" : "s"}`
+  document.getElementById("i-run").innerHTML = "<ul>"
+    + "<li>Each case is an object on a table in a vertical plane, moved by point fingers with quasi-static force balance, over a fixed sequence of segments. Each segment has an object state (how the object touches the table) and a state per finger.</li>"
+    + "<li>Settings: all products = the semidefinite relaxation includes the products of every pair of linear constraints. no products = it does not.</li>"
+    + "<li>Each setting's relaxation is solved with MOSEK, and SNOPT is started from its first moments (the rounding).</li>"
+    + `<li>Knot point i belongs to segment min(⌊i / (n − 1)⌋, T − 1), with T segments. Instants shared by two segments appear once.</li></ul>`
+  document.getElementById("weights").innerHTML = "Weights (from cases.py, checked against U when the page was built): "
+    + Object.entries(w).map(([k, v]) => `${k} ${v}`).join(" · ")
+  document.querySelectorAll(".info").forEach((b) => b.addEventListener("click", () => document.getElementById(b.dataset.info).classList.toggle("open")))
+  const K = () => numKnots(CASES[caseIdx])
+  document.getElementById("first").addEventListener("click", () => goTo(0))
+  document.getElementById("prev").addEventListener("click", () => goTo(knot - 1))
+  document.getElementById("next").addEventListener("click", () => goTo(knot + 1))
+  document.getElementById("last").addEventListener("click", () => goTo(K() - 1))
+  document.getElementById("slider").addEventListener("input", (ev) => goTo(Number(ev.target.value)))
+  document.addEventListener("keydown", (ev) => {
+    if (ev.target.tagName === "INPUT" && ev.target.type !== "range") return
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+    const moves = {
+      ArrowRight: () => goTo(knot + 1),
+      ArrowLeft: () => goTo(knot - 1),
+      ArrowDown: () => goToCase((caseIdx + 1) % CASES.length),
+      ArrowUp: () => goToCase((caseIdx + CASES.length - 1) % CASES.length),
+    }
+    if (!moves[ev.key]) return
+    ev.preventDefault()
+    moves[ev.key]()
+  })
+  window.addEventListener("hashchange", () => { if (readHash()) render() })
+}
+
+setupStatic()
+readHash()
+render()
+</script>
+</body>
+</html>

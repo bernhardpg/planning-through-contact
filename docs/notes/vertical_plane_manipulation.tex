@@ -1,0 +1,135 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+
+\title{Manipulating an Object on a Table in a Vertical Plane with Fingers}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+We extend the planar pushing work to a table seen from the side, with gravity: point fingers
+pivot, slide, grasp and lift a box, and pick up a card by dragging it over the table's edge. The
+dynamics are quasi-static force balance instead of the pushing model's limit surface. Written in
+the object frame, the fingers' forces and torques still enter the object's balance linearly, so
+the object and each finger can keep their own time-expanded graph of states, as in
+\texttt{time\_expanded\_finger\_graphs.tex}. For a fixed sequence of states, the semidefinite
+relaxation (the convex restriction) solved all five test cases, and SNOPT rounded all of them,
+with gaps from 0 to 16.5 \%. The relaxation needs the products of linear constraints: without them
+it tips the box with no finger force, and SNOPT fails.
+
+\section{Model}
+
+\paragraph{Frames and object.} The world frame W has $x$ horizontal and $z$ up. The table top is
+at $z = 0$ and ends at the edge point $e = (x_e, 0)$, so it covers $x \le x_e$, where $x_e$ may be
+infinite. The object frame B has its origin at the object's center of mass. The object is a convex
+polygon with vertices $c_0, \dots, c_{F-1}$ in B, counterclockwise, and face $i$ goes from $c_i$ to
+$c_{i+1}$. Its pose is $(p, \cos\theta, \sin\theta)$ with rotation $R$, so corner $c$ is at
+$p + R c$, which is linear in $(p, \cos\theta, \sin\theta)$.
+
+\paragraph{Object states.} The object touches the table in one of four ways: flat on face $i$
+(corners $c_i$ and $c_{i+1}$ on the table), pivoting on corner $i$, overhanging on face $i$ (face
+$i$ lies on the table's edge, with $c_i$ on the table and $c_{i+1}$ past the edge, both at height
+0, so the table touches the face at $e$), or not touching the table. The contacts stick or slide
+in the direction $\pm x$. A corner on the table is at height 0 with $x \le x_e$, and every corner
+stays at or above height 0. All of these are linear in the pose.
+
+\paragraph{Table forces.} Each contact gets a force $\lambda = (\lambda_t, \lambda_n)$ in W with
+$\lambda_n \ge 0$. Sticking, $|\lambda_t| \le \mu_T \lambda_n$ and the contact point keeps its $x$.
+Sliding in the direction $d = \pm 1$, $\lambda_t = -d \mu_T \lambda_n$ and the contact point's $x$
+changes in the direction $d$. Here $\mu_T$ is the table's friction coefficient.
+
+\paragraph{Force balance.} Let $F$ and $\tau$ be the summed force and torque of the fingers on the
+object, in B, let $\lambda_c$ be the forces at the corners on the table, $\lambda_e$ the force at
+the edge point, and $m g = (0, -m g_0)$ the weight, which acts at the origin of B. At every knot
+point that carries forces,
+\begin{align}
+  F + R^T \Big( \sum_c \lambda_c + \lambda_e + m g \Big) &= 0, \label{eq:force} \\
+  \tau + \sum_c c \times (R^T \lambda_c) + (e - p) \times \lambda_e &= 0, \label{eq:torque}
+\end{align}
+using that a cross product in the plane does not change under rotation. Every product in
+\eqref{eq:force} and \eqref{eq:torque} is of two of the object's variables, and $F$ and $\tau$ enter
+linearly.
+
+\paragraph{Fingers.} Each finger is in contact with a face or free beyond it, in B, as in the
+pushing model, and only sticks. Its force lies in the friction cone of its face, with coefficient
+$\mu_F$. A finger at $w = p + R x$ in W stays above the table top, $w_z \ge r$, or, when its state
+says it is past the edge, beyond it, $w_x \ge x_e + r$, where $r$ is the finger radius. Both
+constraints are bilinear in the object's pose and the finger's position. They couple a finger to
+the object, and so do not fit the separate graphs of the time-expanded formulation directly. In
+the restriction to a fixed sequence they share a moment matrix with the object.
+
+\paragraph{Cost.} Summed over consecutive knot points: $100 \|\Delta p\|^2 + 100 \|\Delta(\cos\theta,
+\sin\theta)\|^2$ for the object, $10 \|\Delta x\|^2$ per finger in B, $\|f\|^2$ per finger force and
+$0.1 \|\lambda\|^2$ per table force. Finger motion is measured in B, so a finger that rides along
+with the object costs nothing.
+
+\section{The relaxation of a fixed sequence}
+
+For a fixed object state and finger states per segment, the program is a QCQP. Its semidefinite
+relaxation has one moment matrix per segment and pair of consecutive knot points, over all
+variables of those knot points, and optionally the products of every pair of linear constraints
+within a matrix. SNOPT rounds the program from the relaxation's first moments.
+
+\paragraph{Products of linear constraints.} On the one-finger pivot (before the finger-table
+constraints were added), the products made up 13{,}213 of 13{,}953 linear rows. With them, Mosek
+took 3.8 s, $L = 72.09$, and SNOPT rounded to $U = 72.09$. Without them, Mosek took 0.05 s and
+$L = 62.38$, but the relaxed solution tipped the box by $30^\circ$ with no finger force, since the
+lifted $R^T \lambda$ in \eqref{eq:force} no longer ties the table force to the rotation, and SNOPT
+failed.
+
+\paragraph{Pushing sideways does not pivot.} With the finger on the box's left face and
+$\mu_T = 0.5$, the relaxation of the pivot is infeasible, so the program is too. This is the
+physics: the push slides the box before it tips. With $\mu_T = 1$ the same sequence is feasible,
+and with $\mu_T = 0.5$ the finger has to press on the top face.
+
+\section{Test cases}
+
+All with 3 knot points per segment, the products of linear constraints, and Mosek on one thread on
+a loaded machine, so the times are rough.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+  case & $L$ & $U$ & gap & Mosek time \\
+  \hline
+  pivot by $-90^\circ$, one finger on the top face & 72.64 & 80.94 & 11.4 \% & 6.8 s \\
+  pivot by $-90^\circ$, two fingers & 63.01 & 63.08 & 0.1 \% & 20.6 s \\
+  slide a box 0.1 m with a finger on its left face & 1.715 & 1.715 & 0.0 \% & 6.0 s \\
+  grasp a box from both sides and lift it & 9.949 & 9.949 & 0.0 \% & 10.1 s \\
+  pick up a card over the table's edge & 1.054 & 1.228 & 16.5 \% & 28.7 s
+\end{tabular}
+\end{center}
+
+The cases are in \texttt{scripts/vertical\_plane\_manipulation/cases.py}. In the card case, a
+$0.2 \times 0.01$ m card lies on a table with its edge at $x_e = 0.15$. One finger presses its top
+face and drags it over the edge (sliding flat, then sliding while overhanging), the other finger
+moves past the edge and below the card, pinches it against the first, and the card is lifted. The
+drag needs $\mu_F > \mu_T$: with $\mu_F = \mu_T$ the table's friction under the pressing finger is
+always larger than the friction the finger can apply. The case uses $\mu_F = 1$ and $\mu_T = 0.3$.
+
+Adding the finger-table constraints raised the gap of the one-finger pivot from 0.0 \% to
+11.4 \%. Before, the rounded plan ended with the finger partly inside the table.
+
+\section{The graph over states}
+
+With one time-expanded graph for the object's table states (flat or pivoting on any face or
+corner, sticking) and one per finger, one finger and 4 segments, Mosek ran for 189 s and stopped
+without an optimal status. The fixed-sequence restriction of the same task takes seconds. The
+program's size shows why. With 4 segments, the object's graph has 88 edges, 320 positive
+semidefinite blocks of 14 to 23 rows and 415{,}601 linear rows, while one finger's graph has 84
+edges, 52 blocks of 9 rows and 15{,}145 linear rows. Each object vertex set carries 2{,}000 to
+3{,}000 rows of products of linear constraints, and the graph puts a copy of it on each edge at the
+vertex. A cheaper relaxation of the object's sets therefore speeds up the graph about as much as
+the restriction. Making the graph version usable is open, and a hill (\texttt{.autolab/hills/pivot-relaxation}) is
+searching for a cheaper relaxation of the restriction, which is also each vertex set of the graph.
+
+\section{Limitations}
+
+The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions
+are left out, and the finger-table constraints are not yet in the graph version. The object is a
+box, and the table's edge is a single point.
+
+\end{document}
