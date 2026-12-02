@@ -17,8 +17,9 @@ vertical plane with gravity, such as pivoting a box or picking up a card over th
 | separating hyperplane and regions of finger positions (did not work) | `planning/planar/separating_hyperplane_*.py`, `scripts/separating_hyperplane_pushing/` | `docs/notes/separating_hyperplane_pushing.pdf` |
 | several fingers, one time-expanded graph per finger | `planning/planar/multi_finger_pushing*.py`, `planning/planar/time_expanded_graph.py`, `scripts/multi_finger_pushing/` | `docs/notes/time_expanded_finger_graphs.pdf` |
 | an object on a table in a vertical plane | `planning/planar/vertical_plane_manipulation*.py`, `convex_relaxation/equality_coordinate_moment_relaxation.py`, `scripts/vertical_plane_manipulation/` | `docs/notes/vertical_plane_manipulation.pdf` |
+| the graph over states with sliding, overhanging and several fingers | `planning/planar/vertical_plane_manipulation_time_expanded.py`, `scripts/vertical_plane_manipulation/plan_cases_with_graph.py` | `docs/notes/vertical_plane_manipulation.pdf`, section "The graph's tightness with sliding and several fingers" |
 | stacking boxes in the vertical plane | `planning/planar/vertical_plane_stacking.py`, `scripts/vertical_plane_manipulation/stack_boxes.py` | `docs/notes/stacking_boxes.pdf` |
-| a cube pivoted in 3D | `planning/spatial/`, `scripts/spatial_manipulation/` | `docs/notes/spatial_pivot.pdf` |
+| a cube pivoted in 3D, with two fingers and resting on a corner | `planning/spatial/`, `scripts/spatial_manipulation/` | `docs/notes/spatial_pivot.pdf` |
 
 Paths are under `planning_through_contact/` unless they start with `scripts/` or `docs/`.
 
@@ -31,6 +32,6 @@ From the repo root, with `.venv/bin/python` and `PYTHONPATH=.`:
   sequence of states, with three relaxations. Add `scripts/vertical_plane_manipulation` to
   `PYTHONPATH`.
 - `scripts/vertical_plane_manipulation/plan_cases_with_graph.py`: the graph over states, which
-  chooses the sequences itself, on the pivots.
+  chooses the sequences itself, on the five test cases.
 - `scripts/vertical_plane_manipulation/make_eval_page.py <run folder>`: an interactive page of a
   run of `solve_cases.py`, `plan_cases_with_graph.py` or `stack_boxes.py`.

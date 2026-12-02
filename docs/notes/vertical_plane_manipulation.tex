@@ -2,6 +2,8 @@
 \usepackage{amsmath,amssymb}
 \usepackage[margin=1in]{geometry}
 \usepackage{graphicx}
+\usepackage{url}
+\def\UrlBreaks{\do\/\do\_\do\-}
 
 \title{Manipulating an Object on a Table in a Vertical Plane with Fingers}
 \author{}
@@ -20,7 +22,9 @@ the object and each finger can keep their own time-expanded graph of states, as 
 \texttt{time\_expanded\_finger\_graphs.tex}. For a fixed sequence of states, the semidefinite
 relaxation (the convex restriction) solved all five test cases, and SNOPT rounded all of them,
 with gaps from 0 to 16.5 \%. The relaxation needs the products of linear constraints: without them
-it tips the box with no finger force, and SNOPT fails.
+it tips the box with no finger force, and SNOPT fails. The graph over states, with sliding and
+several fingers, chooses its own sequences and finds plans on all five cases, with gaps of 0 to
+15.8\,\% where Mosek converges (Section~\ref{sec:tightness}).
 
 \section{Model}
 
@@ -312,10 +316,154 @@ one finger, 33.16 against 63.08 with two). The run is
   \label{fig:pairs}
 \end{figure}
 
+\section{The graph's tightness with sliding and several fingers}
+\label{sec:tightness}
+
+This section covers the graph with pairs on all five test cases. The object's states are flat on a
+face, pivoting on a corner, overhanging the table's edge on a face, and not touching the table.
+Flat and overhanging states stick or slide either way. A finger can also be past the table's edge.
+Each case has as many segments as its hand-picked sequence: 5 for the pivots, 4 for sliding and
+for grasping and lifting, and 6 for the card. Rounding tries the sequence that picks the pair of largest weight in each segment,
+and up to 10 sequences sampled from the pairs' weights, and keeps the best. Mosek runs on 4 threads
+on a shared machine. Paths are relative to \path{SCRIPT_OUTPUTS/}, and $G$ stands for
+\path{vertical_plane_manipulation_graph} and $V$ for
+\path{vertical_plane_manipulation_graph_variants}.
+
+\paragraph{Results.} With the constraints and sets of the paragraphs below, the graph gives:
+
+\begin{center}
+\begin{tabular}{lrlrrr}
+  case & graph $L$ & Mosek & best $U$ & sequences rounded & hand-picked $U$ \\
+  \hline
+  pivot, one finger & 55.34 & optimal & 65.71 & 4 of 4 & 80.94 \\
+  pivot, two fingers & 33.11 & optimal & 33.16 & 2 of 2 & 63.08 \\
+  slide the box & 1.248 & optimal & 1.279 & 9 of 11 & \\
+  grasp and lift & 5.25 & optimal & 5.25 & 4 of 4 & \\
+  pick up the card & 1.012 & not optimal & 0.948 & 1 of 11 & 1.228
+\end{tabular}
+\end{center}
+
+The run is \path{G/2026-12-01_21-36-45}. Mosek takes 0.4 to 24\,s, and building the program
+7 to 101\,s, most of it in the solves that drop infeasible pairs and sets. The card's $L$ is not
+a bound, since Mosek did not converge (below). On the other four cases the gap $(U - L)/U$ is
+15.8\,\%, 0.15\,\%, 2.4\,\% and 0\,\%.
+
+\paragraph{The orientation of a face on the table.} With sliding, the one-finger pivot had
+$L = 43.85$ and no sampled sequence rounded (0 of 3). The largest flow pressed the left face with
+the finger, which slides the box rather than tipping it, and its restriction is infeasible. In a
+state flat or overhanging on face $i$, both corners of face $i$ are at height 0 and the box is
+above them, so every pose has the one rotation $R$ with $R\,n_i = (0, -1)$, where $n_i$ is the
+face's outward normal. The relaxation does not imply this. The corners' heights only put
+$(\cos\theta, \sin\theta)$ on the ray through that rotation, and the relaxation keeps
+$\cos^2\theta + \sin^2\theta = 1$ only on the second moments, so the first moments can lie inside
+the unit disk. Without sliding, the pose's $x$ is fixed in flat states, and the values carried from
+one segment to the next fixed the orientation too. With sliding, $x$ is free, and so is the
+orientation. Each pair set now fixes $\cos\theta$ and $\sin\theta$ in flat and overhanging states.
+This raised $L$ from 43.85 to 55.34, with 4 of 4 sequences rounding to $U = 65.71$
+(\path{V/without_orientation_of_face_on_table/2026-12-01_21-43-42}). The slide case did not
+change ($L = 1.248$).
+
+\paragraph{The transition check at the first knot point.} In a plan that goes from object state
+$o$ to $o'$, the first pose of the segment of $o'$ meets the pose constraints of $o$, and the forces
+of $o'$ act at it. A finger state allows the transition when Mosek does not report the pair set of
+$o'$ and that finger state, with these pose constraints added, as infeasible. The flow of the edges into $o'$ is then
+at most the weight of the pairs of $o'$ with a finger state that allows the transition. On the
+one-finger pivot this left $L$ at 55.34 but changed Mosek's status from not optimal to optimal
+(\path{V/without_transition_check/2026-12-01_21-43-42}).
+
+\paragraph{One finger per pair.} Let $f_j$ and $\tau_j$ be the force and torque of finger $j$ on
+the box, in the box's frame, so $F = \sum_j f_j$ and $\tau = \sum_j \tau_j$. A pair holds the box
+and one finger, so with two fingers a pair constrains its own finger and only bounds $F$. It does
+not require the other finger to be free, so a pair can apply all of $F$ through its one finger.
+Only the averaged copies tie $F$ to both fingers. With pairs alone (\path{G/2026-12-01_21-26-26}):
+\begin{itemize}
+  \item the two-finger pivot had $L = 32.89$, Mosek not optimal, and best $U = 44.13$ (2 of 11
+    rounded). The largest flow tipped the box from flat to pivoting with finger 0 alone on the
+    left face, which cannot hold it.
+  \item grasp and lift had $L = 2.07$ and $U = 5.28$.
+  \item the card had $L = 0.556$, Mosek not optimal, and no sequence rounded (0 of 11).
+\end{itemize}
+Each segment now also has a set per combination of the box's state and, for each finger, the face
+it touches or free. The set holds the box's program, the contact constraints of every finger in
+contact, and $F = \sum_j f_j$, $\tau = \sum_j \tau_j$ over the fingers in contact, and carries the box's cost
+and the contact fingers' force costs. It does not hold the finger-table constraints, which stay in
+the pairs. This raised the two-finger pivot to $L = 33.11$ (optimal, $U = 33.16$), grasp and lift
+to $L = 5.25 = U$ (optimal), and gave the card a plan of $U = 0.948$. The one-finger cases do not
+use these sets.
+
+\paragraph{Bounds on the second moments.} Let $y_i$ be a variable of a set's program with finite
+bounds $l \le y_i \le u$, and $Y_{ii}$ the entry of its moment matrix that stands for $y_i^2$. The
+relaxation adds $Y_{ii} \le (l + u) y_i - l u$, the product of $u - y_i \ge 0$ and $y_i - l \ge 0$. Without these
+bounds the four cases other than the card give the same $L$ and $U$, and the card has $L = 1.601$,
+Mosek not optimal, and no sequence rounded (0 of 11)
+(\path{V/without_second_moment_bounds/2026-12-01_21-30-57}).
+
+\paragraph{The card with 4, 5 and 6 segments.}
+\begin{center}
+\begin{tabular}{rrlrr}
+  segments & graph $L$ & Mosek & best $U$ & sequences rounded \\
+  \hline
+  4 & 55.43 & not optimal & -- & 0 of 11 \\
+  5 & 0.863 & not optimal & 0.902 & 5 of 11 \\
+  6 & 1.012 & not optimal & 0.948 & 1 of 11
+\end{tabular}
+\end{center}
+The runs are \path{V/card_4_segments/2026-12-01_21-42-51},
+\path{V/card_5_segments/2026-12-01_21-36-45} and \path{G/2026-12-01_21-36-45}. With 5 segments the
+best plan follows the largest pair weights: finger 0 drags the card by its top face until it
+overhangs the edge, finger 1 moves past the edge under the card, and the two fingers pinch and
+lift it, at $U = 0.902$. The hand-picked plan with 6 segments costs 1.228. With 4 segments no
+sequence rounds.
+
+\paragraph{Mosek on the card.} With 6 segments the program has 123{,}483 scalar variables,
+3{,}575 positive semidefinite matrices and 467{,}835 constraints. Mosek stops after 35 iterations
+and 23.8\,s with status unknown, at a primal objective of 1.012 with constraint violation
+$7 \times 10^{-3}$, and a dual objective of 0.589 with a dual norm of $6 \times 10^5$
+(\path{G/2026-12-01_21-42-10/mosek.log}). Neither number is a certified bound. We have not found
+what keeps Mosek from converging.
+
+\paragraph{What did not help.} The runs on the one-finger pivot from before the orientation fix
+also predate the transition check, and some tied second moments across segments, so their $L$
+differs between 43.85 and 44.26.
+\begin{itemize}
+  \item \emph{A graph whose vertices are pairs.} Linking each segment's pairs to the next
+    segment's pairs by edges gave the one-finger pivot with sliding, before the orientation fix,
+    the same $L = 44.26$ as the pairs, in 52.8\,s of Mosek time against 2.9\,s, and no sequence
+    rounded. Without sliding it gave $L = 55.48$ in 16.4\,s
+    (\path{V/joint_graph/2026-12-01_16-46-33}, \path{V/joint_graph/2026-12-01_16-48-06},
+    \path{V/joint_graph/2026-12-01_16-57-10}).
+  \item \emph{Tying second moments across segments.} Equating the pairs' summed second moments of
+    the pose and finger position at the instant two segments share raised $L$ on the one-finger
+    pivot from 55.34 to 55.49, on the slide from 1.248 to 1.262, and on grasp and lift from 2.07
+    to 2.08, with pairs alone. The two-finger pivot went from 32.89 to 32.92 and no sequence
+    rounded (0 of 11, against 2 of 11) (\path{V/ties_across_segments/2026-12-01_21-29-33}). With
+    the sets per combination of contact faces, the two-finger pivot and grasp and lift give the
+    same $L$ with and without the ties, and the card's $U = 0.948$ is the same
+    (\path{V/ties_across_segments_with_contact_face_sets/}). There, building the program took 1.7
+    to 2.3 times as long as without the ties, on a shared machine.
+  \item \emph{No-good cuts.} After each solve, the sequences whose restriction is infeasible were
+    cut, as at most the number of pairs minus 1 of their pair weights summed. On the one-finger
+    pivot with sliding, before the orientation fix, five rounds raised $L$ from 43.86 to 44.26,
+    and no sequence rounded in any round (\path{V/no_good_cuts/2026-12-01_16-55-20}).
+  \item \emph{A cut on the shortest infeasible start of a sequence.} After each solve, the first
+    segments of a sequence whose restriction to them, from the initial pose, is infeasible were
+    cut, as for the no-good cuts. The cut changed $L$ only on grasp and lift, from 2.083 to 2.085,
+    and no other bound or plan (\path{V/prefix_cut/2026-12-01_17-50-47}).
+  \item \emph{A set per combination of the box's state and every finger's full state.} It gave the
+    two-finger pivot $L = 33.15$ (optimal) with 129\,s of building, and grasp and
+    lift $L = 5.25$ with 93\,s. On the card it took 512\,s to build, with $L = 0.867$ (not optimal) and $U = 0.935$. With 5 segments the card gave
+    $L = 0.884$ and $U = 0.902$, and with 4 segments no plan
+    (\path{V/all_fingers_per_combination/}, \path{V/all_fingers_per_combination_card_4_segments/},
+    \path{V/all_fingers_per_combination_card_5_segments/}). The sets per combination of contact
+    faces give about the same $L$ and the same $U$ on the two-finger pivot, grasp and lift, and the
+    card with 5 segments, with 40, 29 and 79\,s of building. On the card with 6 segments they give
+    $U = 0.948$ against 0.935, with 101\,s of building against 512\,s.
+\end{itemize}
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions
-are left out, and the finger-table constraints are not yet in the graph version. The object is a
+are left out, and in the graph the finger-table constraints are only in the pairs. The object is a
 box, and the table's edge is a single point.
 
 \end{document}
