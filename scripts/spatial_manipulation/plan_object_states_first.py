@@ -3,10 +3,9 @@ states only, with the fingers replaced by their summed force and torque, gives a
 states, plan places the fingers on it, and a sequence that does not round is removed from the box
 graph before the next solve.
 
-With --reference-run, the script first checks the bound: for every box sequence that plan rounded
-in that run of plan_with_graph.py, it solves the box graph restricted to that sequence and prints
-its bound L next to the rounded cost U. L ≤ U must hold. It writes results.json with every number
-printed, and run.json in the format of plan_with_graph.py, with the best rounded plan of each case.
+With --reference-run, the script first checks the bound, as _check_bound states, against every
+sequence that rounded in that run of plan_with_graph.py. L ≤ U must hold. It writes results.json
+with every number printed, and run.json in the format of plan_with_graph.py, with the best rounded plan of each case.
 
 Run from the repo root:
     PYTHONPATH=.:scripts/spatial_manipulation .venv/bin/python \
@@ -27,8 +26,15 @@ import numpy as np
 
 from cases import INITIAL_POSE, PROBLEM
 from plan_with_graph import NUM_KNOT_POINTS_PER_SEGMENT, GraphCase, _sequence_names, graph_cases
-from planning_through_contact.planning.planar.multi_finger_pushing import drop_repeated_knot_points
-from planning_through_contact.planning.spatial.spatial_manipulation import ObjectState, SpatialManipulationProblem
+from planning_through_contact.planning.planar.multi_finger_pushing import FingerState, drop_repeated_knot_points
+from planning_through_contact.planning.planar.vertical_plane_manipulation import RelaxationMethod
+from planning_through_contact.planning.spatial.spatial_manipulation import (
+    ObjectState,
+    SpatialManipulationProblem,
+    contact_faces,
+    solve_state_sequence_restriction,
+    solve_state_sequence_with_snopt,
+)
 from planning_through_contact.planning.spatial.spatial_manipulation_time_expanded import (
     plan_object_states,
     plan_object_states_then_fingers,
@@ -87,6 +93,8 @@ def main() -> None:
                 "corners": problem.corners.tolist(),
                 "num_fingers": problem.num_fingers,
                 "finger_radius": problem.finger_radius,
+                "table_friction_coeff": problem.table_friction_coeff,
+                "finger_object_friction_coeff": problem.finger_object_friction_coeff,
             },
             "knot_point_layout": "(p, R row by row, finger positions in B, finger forces in B, table "
             "forces in W, one per corner in the order of corners)",
@@ -96,18 +104,29 @@ def main() -> None:
     print(f"Wrote {output_dir / 'run.json'}")
 
 
-def _object_states_from_sequence(sequence: str) -> list[ObjectState]:
-    """Returns the box states of a sequence written by _sequence_names, such as
-    "flat_5/free_4, pivot_0_5/contact_1"."""
-    names = [segment.split("/")[0] for segment in sequence.split(", ")]
-    return [ObjectState(tuple(int(i) for i in name.split("_")[1:])) for name in names]
+def _states_from_sequence(sequence: str) -> tuple[list[ObjectState], list[tuple[FingerState, ...]]]:
+    """Returns the box and finger states of a sequence written by _sequence_names, such as
+    "flat_5/free_4, pivot_0_5/contact_4"."""
+    segments = [segment.split("/") for segment in sequence.split(", ")]
+    object_states = [ObjectState(tuple(int(i) for i in names[0].split("_")[1:])) for names in segments]
+    finger_states = [
+        tuple(FingerState(int(name.split("_")[1]), name.startswith("contact")) for name in names[1:])
+        for names in segments
+    ]
+    return object_states, finger_states
 
 
 def _check_bound(
     problem: SpatialManipulationProblem, case: GraphCase, reference_run: Path, num_threads: int
 ) -> list[dict]:
-    """Solves the box graph restricted to each box sequence that rounded in the reference run, and
-    returns its bound L and the rounded cost U."""
+    """Checks the box graph's bound against the sequences that rounded in the reference run.
+
+    A sequence whose contact faces the problem does not allow, as
+    SpatialManipulationProblem.allows_contact_faces says, is skipped. Each other sequence is
+    rounded again under the problem, which may differ from the reference run's, such as in
+    contact_margin_from_face_ends, and the box graph restricted to its box states gives L. L ≤ U
+    must hold for every sequence that rounds again.
+    """
     reference = {c["name"]: c for c in json.loads((reference_run / "graph_results.json").read_text())}
     if case.name not in reference or reference[case.name]["num_segments"] != case.num_segments:
         print(f"  check: no run of {case.name} with {case.num_segments} segments in {reference_run}")
@@ -115,10 +134,29 @@ def _check_bound(
     reference_case = reference[case.name]
     rounded = [(c["sequence"], c["snopt_cost"]) for c in reference_case["graph"]["candidates"] if c["snopt_success"]]
     rounded += [(reference_case["hand_picked"]["sequence"], reference_case["hand_picked"]["snopt_cost"])]
-    rounded = [pair for pair in rounded if len(pair[0].split(", ")) == case.num_segments]
+    rounded = [pair for pair in dict.fromkeys(rounded) if len(pair[0].split(", ")) == case.num_segments]
     checks = []
-    for sequence in dict.fromkeys(_sequence_names(_object_states_from_sequence(s), [()] * case.num_segments) for s, _ in rounded):
-        U = min(u for s, u in rounded if sequence == _sequence_names(_object_states_from_sequence(s), [()] * case.num_segments))
+    for sequence, reference_U in rounded:
+        object_states, finger_states = _states_from_sequence(sequence)
+        check: dict = {"sequence": sequence, "reference_U": reference_U}
+        if not all(problem.allows_contact_faces(contact_faces(fingers)) for fingers in finger_states):
+            check["allowed"] = False
+            print(f"  check {sequence}: contact faces not allowed", flush=True)
+            checks.append(check)
+            continue
+        arguments = (
+            problem,
+            object_states,
+            finger_states,
+            NUM_KNOT_POINTS_PER_SEGMENT,
+            INITIAL_POSE,
+            case.initial_finger_positions,
+            case.target_pose,
+        )
+        restriction, _, _ = solve_state_sequence_restriction(
+            *arguments, RelaxationMethod.EQUALITY_COORDINATES, num_threads
+        )
+        rounded_again = solve_state_sequence_with_snopt(*arguments, restriction.knot_points)
         result = plan_object_states(
             problem,
             case.num_segments,
@@ -128,14 +166,16 @@ def _check_bound(
             case.target_pose,
             case.include_corner_states,
             num_threads,
-            object_state_sequence=_object_states_from_sequence(sequence),
+            object_state_sequence=object_states,
         )
+        U = rounded_again.cost if rounded_again.success else None
         print(
-            f"  check {sequence}: L={result.relaxed_cost:.6g} ({result.relaxed_success}) U={U:.6g} "
-            f"L<=U {result.relaxed_cost <= U + 1e-6}",
+            f"  check {sequence}: L={result.relaxed_cost:.6g} ({result.relaxed_success}) U={U} "
+            f"(reference U={reference_U:.6g}) L<=U {None if U is None else result.relaxed_cost <= U + 1e-6}",
             flush=True,
         )
-        checks.append({"sequence": sequence, "L": result.relaxed_cost, "success": result.relaxed_success, "U": U})
+        check |= {"allowed": True, "L": result.relaxed_cost, "success": result.relaxed_success, "U": U}
+        checks.append(check)
     return checks
 
 

@@ -102,6 +102,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
+    contact_faces,
     cross,
     knot_point_values,
     point_in_world,
@@ -249,6 +250,9 @@ def plan(
 
     Poses are ordered as pose_values and finger positions are in B. The sequences are the one of
     largest pair weights and up to num_sampled_paths more, as paths_from_pair_weights picks them.
+    A sequence is rounded only if the problem allows the contact faces of its fingers in every
+    segment, as SpatialManipulationProblem.allows_contact_faces says. Raises RuntimeError if the
+    problem allows no sequence picked from the relaxation.
     Rounding a sequence solves its convex restriction with the equality coordinates relaxation and
     then runs SNOPT from the restriction's first moments.
 
@@ -303,6 +307,19 @@ def plan(
         num_sampled_paths,
         follows_object_state=_follows_object_state,
     )
+    paths = [
+        (object_path, finger_paths)
+        for object_path, finger_paths in paths
+        if all(
+            problem.allows_contact_faces(contact_faces(fingers))
+            for fingers in _finger_states_per_segment(finger_paths)
+        )
+    ]
+    if not paths:
+        raise RuntimeError(
+            "Every sequence picked from the relaxation has contact faces that the problem does not "
+            "allow, so none is rounded."
+        )
     rounding_arguments = [
         (
             problem,
@@ -778,8 +795,8 @@ def _finger_wrench_points(problem: SpatialManipulationProblem, faces: list[int])
     """Returns points whose convex hull with 0 holds every force f and torque τ, in B, that one
     finger can apply in contact with one of the faces, and 0, with a point per row.
 
-    In contact with face i, the finger's contact point c = x − r nᵢ lies on the face, a rectangle
-    with corners c₀, …, c₃, and the finger applies f in the polytope Cᵢ of
+    In contact with face i, the finger's contact point c = x − r nᵢ lies on the face at least the
+    problem's contact_margin_from_face_ends m from its edges, a rectangle with corners c₀, …, c₃, and the finger applies f in the polytope Cᵢ of
     _friction_pyramid_vertices, with τ = c × f. For a fixed f, τ is linear in c, so it lies in the
     hull of cₘ × f over the corners. So the wrenches of face i lie in the convex hull of (g, cₘ × g)
     over the vertices g of Cᵢ and the corners cₘ. The points are these over the faces.
@@ -788,8 +805,9 @@ def _finger_wrench_points(problem: SpatialManipulationProblem, faces: list[int])
     for i in faces:
         normal, offset, tangents = problem.face(i)
         corners = [
-            offset * normal + a * (tangents[0] @ problem.half_extents) * tangents[0]
-            + b * (tangents[1] @ problem.half_extents) * tangents[1]
+            offset * normal
+            + a * (tangents[0] @ problem.half_extents - problem.contact_margin_from_face_ends) * tangents[0]
+            + b * (tangents[1] @ problem.half_extents - problem.contact_margin_from_face_ends) * tangents[1]
             for a in (-1.0, 1.0)
             for b in (-1.0, 1.0)
         ]
@@ -1680,8 +1698,9 @@ def _contact_face_programs_by_segment(
     of a box state o of object_states[segment] and, per finger j, the face cⱼ it touches or None
     when it is free.
 
-    The tuple is kept only if, for every finger j, some pair (o, σ) of pair_programs has a state σ
-    with contact face cⱼ, and MOSEK does not report its set infeasible. The box's pose is fixed at
+    The tuple is kept only if the problem allows the contact faces, as
+    SpatialManipulationProblem.allows_contact_faces says, for every finger j some pair (o, σ) of
+    pair_programs has a state σ with contact face cⱼ, and MOSEK does not report its set infeasible. The box's pose is fixed at
     the first knot point of a segment to the value that the linear equalities of every pair
     program of finger 0 fix at the last knot point of the previous segment, to initial_pose in the
     first segment, and to final_pose at the last knot point of the last segment. program_cache
@@ -1712,6 +1731,7 @@ def _contact_face_programs_by_segment(
                         for pairs in segment_pairs
                     ]
                 )
+                if problem.allows_contact_faces(faces)
             ]
             values_key = key[:2]
             for states in candidates:

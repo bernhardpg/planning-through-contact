@@ -448,6 +448,36 @@ against 37.86 for the corner and 84.89 against 95.85 for the flip, since the set
 not see that one finger touches one face at a fixed point. Restricted to the sequences that the
 current graph rounded, the cube graph gave $L \le U$ for all 6 of them.
 
+\paragraph{The finger rules.} As in the 2D graph, a finger's contact point now stays at least
+\texttt{contact\_margin\_from\_face\_ends} from every edge of its face, set to the finger radius in
+the cases, and, unless \texttt{allow\_fingers\_on\_same\_face}, no two fingers touch the same face in
+one segment. The contact face sets leave out tuples with two fingers on one face, \texttt{plan}
+skips such sequences in rounding, and the restriction raises for them. The set of wrenches uses
+the faces shrunk by the margin. With the rules, and with no other solve running
+(\path{2026-12-02_17-01-45}, \path{2026-12-02_17-03-30} and \path{2026-12-02_17-04-27}):
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+  case & $U$ & $L$ & gap & Mosek coarse & Mosek fine & total & $U$, total without rules \\
+  \hline
+  corner, 1 finger, $T = 6$ & 97.41 & 33.18 & 65.9\,\% & 30.6\,s & 2.8\,s & 98\,s & 137.23, 64\,s \\
+  flip, 1 finger, $T = 8$ & 128.04 & 86.90 & 32.1\,\% & 15.6\,s & 2.8\,s & 57\,s & 125.46, 43\,s \\
+  corner, 2 fingers, $T = 6$ & 33.86 & 28.17 & 16.8\,\% & 34.3\,s & 27.5\,s & 166\,s & 31.03, 129\,s
+\end{tabular}
+\end{center}
+
+Each search stopped at its first sequence, the same cube sequence as without the rules. The
+margin raises $L$ (30.91 to 33.18, and 84.89 to 86.90). On the corner with one finger it lowers $U$
+from 137.23 to 97.41, since SNOPT starts from a different restriction. The two-finger corner costs
+more, as the fingers now have to stay off each other's faces and away from the edges. The current
+graph's rounded sequences put no two fingers on one face, but the best plan of the flip with one
+finger has its contact point on the face's edge, 0.015 beyond the margin, as does the best plan of
+the pivot with two fingers. We rounded all 7 one-finger sequences of run
+\texttt{2026-12-02\_06-56-06} again with the rules, and the cube graph restricted to each gave
+$L \le U$.
+
 \paragraph{Limitations.} The set of wrenches is per knot point, so it does not see that a finger's
 contact point is fixed within a segment, or the finger-table constraint. Stopping at the first
 rounded plan leaves a large gap with one finger. Searching longer after the first plan is an
