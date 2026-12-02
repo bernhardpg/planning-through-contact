@@ -309,13 +309,15 @@ def add_contact_position_constraints(
     finger_model: FingerModel,
     x: npt.NDArray[np.object_],
     face_idx: int,
+    contact_margin_from_face_ends: float = 0.0,
 ) -> None:
-    """Adds x on face i, offset by r along nᵢ."""
+    """Adds x on face i, offset by r along nᵢ, with the contact point at least
+    contact_margin_from_face_ends from both ends of the face."""
     start, end, normal = finger_model.face(face_idx)
     tangent = np.array([-normal[1], normal[0]])
     prog.AddLinearEqualityConstraint(normal @ x, normal @ start + finger_model.finger_radius)
-    prog.AddLinearConstraint(tangent @ x >= tangent @ start)
-    prog.AddLinearConstraint(tangent @ x <= tangent @ end)
+    prog.AddLinearConstraint(tangent @ x >= tangent @ start + contact_margin_from_face_ends)
+    prog.AddLinearConstraint(tangent @ x <= tangent @ end - contact_margin_from_face_ends)
 
 
 def add_contact_force_constraints(

@@ -685,11 +685,13 @@ on, and round in a pool of processes. The script is
 \path{scripts/vertical_plane_manipulation/plan_object_states_first.py}.
 
 \paragraph{The set of the fingers' wrenches.} Let $w = (f, \tau) \in \mathbb{R}^3$ be the force and
-torque, in B, of one finger. In contact with face $i$ at the point $c$ on the face, $f$ lies in the
-friction cone of face $i$ with $|f_r| \le 20$ for each entry $r$, a polygon $C_i$, and
-$\tau = c \times f$. For a fixed $f$, $\tau$ is linear in $c$, so it lies between $c_i \times f$
-and $c_{i+1} \times f$. So the wrenches of face $i$ lie in the convex hull of the points
-$(g, c_i \times g)$ and $(g, c_{i+1} \times g)$ over the vertices $g$ of $C_i$. Let $\Phi_{j,s}$ be
+torque, in B, of one finger. In contact with face $i$, the contact point $c$ lies on the face at
+least the margin $m$ (\texttt{contact\_margin\_from\_face\_ends}, the finger radius) from both ends,
+between $a_i = c_i + m t_i$ and $b_i = c_{i+1} - m t_i$, where $t_i$ is the face's unit tangent.
+$f$ lies in the friction cone of face $i$ with $|f_r| \le 20$ for each entry $r$, a polygon $C_i$,
+and $\tau = c \times f$. For a fixed $f$, $\tau$ is linear in $c$, so it lies between
+$a_i \times f$ and $b_i \times f$. So the wrenches of face $i$ lie in the convex hull of the points
+$(g, a_i \times g)$ and $(g, b_i \times g)$ over the vertices $g$ of $C_i$. Let $\Phi_{j,s}$ be
 the faces of the contact states in finger $j$'s graph in segment $s$, and $W_{j,s}$ the convex hull
 of these points over $i \in \Phi_{j,s}$ and of $0$, the wrench of a free finger. Then
 $\mathcal{W}_{s,o} = W_{0,s} + \dots + W_{J-1,s}$, the Minkowski sum, which is the convex hull of
@@ -716,33 +718,35 @@ and $62.29 \le 80.84$ for the pivot with one finger, $32.10 \le 33.16$ with two,
 $0.6826 \le 0.8735$, $0.6230 \le 0.8495$ and $0.6666 \le 1.213$ for the card, and
 $32.17 \le 35.88$ and $24.25 \le 47.96$ for the wall with two fingers.
 
-\paragraph{Results.} With Mosek on 4 threads and 2 rounding processes, on a machine shared with
-other runs (\path{SCRIPT_OUTPUTS/vertical_plane_manipulation_object_states_first/2026-12-02_15-09-49},
-\path{_15-09-54}, \path{_15-10-03} and \path{_15-11-17}). $L$ is the object graph's bound and
-$L_{\text{cur}}$, $U_{\text{cur}}$ and ``Mosek cur'' are the current planner's. ``Gap'' is
-$(U - L)/U$, and ``total'' the run's wall time. Leaving the face on the table or wall out of
-$\mathcal{W}_{s,o}$ did not change $L$ on any case.
+\paragraph{Results.} With the finger rules (no two fingers on one face, contact points at least a
+finger radius from the face ends) and the wall states that the wall's position allows, Mosek on 4
+threads and 2 rounding processes, on a machine shared with other runs
+(\path{SCRIPT_OUTPUTS/vertical_plane_manipulation_object_states_first/2026-12-02_15-39-39},
+\path{_15-39-42}, \path{_15-39-48} and \path{_15-39-57}). $L$ is the object graph's bound and
+$L_{\text{cur}}$ and $U_{\text{cur}}$ are the current planner's with the same rules. ``Gap'' is
+$(U - L)/U$, and ``total'' the run's wall time. The $L \le U$ check holds on the 9 plans that the
+current planner rounded with the rules.
 
 \begin{center}
 \footnotesize
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{lrrrrrrrrr}
-  case & $L$ & $L_{\text{cur}}$ & $U$ & $U_{\text{cur}}$ & gap & Mosek coarse & Mosek fine & total & Mosek cur \\
+\begin{tabular}{lrrrrrrrr}
+  case & $L$ & $L_{\text{cur}}$ & $U$ & $U_{\text{cur}}$ & gap & Mosek coarse & Mosek fine & total \\
   \hline
-  pivot, 1 finger & 42.12 & 55.49 & 65.71 & 65.71 & 36\% & 0.4\,s & 0.2\,s & 4.9\,s & 1.4\,s \\
-  pivot, 2 fingers & 32.10 & 33.11 & 33.16 & 33.16 & 3.2\% & 0.6\,s & 1.2\,s & 9.5\,s & 11.6\,s \\
-  card & 0.5732 & 0.7814 & 0.8981 & 0.7972 & 36\% & 2.1\,s & 3.7\,s & 21.8\,s & 46.7\,s \\
-  wall, 2 fingers & 21.99 & 24.69\textsuperscript{*} & 27.45 & 35.88 & 20\% & 144\,s\textsuperscript{\dag} & 42\,s & 219\,s & 350\,s
+  pivot, 1 finger & 42.12 & 64.49 & 65.71 & 65.71 & 36\% & 0.2\,s & 0.1\,s & 3.4\,s \\
+  pivot, 2 fingers & 32.16 & 33.50 & 33.51 & 33.51 & 4.0\% & 0.4\,s & 0.8\,s & 6.1\,s \\
+  card & 0.5732 & 0.7848 & 0.8979 & 0.7972 & 36\% & 0.8\,s & 1.1\,s & 8.9\,s \\
+  wall, 2 fingers & 22.05 & -- & 30.14 & -- & 27\% & 15.4\,s & 3.5\,s & 34\,s
 \end{tabular}
 \end{center}
-\textsuperscript{*}Mosek did not report optimal. \textsuperscript{\dag}Slowed by the shared load:
-on an idle machine the wall's object graph took 27 to 50\,s. In every case the first sequence
-rounded, so the search solved the object graph once and ran \texttt{plan} once. On the card the
-plan costs 13\% more than the current planner's. On the wall case it costs 23\% less, since the
-current planner's relaxation did not converge and its 11 sampled sequences did not include this
-one. A best-first search over prefixes of object states, run until no node is open, closes the
-one-finger pivot at $L = 55.49$ in 126 solves of the object graph and the card at $L = 0.7839$ in
-489 solves and 352\,s.
+In every case the first sequence rounded, so the search solved the object graph once and ran
+\texttt{plan} once. Shrinking the faces by the margin raised $L$ only on the two-finger pivot, from
+32.10 to 32.16, and leaving the face on the table or wall out of $\mathcal{W}_{s,o}$ changed no
+$L$. On the card the plan costs 13\% more than the current planner's. The wall states that the
+wall's position allows shrink the wall case's object graph from 393 vertices and 3{,}006 edges to
+273 and 2{,}021. A best-first search over prefixes of object states, run until no node is open
+before the finger rules, closed the one-finger pivot at $L = 55.49$ in 126 solves of the object
+graph and the card at $L = 0.7839$ in 489 solves and 352\,s.
 
 \paragraph{The cache of \texttt{plan}'s programs.} Sequences that differ in one segment share most
 of \texttt{plan}'s programs. With the shared cache and the rounding pool, \texttt{plan} on five such

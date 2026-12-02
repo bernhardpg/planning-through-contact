@@ -44,7 +44,8 @@ in contact, where fⱼ and τⱼ are finger j's force and torque. The weights of
 object state o sum to the flow into o's vertex, and those with cⱼ = i to the flows into finger j's
 vertices in contact with face i, or free when i = None. Their variables sum the same way, except
 for free fingers. The combinations carry the object's costs and the force costs of the fingers in
-contact, and the pairs carry only the costs of free fingers.
+contact, and the pairs carry only the costs of free fingers. There is no combination whose contact
+faces the problem does not allow, as VerticalPlaneProblem.allows_contact_faces says.
 """
 
 import itertools
@@ -118,6 +119,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     add_object_segment_variables,
     add_orientation_of_faces_in_contact,
     all_object_states,
+    contact_faces,
     knot_point_values,
     object_next_states,
     solve_state_sequence_restriction,
@@ -152,9 +154,10 @@ class PlanResult(NamedTuple):
     relaxed_cost is a lower bound on the cost of every plan through the graphs' states. Without
     pairs, the relaxation leaves out the finger-table constraints. graph_build_wall_time includes
     the solves that check which pair sets are infeasible. rounding_wall_time is the wall time in
-    seconds to pick the sequences, then to solve the restriction and run SNOPT on each. candidates[0] follows the
-    largest flow. num_edges counts the edges of every graph, and num_sets the pairs and the contact
-    face sets.
+    seconds to pick the sequences, then to solve the restriction and run SNOPT on each.
+    candidates[0] follows the largest flow, unless the problem does not allow that sequence's
+    contact faces. num_edges counts the edges of every graph, and num_sets the pairs and the
+    contact face sets.
     """
 
     relaxed_cost: float
@@ -274,9 +277,14 @@ def plan(
 
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
     If pairwise_coupling, paths_from_pair_weights picks them from the pairs' weights. Otherwise,
-    _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
-    restriction to its states with the equality coordinates relaxation, which holds the finger-table
-    constraints. Rounding then runs SNOPT from the restriction's first moments.
+    _paths_to_round picks them from each graph's flows. A sequence is rounded only if the problem
+    allows the contact faces of its fingers in every segment, as
+    VerticalPlaneProblem.allows_contact_faces says. Without contact_face_sets, the relaxation does
+    not hold this rule. Rounding a sequence solves the convex restriction to its states with the
+    equality coordinates relaxation, which holds the finger-table constraints. Rounding then runs
+    SNOPT from the restriction's first moments.
+
+    Raises RuntimeError if the problem allows no sequence picked from the relaxation.
     """
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
@@ -337,6 +345,14 @@ def plan(
         )
     else:
         paths = _paths_to_round(object_edges, finger_graphs, result, num_sampled_paths)
+    paths = [
+        (object_path, finger_paths)
+        for object_path, finger_paths in paths
+        if all(
+            problem.allows_contact_faces(contact_faces(fingers))
+            for fingers in _finger_states_per_segment(finger_paths)
+        )
+    ]
     state_sequences = [
         ([copy.state for copy in object_path], _finger_states_per_segment(finger_paths))
         for object_path, finger_paths in paths
@@ -371,6 +387,11 @@ def plan(
         for i, ((object_path, finger_paths), (object_states, finger_states), (restriction, rounded))
         in enumerate(zip(paths, state_sequences, restrictions_and_roundings))
     ]
+    if not candidates:
+        raise RuntimeError(
+            "Every sequence picked from the relaxation has contact faces that the problem does not "
+            "allow, so none is rounded."
+        )
     return PlanResult(
         relaxed_cost=result.get_optimal_cost(),
         relaxed_success=result.is_success(),
@@ -904,17 +925,22 @@ def _finger_wrench_points(
     """Returns points whose convex hull holds every force f and torque τ, in B, that one finger can
     apply in contact with one of the faces, and 0.
 
-    In contact with face i at the point c on the face, the finger applies f in the friction cone of
-    face i with |fᵣ| ≤ FORCE_COMPONENT_BOUND for each entry r, and τ = c × f. The forces form a
-    polygon Cᵢ. For a fixed f, τ is linear in c, so it lies between its values at the face's two
-    ends cᵢ and cᵢ₊₁. So the wrenches of face i lie in the convex hull of (g, cᵢ × g) and
-    (g, cᵢ₊₁ × g) over the vertices g of Cᵢ. The points are these over the faces, and 0.
+    In contact with face i, the contact point c lies on the face at least m from both of its ends,
+    where m = contact_margin_from_face_ends: between aᵢ = cᵢ + m tᵢ and bᵢ = cᵢ₊₁ − m tᵢ, where tᵢ
+    is the unit vector from cᵢ to cᵢ₊₁. The finger applies f in the friction cone of face i with
+    |fᵣ| ≤ FORCE_COMPONENT_BOUND for each entry r, and τ = c × f. The forces form a polygon Cᵢ. For
+    a fixed f, τ is linear in c, so it lies between its values at aᵢ and bᵢ. So the wrenches of face
+    i lie in the convex hull of (g, aᵢ × g) and (g, bᵢ × g) over the vertices g of Cᵢ. The points
+    are these over the faces, and 0.
     """
+    margin = problem.contact_margin_from_face_ends
     points = [np.zeros(3)]
     for i in faces:
         start, end, normal = problem.face(i)
+        tangent = (end - start) / np.linalg.norm(end - start)
+        ends = (start + margin * tangent, end - margin * tangent)
         for g in _friction_cone_polygon_vertices(problem, normal):
-            points += [np.array([*g, c[0] * g[1] - c[1] * g[0]]) for c in (start, end)]
+            points += [np.array([*g, c[0] * g[1] - c[1] * g[0]]) for c in ends]
     return np.array(points)
 
 
@@ -1260,7 +1286,14 @@ def _add_graphs(
             (
                 (lambda state: _finger_segment_bounds_program(problem, state, n))
                 if pairwise_coupling
-                else (lambda state: finger_segment_program(problem, state, n))
+                else (
+                    lambda state: finger_segment_program(
+                        problem,
+                        state,
+                        n,
+                        contact_margin_from_face_ends=problem.contact_margin_from_face_ends,
+                    )
+                )
             ),
             lambda segment, state, j=j: state in finger_vertices[j][segment],
         )
@@ -1643,7 +1676,13 @@ def _finger_segment_bounds_program(
     """Returns the finger's variables over a segment and the box of their bounds, with each entry
     of x in [−w, w], where w is the workspace's half width, and no costs."""
     prog = MathematicalProgram()
-    variables = add_finger_segment_constraints(prog, problem, state, n)
+    variables = add_finger_segment_constraints(
+        prog,
+        problem,
+        state,
+        n,
+        contact_margin_from_face_ends=problem.contact_margin_from_face_ends,
+    )
     bound = problem.workspace_half_width
     for x in variables.xs:
         prog.AddBoundingBoxConstraint(-bound, bound, x)
@@ -1954,7 +1993,13 @@ def _pair_program(
     if not with_object_cost:
         for cost in pair_prog.GetAllCosts():
             pair_prog.RemoveCost(cost)
-    finger = add_finger_segment_constraints(pair_prog, problem, finger_state, n)
+    finger = add_finger_segment_constraints(
+        pair_prog,
+        problem,
+        finger_state,
+        n,
+        contact_margin_from_face_ends=problem.contact_margin_from_face_ends,
+    )
     for pose, x in zip(obj.poses, finger.xs):
         add_finger_table_constraint(pair_prog, problem, pose, x, finger_state.beyond_table_edge)
         if problem.wall is not None:
@@ -2044,7 +2089,8 @@ def _contact_face_programs_by_segment(
     None when it is free, and J is the number of fingers.
 
     A combination is kept only if, for every finger j, some pair (o, σ) of pair_programs has a
-    state σ with contact face cⱼ, and MOSEK does not report its set infeasible.
+    state σ with contact face cⱼ, MOSEK does not report its set infeasible, and the problem allows
+    the contact faces c, as VerticalPlaneProblem.allows_contact_faces says.
 
     - In the first segment, initial_pose_values fixes the object's pose at the first knot point.
     - In the last segment, final_pose_values fixes the object's pose at the last knot point.
@@ -2082,6 +2128,7 @@ def _contact_face_programs_by_segment(
                         for pairs in segment_pairs
                     ]
                 )
+                if problem.allows_contact_faces(faces)
             ]
             values_key = _round_values((first_pose, last_pose))
             programs = {
@@ -2156,7 +2203,13 @@ def _contact_face_program(
     obj = add_object_segment_variables(prog, problem, object_state, n)
     add_object_segment_constraints(prog, problem, object_state, obj)
     fingers = [
-        add_finger_segment_constraints(prog, problem, FingerState(face, True), n)
+        add_finger_segment_constraints(
+            prog,
+            problem,
+            FingerState(face, True),
+            n,
+            contact_margin_from_face_ends=problem.contact_margin_from_face_ends,
+        )
         for face in contact_faces
         if face is not None
     ]

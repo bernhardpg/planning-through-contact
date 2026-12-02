@@ -28,6 +28,7 @@ def _box(wall: Wall | None) -> VerticalPlaneProblem:
         table_edge_x=np.inf,
         num_fingers=1,
         finger_radius=0.015,
+        contact_margin_from_face_ends=0.015,
         finger_object_friction_coeff=0.5,
         workspace_half_width=0.5,
         object_displacement_weight=100.0,
