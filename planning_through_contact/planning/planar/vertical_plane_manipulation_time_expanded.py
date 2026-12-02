@@ -34,6 +34,16 @@ constraints, and each holds in every plan the graphs allow:
 - The flow of an edge between two different object states is at most the summed weights of the
   pairs whose finger state allows that transition at the segment's first knot point.
 
+Per-edge pairs. Optionally, with pairs, each edge from an object state o to an object state o′ ≠ o
+into a segment has its own pairs instead, and its own contact face sets. The pair (o → o′, σ) has
+the set of the pair (o′, σ) whose program also holds o's pose constraints at the first knot point,
+where the two segments meet. Its weights summed over σ equal the edge's flow, and its object
+variables summed over σ equal the edge's copy. The pairs (o′, σ) then sum only to the copies on
+the edge o′ → o′ and the source edge. The contact face sets split the same way. A plan's edge into
+its object vertex is one of these, and the plan's point is in that edge's set, so every plan meets
+the sums. The flow constraints of the transitions above are then left out, since an edge's flow
+is then carried only by pairs whose finger state allows the transition.
+
 Contact face sets. Optionally, with pairs, each segment also has a set per combination of an
 object state o and contact faces c = (c₀, …, c_{J−1}), where cⱼ is the face finger j touches, or
 None when finger j is free, and J is the number of fingers. The set holds the object's program,
@@ -148,6 +158,7 @@ class PlanResult(NamedTuple):
     relaxed_mosek_time: float
     graph_build_wall_time: float
     candidates: list[RoundingCandidate]
+    relaxed_solution_result: str = ""
 
     @property
     def best(self) -> RoundingCandidate:
@@ -187,6 +198,7 @@ def plan(
     contact_face_sets: bool,
     num_sampled_paths: int,
     num_mosek_threads: int,
+    per_edge_pairs: bool = False,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -203,7 +215,15 @@ def plan(
     _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
     restriction to its states with the equality coordinates relaxation, which holds the finger-table
     constraints. Rounding then runs SNOPT from the restriction's first moments.
+
+    With per_edge_pairs, which needs pairwise_coupling, each edge from an object state o to an
+    object state o′ ≠ o into a segment has its own pairs, and its own contact face sets with
+    contact_face_sets, as _add_per_edge_pairwise_coupling and _add_per_edge_contact_face_sets add
+    them. The pairs and contact face sets of o′ then sum only to the copies on the edge o′ → o′
+    and the source edge, and the constraints of _add_transition_constraints are left out.
     """
+    if per_edge_pairs and not pairwise_coupling:
+        raise ValueError("per_edge_pairs needs pairwise_coupling. Set pairwise_coupling=True.")
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
     graph_start = time.time()
@@ -221,6 +241,7 @@ def plan(
         pairwise_coupling,
         contact_face_sets,
         num_mosek_threads,
+        per_edge_pairs,
     )
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
     build_wall_time = time.time() - graph_start
@@ -237,7 +258,11 @@ def plan(
             pairs,
             result,
             num_sampled_paths,
-            follows_object_state=lambda pair, previous_object_state: True,
+            follows_object_state=(
+                _follows_object_state
+                if per_edge_pairs
+                else lambda pair, previous_object_state: True
+            ),
         )
     else:
         paths = _paths_to_round(object_edges, finger_graphs, result, num_sampled_paths)
@@ -262,6 +287,7 @@ def plan(
         relaxed_mosek_time=result.get_solver_details().optimizer_time,
         graph_build_wall_time=build_wall_time,
         candidates=candidates,
+        relaxed_solution_result=result.get_solution_result().name,
     )
 
 
@@ -278,6 +304,7 @@ def _add_graphs(
     pairwise_coupling: bool,
     contact_face_sets: bool,
     num_mosek_threads: int,
+    per_edge_pairs: bool,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
@@ -286,7 +313,8 @@ def _add_graphs(
     """Adds the object's and each finger's graph to prog. With pairwise_coupling, it adds the
     pairs, and also the contact face sets if contact_face_sets. Without it, it adds the constraints
     of _exclude_fingers_beyond_the_face_on_the_table. Returns the object's edges, each finger's
-    edges, and each finger's pairs per segment, which are empty lists without pairs.
+    edges, and each finger's pairs per segment, which are empty lists without pairs. With
+    per_edge_pairs, the pairs are keyed (o, o′, σ) as _add_per_edge_pairwise_coupling keys them.
     """
     object_states = all_object_states(problem, allow_sliding)
     object_initial_states = _object_states_holding_pose(
@@ -411,13 +439,77 @@ def _add_graphs(
         [] for _ in finger_graphs
     ]
     transition_verdicts: dict[tuple, bool] = {}
+    transition_cache: dict[tuple, StateProgram | None] = {}
     for segment in range(num_segments):
-        if contact_face_sets:
+        if contact_face_sets and per_edge_pairs:
+            _add_per_edge_contact_face_sets(
+                prog,
+                segment,
+                object_edges,
+                finger_graphs,
+                contact_face_programs[segment],
+                _contact_face_transition_programs(
+                    problem,
+                    segment,
+                    n,
+                    object_edges,
+                    contact_face_programs[segment],
+                    first_pose=(
+                        initial_pose_values
+                        if segment == 0
+                        else _value_fixed_in_all(
+                            pair_programs[0][segment - 1].values(),
+                            lambda variables: variables.object_variables.poses[-1],
+                        )
+                    ),
+                    last_pose=target_pose_values if segment == num_segments - 1 else None,
+                    num_mosek_threads=num_mosek_threads,
+                    cache=transition_cache,
+                ),
+            )
+        elif contact_face_sets:
             _add_contact_face_sets(
                 prog, segment, object_edges, finger_graphs, contact_face_programs[segment]
             )
         for j, finger_edges in enumerate(finger_graphs):
-            if pair_programs is not None:
+            if pair_programs is not None and per_edge_pairs:
+                pairs[j].append(
+                    _add_per_edge_pairwise_coupling(
+                        prog,
+                        segment,
+                        object_edges,
+                        finger_edges,
+                        pair_programs[j][segment],
+                        _transition_programs(
+                            problem,
+                            segment,
+                            n,
+                            object_edges,
+                            pair_programs[j][segment],
+                            with_object_cost=j == 0 and not contact_face_sets,
+                            without_contact_finger_costs=contact_face_sets,
+                            fingers_free=all_fingers_free[segment],
+                            first_values=(
+                                (initial_pose_values, initial_finger_positions[j])
+                                if segment == 0
+                                else (
+                                    _value_fixed_in_all(
+                                        pair_programs[j][segment - 1].values(),
+                                        lambda variables: variables.object_variables.poses[-1],
+                                    ),
+                                    _value_fixed_in_all(
+                                        pair_programs[j][segment - 1].values(),
+                                        lambda variables: variables.finger_variables.xs[-1],
+                                    ),
+                                )
+                            ),
+                            last_pose=target_pose_values if segment == num_segments - 1 else None,
+                            num_mosek_threads=num_mosek_threads,
+                            cache=transition_cache,
+                        ),
+                    )
+                )
+            elif pair_programs is not None:
                 pairs[j].append(
                     _add_pairwise_coupling(
                         prog, segment, object_edges, finger_edges, pair_programs[j][segment]
@@ -732,6 +824,165 @@ def _add_pairwise_coupling(
     return pairs
 
 
+def _follows_object_state(pair: tuple, previous_object_state: ObjectState | None) -> bool:
+    """Returns whether the pair or contact face set (o, o′, …) can follow the object state of the
+    previous segment, which is None in the first segment.
+
+    One with o ≠ None belongs to the edge o → o′ and follows only o. One with o = None belongs to
+    the source edge or the edge o′ → o′, and follows only None or o′.
+    """
+    o, next_o = pair[0], pair[1]
+    if o is not None:
+        return previous_object_state == o
+    return previous_object_state in (None, next_o)
+
+
+def _copies_by_edge_states(
+    object_edges: list[GraphEdge], segment: int
+) -> dict[tuple[ObjectState | None, ObjectState], list[VertexCopy]]:
+    """Returns the copies on the incoming edges of the segment's object vertices, keyed (o, o′) for
+    the edge o → o′ with o ≠ o′, and (None, o′) for the edge o′ → o′ and the source edge."""
+    copies: dict[tuple[ObjectState | None, ObjectState], list[VertexCopy]] = {}
+    for edge in object_edges:
+        if edge.v is None or edge.v.segment != segment:
+            continue
+        o = None if edge.u is None or edge.u.state == edge.v.state else edge.u.state
+        copies.setdefault((o, edge.v.state), []).append(edge.v)
+    return copies
+
+
+def _add_per_edge_pairwise_coupling(
+    prog: MathematicalProgram,
+    segment: int,
+    object_edges: list[GraphEdge],
+    finger_edges: list[GraphEdge],
+    pair_programs: dict[tuple[ObjectState, FingerState], StateProgram],
+    transition_programs: dict[tuple[ObjectState, ObjectState, FingerState], StateProgram],
+) -> dict[tuple[ObjectState | None, ObjectState, FingerState], VertexCopy]:
+    """Couples the object's and one finger's vertices of a segment through a set per pair of states
+    and per pair of an edge between two object states and a finger state, and returns the pairs'
+    weights and scaled points as copies, keyed (o, o′, σ) for the edge o → o′ and (None, o′, σ)
+    otherwise.
+
+    Let P_o′σ be the set of the pair (o′, σ) of pair_programs, and P_oo′σ the set of the edge
+    o → o′, o ≠ o′, and σ of transition_programs, for the vertices in the segment.
+
+    - Each pair has a weight y ≥ 0 and a point z ∈ y P.
+    - The weights of the pairs (None, o′, σ) summed over σ equal the flows of the edges into the
+      object's vertex (segment, o′) from o′ or the source. The weights of the pairs (o, o′, σ)
+      summed over σ equal the flow of the edge o → o′. The object variables of z sum the same way
+      to the scaled variables of the copies on those edges.
+    - The weights of all pairs with finger state σ equal the flow into the finger's vertex
+      (segment, σ), and their finger variables sum to the copies' scaled variables.
+    - Each pair carries the costs of its program, in perspective form.
+
+    Argument. A plan has one edge into its object vertex and one finger state σ. If the edge comes
+    from o ≠ o′, the plan's point is in P_oo′σ by the argument of _transition_programs. Otherwise it
+    is in P_o′σ. The pair of that edge and σ has weight 1 and the lift of the plan's point, and
+    every other pair has weight 0 and point 0. So every sum holds.
+    """
+    copies_by_edge_states = _copies_by_edge_states(object_edges, segment)
+    finger_copies = incoming_copies_by_state(finger_edges, segment)
+
+    def program(o: ObjectState | None, next_o: ObjectState, f: FingerState) -> StateProgram | None:
+        if o is None:
+            return pair_programs.get((next_o, f))
+        return transition_programs.get((o, next_o, f))
+
+    pairs = {}
+    for o, next_o in copies_by_edge_states:
+        for f in finger_copies:
+            pair_program = program(o, next_o, f)
+            if pair_program is not None:
+                pairs[(o, next_o, f)] = add_pair(prog, segment, (o, next_o, f), pair_program)
+    for (o, next_o), copies in copies_by_edge_states.items():
+        add_sum_equalities(
+            prog,
+            [pair for key, pair in pairs.items() if key[:2] == (o, next_o)],
+            lambda pair: _object_entries(pair.variables.object_variables),
+            copies,
+            lambda copy: _object_entries(copy.variables),
+        )
+    for f, copies in finger_copies.items():
+        add_sum_equalities(
+            prog,
+            [pair for key, pair in pairs.items() if key[2] == f],
+            lambda pair: _finger_entries(pair.variables.finger_variables),
+            copies,
+            lambda copy: _finger_entries(copy.variables),
+        )
+    return pairs
+
+
+def _transition_programs(
+    problem: VerticalPlaneProblem,
+    segment: int,
+    n: int,
+    object_edges: list[GraphEdge],
+    pair_programs: dict[tuple[ObjectState, FingerState], StateProgram],
+    with_object_cost: bool,
+    without_contact_finger_costs: bool,
+    fingers_free: bool,
+    first_values: tuple[npt.NDArray[np.float64] | None, npt.NDArray[np.float64] | None],
+    last_pose: npt.NDArray[np.float64] | None,
+    num_mosek_threads: int,
+    cache: dict[tuple, StateProgram | None],
+) -> dict[tuple[ObjectState, ObjectState, FingerState], StateProgram]:
+    """Returns, for each edge from an object state o to an object state o′ ≠ o into the segment and
+    each finger state σ with a pair (o′, σ) in pair_programs, the program of _pair_program for
+    (o′, σ) with previous_object_state o.
+
+    The program takes with_object_cost, fingers_free, first_values (the object's pose and the
+    finger's position at the first knot point, where not None) and last_pose as the segment's pair
+    programs do. If without_contact_finger_costs and σ is in contact, its costs are removed. An
+    entry is left out when MOSEK reports its set infeasible. cache holds the results of earlier
+    calls for this problem, keyed by the arguments, with None for an infeasible set.
+
+    Argument. In a plan with object state o in segment − 1, o′ in the segment, and finger state σ,
+    the segments share the boundary pose. So the first pose of the segment meets o's pose
+    constraints and, by the argument of add_orientation_of_face_on_table, the orientation of o's
+    face when o is flat or overhanging. The plan's point in the segment meets every other
+    constraint of the program as it meets those of the pair (o′, σ). So its lift is in the
+    program's relaxation.
+    """
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    first_pose, first_finger_position = first_values
+    values_key = tuple(
+        None if values is None else tuple(np.round(values, 9))
+        for values in (first_pose, first_finger_position, last_pose)
+    )
+    transitions = {
+        key for key in _copies_by_edge_states(object_edges, segment) if key[0] is not None
+    }
+    programs = {}
+    for o, next_o in transitions:
+        for next_o_of_pair, f in pair_programs:
+            if next_o_of_pair != next_o:
+                continue
+            key = (o, next_o, f, n, with_object_cost, without_contact_finger_costs, fingers_free)
+            key += values_key
+            if key not in cache:
+                relaxed = _pair_program(
+                    problem,
+                    next_o,
+                    f,
+                    n,
+                    with_object_cost,
+                    fingers_free,
+                    first_pose,
+                    first_finger_position,
+                    last_pose,
+                    previous_object_state=o,
+                )
+                if without_contact_finger_costs and f.is_contact:
+                    relaxed = relaxed._replace(costs=[])
+                cache[key] = None if is_infeasible(relaxed.convex_program, options) else relaxed
+            if cache[key] is not None:
+                programs[(o, next_o, f)] = cache[key]
+    return programs
+
+
 def _pair_programs_by_segment(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
@@ -1034,6 +1285,7 @@ def _contact_face_program(
     n: int,
     first_pose: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
+    previous_object_state: ObjectState | None = None,
 ) -> StateProgram:
     """Returns the equality coordinates relaxation of the joint program of an object state and, per
     finger j, contact with face contact_faces[j], or free when it is None, over a segment, with its
@@ -1051,6 +1303,9 @@ def _contact_face_program(
       point
     - if the object is flat or overhanging on face i, the orientation at every knot point fixed to
       the one rotation that puts face i down
+    - if previous_object_state is given, its constraints of add_object_pose_constraints on the
+      pose at the first knot point, and, when it is flat or overhanging on face i, the orientation
+      of add_orientation_of_face_on_table for face i there
 
     It does not hold the finger-table constraints. The relaxation has one moment matrix per pair of
     consecutive knot points, over the object's entries and those of every finger in contact.
@@ -1083,6 +1338,12 @@ def _contact_face_program(
         prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
         add_orientation_of_face_on_table(prog, problem, object_state.index, obj.poses)
+    if previous_object_state is not None:
+        add_object_pose_constraints(prog, problem, previous_object_state, obj.poses[0])
+        if previous_object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
+            add_orientation_of_face_on_table(
+                prog, problem, previous_object_state.index, obj.poses[:1]
+            )
     contact_fingers = iter(fingers)
     variables = _ContactFaceSetVariables(
         obj, tuple(None if face is None else next(contact_fingers) for face in contact_faces)
@@ -1164,6 +1425,122 @@ def _add_contact_face_sets(
                 ),
                 copies,
                 lambda copy: [] if face is None else _finger_entries(copy.variables),
+            )
+
+
+def _contact_face_transition_programs(
+    problem: VerticalPlaneProblem,
+    segment: int,
+    n: int,
+    object_edges: list[GraphEdge],
+    contact_face_programs: dict[tuple[ObjectState, tuple[int | None, ...]], StateProgram],
+    first_pose: npt.NDArray[np.float64] | None,
+    last_pose: npt.NDArray[np.float64] | None,
+    num_mosek_threads: int,
+    cache: dict[tuple, StateProgram | None],
+) -> dict[tuple[ObjectState, ObjectState, tuple[int | None, ...]], StateProgram]:
+    """Returns, for each edge from an object state o to an object state o′ ≠ o into the segment and
+    each contact faces c with a combination (o′, c) in contact_face_programs, the program of
+    _contact_face_program for (o′, c) with previous_object_state o.
+
+    first_pose and last_pose are those of the segment's combinations. An entry is left out when
+    MOSEK reports its set infeasible. cache holds the results of earlier calls for this problem,
+    with None for an infeasible set.
+
+    Argument. In a plan with object state o in segment − 1 and o′ in the segment, the first pose of
+    the segment meets o's pose constraints and orientation, as in the argument of
+    _transition_programs, and the plan's point meets every other constraint as in the argument of
+    _contact_face_program. So its lift is in the program's relaxation.
+    """
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    values_key = tuple(
+        None if values is None else tuple(np.round(values, 9)) for values in (first_pose, last_pose)
+    )
+    transitions = {
+        key for key in _copies_by_edge_states(object_edges, segment) if key[0] is not None
+    }
+    programs = {}
+    for o, next_o in transitions:
+        for next_o_of_set, faces in contact_face_programs:
+            if next_o_of_set != next_o:
+                continue
+            key = ("contact faces", o, next_o, faces, n) + values_key
+            if key not in cache:
+                relaxed = _contact_face_program(
+                    problem, next_o, faces, n, first_pose, last_pose, previous_object_state=o
+                )
+                cache[key] = None if is_infeasible(relaxed.convex_program, options) else relaxed
+            if cache[key] is not None:
+                programs[(o, next_o, faces)] = cache[key]
+    return programs
+
+
+def _add_per_edge_contact_face_sets(
+    prog: MathematicalProgram,
+    segment: int,
+    object_edges: list[GraphEdge],
+    finger_graphs: list[list[GraphEdge]],
+    contact_face_programs: dict[tuple[ObjectState, tuple[int | None, ...]], StateProgram],
+    transition_programs: dict[tuple[ObjectState, ObjectState, tuple[int | None, ...]], StateProgram],
+) -> None:
+    """Couples the object's and every finger's vertices of a segment as _add_contact_face_sets
+    does, but with a set per combination of an incoming edge of an object vertex and contact faces.
+
+    The combination (None, o′, c) has the set of (o′, c) in contact_face_programs, and its weights
+    and object variables sum over c to the copies on the edge o′ → o′ and the source edge. The
+    combination (o, o′, c) has the set of transition_programs, and its weights and object variables
+    sum over c to the copy on the edge o → o′. The finger sums are those of _add_contact_face_sets,
+    over all combinations.
+
+    Argument. In a plan, the combination of the plan's edge into its object vertex and its contact
+    faces has the plan's point, by the argument of _contact_face_program or of
+    _contact_face_transition_programs. It gets weight 1 and the lift of the plan's point, and every
+    other combination weight 0 and point 0. So each sum equals the plan's flows and variables.
+    """
+    copies_by_edge_states = _copies_by_edge_states(object_edges, segment)
+    finger_copies = [incoming_copies_by_state(edges, segment) for edges in finger_graphs]
+
+    def program(o: ObjectState | None, next_o: ObjectState, faces: tuple) -> StateProgram | None:
+        if o is None:
+            return contact_face_programs.get((next_o, faces))
+        return transition_programs.get((o, next_o, faces))
+
+    all_faces = {faces for (_, faces) in contact_face_programs}
+    sets = {}
+    for o, next_o in copies_by_edge_states:
+        for faces in all_faces:
+            set_program = program(o, next_o, faces)
+            if set_program is None or not all(
+                any(_contact_face(f) == face for f in copies)
+                for face, copies in zip(faces, finger_copies)
+            ):
+                continue
+            sets[(o, next_o, faces)] = add_pair(prog, segment, (o, next_o, faces), set_program)
+    for (o, next_o), copies in copies_by_edge_states.items():
+        add_sum_equalities(
+            prog,
+            [s for key, s in sets.items() if key[:2] == (o, next_o)],
+            lambda s: _object_entries(s.variables.object_variables),
+            copies,
+            lambda copy: _object_entries(copy.variables),
+        )
+    for j, copies_by_state in enumerate(finger_copies):
+        for face in {_contact_face(f) for f in copies_by_state}:
+            copies = [
+                copy
+                for f, state_copies in copies_by_state.items()
+                if _contact_face(f) == face
+                for copy in state_copies
+            ]
+            add_sum_equalities(
+                prog,
+                [s for key, s in sets.items() if key[2][j] == face],
+                lambda s, j=j, face=face: (
+                    [] if face is None else _finger_entries(s.variables.finger_variables[j])
+                ),
+                copies,
+                lambda copy, face=face: [] if face is None else _finger_entries(copy.variables),
             )
 
 
