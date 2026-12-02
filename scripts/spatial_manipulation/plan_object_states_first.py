@@ -11,7 +11,10 @@ Run from the repo root:
     PYTHONPATH=.:scripts/spatial_manipulation .venv/bin/python \
         scripts/spatial_manipulation/plan_object_states_first.py [--two-fingers] [--threads T] \
         [--rounding-processes P] [--seconds-after-first-plan S] [--max-seconds S] \
-        [--reference-run RUN_FOLDER] [--only-check] [case[=T] ...]
+        [--reference-run RUN_FOLDER] [--only-check] [--distance-to-object D] [case[=T] ...]
+
+With --distance-to-object D, the problem has distance_to_object = D, which adds the cost of
+add_distance_to_object_cost to free fingers.
 """
 
 import argparse
@@ -60,6 +63,12 @@ def main() -> None:
     parser.add_argument("--max-seconds", type=float, default=1200.0, help="Seconds to stop at.")
     parser.add_argument("--reference-run", type=Path)
     parser.add_argument("--only-check", action="store_true")
+    parser.add_argument(
+        "--distance-to-object",
+        type=float,
+        default=None,
+        help="Plan with the problem's distance_to_object set to this value. Default: None.",
+    )
     parser.add_argument("cases", nargs="*")
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -71,13 +80,20 @@ def main() -> None:
         for argument in arguments.cases:
             name, _, num_segments = argument.partition("=")
             cases.append(known[name]._replace(num_segments=int(num_segments)) if num_segments else known[name])
-    problem = dataclasses.replace(PROBLEM, num_fingers=num_fingers)
+    problem = dataclasses.replace(
+        PROBLEM, num_fingers=num_fingers, distance_to_object=arguments.distance_to_object
+    )
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}", flush=True)
     results, drawn = [], []
     for case in cases:
-        numbers: dict = {"name": case.name, "num_segments": case.num_segments, "num_threads": arguments.threads}
+        numbers: dict = {
+            "name": case.name,
+            "num_segments": case.num_segments,
+            "num_threads": arguments.threads,
+            "distance_to_object": arguments.distance_to_object,
+        }
         if arguments.reference_run is not None:
             numbers["check"] = _check_bound(problem, case, arguments.reference_run, arguments.threads)
         if not arguments.only_check:
@@ -95,6 +111,7 @@ def main() -> None:
                 "finger_radius": problem.finger_radius,
                 "table_friction_coeff": problem.table_friction_coeff,
                 "finger_object_friction_coeff": problem.finger_object_friction_coeff,
+                "distance_to_object": problem.distance_to_object,
             },
             "knot_point_layout": "(p, R row by row, finger positions in B, finger forces in B, table "
             "forces in W, one per corner in the order of corners)",

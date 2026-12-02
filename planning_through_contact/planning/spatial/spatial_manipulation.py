@@ -98,6 +98,11 @@ class SpatialManipulationProblem:
     A finger's contact point stays at least contact_margin_from_face_ends from every edge of its
     face. Set to finger_radius, it keeps the whole finger within the face's edges. Unless
     allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
+
+    If distance_to_object is not None, every knot point of a free finger has the cost of
+    add_distance_to_object_cost, which is distance_to_object_weight when the finger touches the
+    face it is free beyond and falls as the finger moves away from it, to half that at
+    distance_to_object from the face.
     """
 
     half_extents: npt.NDArray[np.float64]
@@ -115,6 +120,8 @@ class SpatialManipulationProblem:
     table_force_weight: float
     contact_margin_from_face_ends: float = 0.0
     allow_fingers_on_same_face: bool = False
+    distance_to_object: float | None = None
+    distance_to_object_weight: float = 0.1
 
     def allows_contact_faces(self, contact_faces: Iterable[int | None]) -> bool:
         """Returns whether the fingers may be in contact with contact_faces at the same time, where
@@ -423,6 +430,15 @@ def solve_state_sequence_with_snopt(
         for entry, value in zip(knot_entries, values):
             if isinstance(entry, Variable):
                 guess[prog.FindDecisionVariableIndex(entry)] = value
+    # Each slack s of add_distance_to_object_cost starts at the smallest value its cone allows at the
+    # guess, 1 / b for the cone's second entry b. With s started at 0, SNOPT has returned success at
+    # a point that is not a local minimum, with the free fingers on their faces.
+    for binding in prog.rotated_lorentz_cone_constraints():
+        A = binding.evaluator().A().toarray()
+        indices = [prog.FindDecisionVariableIndex(v) for v in binding.variables()]
+        b = A[1] @ guess[indices] + binding.evaluator().b()[1]
+        if b > 0:
+            guess[indices[np.flatnonzero(A[0])[0]]] = 1 / b
     start = time.time()
     result = SnoptSolver().Solve(prog, guess)
     wall_time = time.time() - start
@@ -508,6 +524,7 @@ def _add_segment(
             for k in range(n):
                 xs[j, k] = prog.NewContinuousVariables(3, f"x{j}_{k}")
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
+            add_distance_to_object_cost(prog, problem, xs[j], state.face_idx)
         for k in range(n):
             finger_height = point_in_world(obj.poses[k], xs[j, k])[2]
             prog.AddConstraint(finger_height >= problem.finger_radius)
@@ -565,6 +582,33 @@ def add_free_constraints(
     bound = problem.workspace_half_width
     prog.AddLinearConstraint(normal @ x >= offset + problem.finger_radius)
     prog.AddBoundingBoxConstraint(-bound, bound, x)
+
+
+def add_distance_to_object_cost(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    xs: Iterable[npt.NDArray[np.object_]],
+    face_idx: int,
+) -> None:
+    """Adds, at each position x in xs of a finger free beyond face i = face_idx, a slack s with the
+    linear cost s and the constraint [s; 1/c₁ + (c₂/c₁) φ; 1] ∈ RotatedLorentzCone, as the
+    avoid_object cost of the planar pushing planner. Does nothing if problem.distance_to_object is
+    None.
+
+    Here φ = nᵢᵀx − dᵢ − r is the distance from the finger to the plane of face i, which is the
+    only plane that bounds the free region of add_free_constraints, c₁ = distance_to_object_weight
+    and c₂ = 1 / distance_to_object. The constraint is s ≥ c₁ / (1 + c₂ φ).
+    """
+    if problem.distance_to_object is None:
+        return
+    normal, offset, _ = problem.face(face_idx)
+    c_1 = problem.distance_to_object_weight
+    c_2 = 1 / problem.distance_to_object
+    for x in xs:
+        s = prog.NewContinuousVariables(1, "s")[0]
+        prog.AddLinearCost(s)
+        dist = normal @ x - offset - problem.finger_radius
+        prog.AddRotatedLorentzConeConstraint(np.array([s, 1 / c_1 + (c_2 / c_1) * dist, 1]))
 
 
 def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: npt.NDArray[np.object_]) -> None:

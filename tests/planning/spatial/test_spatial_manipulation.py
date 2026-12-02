@@ -162,3 +162,37 @@ def test_pivot_relaxation_bounds_snopt_cost() -> None:
     assert restriction.success and rounded.success
     assert restriction.cost <= rounded.cost + 1e-6
     assert max(distance_to_rotation(z[3:12].reshape(3, 3)) for z in rounded.knot_points) < 1e-6
+
+
+def test_distance_to_object_cost_moves_the_free_finger_away_from_the_face() -> None:
+    """Checks that, in the restriction of a 90° pivot whose finger starts free above the top face,
+    the finger at the middle knot point of segment 0 is farther from the top face with
+    distance_to_object = 0.1 than without it."""
+    top_face = 4
+    object_states = [ObjectState((5,)), ObjectState((0, 5)), ObjectState((0,))]
+    finger_states = [(FingerState(top_face, False),), (FingerState(top_face, True),), (FingerState(top_face, True),)]
+    initial_pose = pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3))
+    target_pose = pose_values(
+        np.array([0.1, 0.0, 0.05]), np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])
+    )
+
+    def clearance(problem: SpatialManipulationProblem) -> float:
+        restriction, _, _ = solve_state_sequence_restriction(
+            problem,
+            object_states,
+            finger_states,
+            3,
+            initial_pose,
+            np.array([[0.0, 0.0, 0.15]]),
+            target_pose,
+            RelaxationMethod.EQUALITY_COORDINATES,
+            1,  # MOSEK threads
+        )
+        assert restriction.success
+        # Knot point 1 of segment 0 is entry 1. Its finger position x follows the pose's 12 entries.
+        x = restriction.knot_points[1][12:15]
+        return x[2] - 0.05 - problem.finger_radius
+
+    without_cost = clearance(PROBLEM)
+    with_cost = clearance(dataclasses.replace(PROBLEM, distance_to_object=0.1))
+    assert with_cost > without_cost + 0.005
