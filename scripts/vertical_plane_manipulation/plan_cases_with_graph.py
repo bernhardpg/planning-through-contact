@@ -203,6 +203,7 @@ def _problem_data(case: Case) -> dict:
         "table_edge_x": problem.table_edge_x if np.isfinite(problem.table_edge_x) else None,
         "num_fingers": problem.num_fingers,
         "finger_radius": problem.finger_radius,
+        "wall": None if problem.wall is None else problem.wall._asdict(),
     }
 
 
