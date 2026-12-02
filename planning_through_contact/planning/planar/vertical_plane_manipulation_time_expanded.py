@@ -415,6 +415,7 @@ def _add_graphs(
             )
             for segment in range(num_segments)
         ]
+        programs_by_arguments: dict[tuple, StateProgram | None] = {}
         pair_programs = [
             _pair_programs_by_segment(
                 problem,
@@ -428,6 +429,7 @@ def _add_graphs(
                 final_pose_values=target_pose_values,
                 with_first_and_last_second_moments=with_first_and_last_second_moments,
                 num_mosek_threads=num_mosek_threads,
+                programs_by_arguments=programs_by_arguments,
             )
             for j in range(problem.num_fingers)
         ]
@@ -968,11 +970,13 @@ def _pair_programs_by_segment(
     final_pose_values: npt.NDArray[np.float64],
     with_first_and_last_second_moments: bool,
     num_mosek_threads: int,
+    programs_by_arguments: dict[tuple, StateProgram | None],
 ) -> list[dict[tuple[ObjectState, FingerState], StateProgram]]:
     """Returns, per segment, the program of each pair of an object state and a finger state that
     can occur together, as _pair_programs builds them. With with_first_and_last_second_moments,
-    the programs hold the second moments of the products of the entries of the pose and the finger's
-    position at the first and the last knot point.
+    the programs hold the second moments of the products of the
+    entries of the pose and the finger's position at the first and the last knot point.
+    programs_by_arguments holds the programs built so far, as in _pair_programs.
 
     - In the first segment, initial_values fixes the object's pose and the finger's position at
       the first knot point.
@@ -989,10 +993,9 @@ def _pair_programs_by_segment(
     by_segment = []
     for segment in range(num_segments):
         last_pose = final_pose_values if segment == num_segments - 1 else None
-        key = tuple(
-            None if values is None else tuple(np.round(values, 9))
-            for values in (first_pose, first_finger_position, last_pose)
-        ) + (all_fingers_free[segment],)
+        key = _round_values((first_pose, first_finger_position, last_pose)) + (
+            all_fingers_free[segment],
+        )
         if key not in cache:
             cache[key] = _pair_programs(
                 problem,
@@ -1006,6 +1009,7 @@ def _pair_programs_by_segment(
                 last_pose,
                 with_first_and_last_second_moments,
                 num_mosek_threads,
+                programs_by_arguments,
             )
         pair_programs = cache[key]
         by_segment.append(pair_programs)
@@ -1016,6 +1020,14 @@ def _pair_programs_by_segment(
             pair_programs.values(), lambda variables: variables.finger_variables.xs[-1]
         )
     return by_segment
+
+
+def _round_values(
+    values: tuple[npt.NDArray[np.float64] | None, ...],
+) -> tuple[tuple[float, ...] | None, ...]:
+    """Returns each array in values rounded to 9 decimals as a tuple, or None where the array is
+    None."""
+    return tuple(None if array is None else tuple(np.round(array, 9)) for array in values)
 
 
 def _value_fixed_in_all(
@@ -1048,37 +1060,58 @@ def _pair_programs(
     last_pose: npt.NDArray[np.float64] | None,
     with_first_and_last_second_moments: bool,
     num_mosek_threads: int,
+    programs_by_arguments: dict[tuple, StateProgram | None],
 ) -> dict[tuple[ObjectState, FingerState], StateProgram]:
     """Returns the program of each pair of an object state and a finger state that can occur
     together in a segment, as _pair_program builds it.
 
     A pair cannot occur when the object is flat on face i and the finger is on or beyond face i,
     where the table is, or when MOSEK reports the pair's set infeasible.
+
+    programs_by_arguments maps the arguments of a call of _pair_program, with the poses and the
+    finger position rounded to 9 decimals, to the program that call returns, or to None when MOSEK
+    reports the program's set infeasible. _pair_programs reuses the programs found there and adds
+    each program it builds. All calls that share programs_by_arguments must pass the same problem.
     """
-    pair_programs = {
-        (o, f): _pair_program(
-            problem,
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    fixed_values = _round_values((first_pose, first_finger_position, last_pose))
+
+    def feasible_program(o: ObjectState, f: FingerState) -> StateProgram | None:
+        key = (
             o,
             f,
             n,
             with_object_cost,
             fingers_free,
-            first_pose,
-            first_finger_position,
-            last_pose,
-            with_first_and_last_second_moments=with_first_and_last_second_moments,
+            fixed_values,
+            with_first_and_last_second_moments,
         )
+        if key not in programs_by_arguments:
+            pair_program = _pair_program(
+                problem,
+                o,
+                f,
+                n,
+                with_object_cost,
+                fingers_free,
+                first_pose,
+                first_finger_position,
+                last_pose,
+                with_first_and_last_second_moments=with_first_and_last_second_moments,
+            )
+            programs_by_arguments[key] = (
+                None if is_infeasible(pair_program.convex_program, options) else pair_program
+            )
+        return programs_by_arguments[key]
+
+    pair_programs = {
+        (o, f): feasible_program(o, f)
         for o in object_states
         for f in finger_states
         if not (o.contact == TableContact.FLAT and f.face_idx == o.index)
     }
-    options = SolverOptions()
-    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
-    return {
-        pair: pair_program
-        for pair, pair_program in pair_programs.items()
-        if not is_infeasible(pair_program.convex_program, options)
-    }
+    return {pair: program for pair, program in pair_programs.items() if program is not None}
 
 
 def _pair_program(

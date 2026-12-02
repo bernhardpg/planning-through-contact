@@ -448,7 +448,7 @@ class Group:
 
     def reduce_many(self, C: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         """Returns reduce(C[k]) for every matrix C[k] of the stack C, one row per k."""
-        return _upper_triangle_coefficients(np.einsum("ai,kab,bj->kij", self.T, C, self.T), self.iu)
+        return _upper_triangle_coefficients(self.T.T @ C @ self.T, self.iu)
 
 
 def linear_rows(
@@ -893,8 +893,11 @@ def _find_implied_rows(R: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
     e0 = np.zeros((len(b_idx), k))
     e0[:, 0] = 1.0
     basis = np.stack([R[b_idx], R[c_idx], e0], axis=2)  # pairs × k × 3
-    lam = np.einsum("pik,ak->api", np.linalg.pinv(basis), R)  # rows × pairs × 3
-    residual = np.abs(np.einsum("pki,api->apk", basis, lam) - R[:, None, :]).max(axis=2)
+    # lam[a, p] = (λ₁, λ₂, λ₀) for row a and pair p, rows × pairs × 3
+    lam = (np.linalg.pinv(basis) @ R.T).transpose(2, 0, 1)
+    # combinations[a, p] = λ₁ R[b] + λ₂ R[c] + λ₀ 𝐞₀, rows × pairs × k
+    combinations = (basis @ lam.transpose(1, 2, 0)).transpose(2, 0, 1)
+    residual = np.abs(combinations - R[:, None, :]).max(axis=2)
     is_combination = np.all(lam > -RANK_TOL, axis=2) & (residual < RANK_TOL)
     implied = np.zeros(m, dtype=bool)
     for a in range(m):
