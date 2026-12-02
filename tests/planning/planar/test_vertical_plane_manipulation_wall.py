@@ -95,3 +95,33 @@ def test_corner_cannot_start_sliding_up_the_wall_from_flat() -> None:
     """
     state = ObjectState(TableContact.PIVOT, 3, 1, WallContact.CORNER, 0, 1)
     assert not _solve_one_segment(state, FingerState(2, True), [-0.115, 0.0])
+
+
+def test_pivoting_on_a_corner_against_the_wall_keeps_only_possible_slidings() -> None:
+    """Checks which states pivoting on a corner with a corner against the wall all_object_states
+    holds.
+
+    Corner 0 is the bottom right corner and corner 1 the top right corner.
+
+    - Corner 0 on the table and corner 1 against the wall leave the box one degree of freedom, so
+      corner 0 sliding right towards the wall moves corner 1 up. Only sticking and sliding in the
+      same direction are held.
+    - Corner 0 on the table and against the wall is at a fixed point, so it only sticks.
+    - Corner 1 on the table with corner 0 against the wall has no pose, since corner 0 would then
+      lie below height 0.
+    """
+    states = all_object_states(_box(Wall(WALL_X, 0.5)), allow_sliding=True)
+
+    def pivoting_states(index: int, wall_index: int) -> set[tuple[int, int]]:
+        return {
+            (state.sliding, state.wall_sliding)
+            for state in states
+            if state.contact == TableContact.PIVOT
+            and state.index == index
+            and state.wall_contact == WallContact.CORNER
+            and state.wall_index == wall_index
+        }
+
+    assert pivoting_states(0, 1) == {(0, 0), (1, 1), (-1, -1)}
+    assert pivoting_states(0, 0) == {(0, 0)}
+    assert pivoting_states(1, 0) == set()
