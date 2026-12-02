@@ -24,7 +24,11 @@ Knot point k is shown at time k Δt, for a fixed time step Δt. Between knot poi
   say the contact is absent: a free finger, or a corner not on the table. The segment's last knot
   point is the next segment's first, so the forces of segment s come from its first n − 1 knot
   points, the ones that carry its forces. A finger force is interpolated in B and a table force
-  in W.
+  in W. This is force_interpolation "linear_within_segment".
+- with force_interpolation "linear_within_mode", a force is instead linear between the knot points
+  of the run of consecutive segments in which its contact is active: the same finger on the same
+  face, or the same corner on the table. It keeps the value of the run's last knot point with a
+  force to the run's end. So it steps only where its contact starts or stops.
 A force acts at its contact point at the interpolated pose: a finger's at xⱼ − r nᵢ, with r the
 finger's radius and nᵢ the outward normal of the face of the finger's state, and a table force at
 its corner.
@@ -135,13 +139,21 @@ class _KnotPointLayout:
 
 
 def make_scene_from_run_case(
-    problem: dict, case: dict, knot_interval_duration: float, frames_per_second: float
+    problem: dict,
+    case: dict,
+    knot_interval_duration: float,
+    frames_per_second: float,
+    force_interpolation: str = "linear_within_segment",
 ) -> Scene:
     """Returns the Scene of the rounded plan of one case of a run.json.
 
     problem is the run's problem entry and case one of its cases, as written by solve_cases.py or
     plan_with_graph.py. knot_interval_duration is the time Δt between consecutive knot points.
+    force_interpolation is "linear_within_segment" or "linear_within_mode", as in the module
+    docstring.
     """
+    if force_interpolation not in ("linear_within_segment", "linear_within_mode"):
+        raise ValueError(f"Unknown force_interpolation {force_interpolation}.")
     rounding = case["rounding"]
     if not rounding["success"]:
         raise ValueError(f"The rounded plan of {case['name']} failed. Pick a case whose rounding succeeded.")
@@ -186,7 +198,9 @@ def make_scene_from_run_case(
             positions[i],
             rotations[i],
             [finger_at(t) for finger_at in fingers_in_B_at],
-            _segment_forces(knot_points, knot_times, segments, s, intervals_per_segment, t, layout),
+            _segment_forces(
+                knot_points, knot_times, segments, s, intervals_per_segment, t, layout, force_interpolation
+            ),
             segments[s],
             corners,
             half_extents,
@@ -281,20 +295,45 @@ def _segment_forces(
     intervals_per_segment: int,
     t: float,
     layout: _KnotPointLayout,
+    force_interpolation: str,
 ) -> npt.NDArray[np.float64]:
     """Returns the knot point values at time t in segment s, with every force as in the module
     docstring. The other entries are not used."""
-    first = s * intervals_per_segment
-    own = slice(first, first + intervals_per_segment)
-    # np.interp holds the last value past the last of the segment's own knot points.
-    z = np.array([np.interp(t, knot_times[own], knot_points[own, i]) for i in range(knot_points.shape[1])])
+
+    def own_knot_points(first_segment: int, last_segment: int) -> slice:
+        # np.interp holds the last value past the last of these knot points.
+        return slice(first_segment * intervals_per_segment, (last_segment + 1) * intervals_per_segment)
+
+    def interpolate(columns: npt.NDArray[np.float64], k: slice) -> npt.NDArray[np.float64]:
+        return np.array([np.interp(t, knot_times[k], columns[k, i]) for i in range(columns.shape[1])])
+
+    def run(contact_of: callable) -> slice:
+        """Returns the own knot points of the run of segments around s with the contact of s."""
+        if force_interpolation == "linear_within_segment":
+            return own_knot_points(s, s)
+        first, last = s, s
+        while first > 0 and contact_of(segments[first - 1]) == contact_of(segments[s]):
+            first -= 1
+        while last < len(segments) - 1 and contact_of(segments[last + 1]) == contact_of(segments[s]):
+            last += 1
+        return own_knot_points(first, last)
+
+    z = interpolate(knot_points, own_knot_points(s, s))
     segment = segments[s]
     for j, is_contact in enumerate(segment.finger_is_contact):
+        force = layout.finger_force(z, j)
         if not is_contact:
-            layout.finger_force(z, j)[:] = 0.0
+            force[:] = 0.0
+            continue
+        k = run(lambda g: (g.finger_is_contact[j], g.finger_faces[j]))
+        force[:] = interpolate(layout.finger_force(knot_points, j), k)
     for c in range(layout.num_corners):
+        force = layout.table_force(z, c)
         if c not in segment.corners_on_table:
-            layout.table_force(z, c)[:] = 0.0
+            force[:] = 0.0
+            continue
+        k = run(lambda g: c in g.corners_on_table)
+        force[:] = interpolate(layout.table_force(knot_points, c), k)
     return z
 
 

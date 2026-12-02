@@ -516,7 +516,8 @@ def _add_force_arrows(settings: RenderSettings, scene: dict) -> list[bpy.types.O
     """Returns one keyed arrow per force of the scene, scaled to 0 in frames where it is not drawn.
 
     Each arrow is an empty at the arrow's start, turned so that its z axis is the force's
-    direction, with a shaft of unit length scaled in z and a cone head moved to the shaft's end.
+    direction, with a shaft of unit length scaled in z and a cone head of fixed size moved to the
+    shaft's end.
     """
     material = _make_material("force", settings.force_color, 0.5)
     arrows = []
@@ -533,15 +534,15 @@ def _add_force_arrows(settings: RenderSettings, scene: dict) -> list[bpy.types.O
             norm = vector.length
             is_drawn = norm > settings.smallest_drawn_force
             length = norm * settings.force_arrow_length_per_newton
-            # An arrow shorter than twice the head's length is drawn as the full arrow scaled down.
-            head_scale = min(1.0, length / (2 * settings.force_arrow_head_length))
-            shaft_length = max(length - head_scale * settings.force_arrow_head_length, 1e-4)
+            # The shaft's radius and the head's size are fixed, and only the shaft's length changes
+            # with the force. An arrow shorter than its head is drawn as the head alone.
+            shaft_length = max(length - settings.force_arrow_head_length, 1e-4)
             arrow.location = start
             arrow.rotation_quaternion = vector.to_track_quat("Z", "Y") if is_drawn else Quaternion()
             arrow.scale = (1.0, 1.0, 1.0) if is_drawn else (0.0, 0.0, 0.0)
-            shaft.scale = (head_scale, head_scale, shaft_length)
+            shaft.scale = (1.0, 1.0, shaft_length)
             head.location = (0.0, 0.0, shaft_length)
-            head.scale = (head_scale, head_scale, head_scale)
+            head.scale = (1.0, 1.0, 1.0)
             keyed = [
                 (arrow, "location"),
                 (arrow, "rotation_quaternion"),
