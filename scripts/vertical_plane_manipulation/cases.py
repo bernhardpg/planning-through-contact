@@ -6,6 +6,7 @@ bottom left one. Poses are (x, z, θ), with PlanarPose.y as the height z, and fi
 the object frame.
 """
 
+import dataclasses
 from typing import NamedTuple
 
 import numpy as np
@@ -17,6 +18,8 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     ObjectState,
     TableContact,
     VerticalPlaneProblem,
+    Wall,
+    WallContact,
 )
 
 GRAVITY = 9.81
@@ -49,7 +52,14 @@ def all_cases() -> list[Case]:
         _slide_box(),
         _grasp_and_lift_box(),
         _pick_up_card(),
+        _pivot_against_wall_one_finger(),
+        _pivot_against_wall_two_fingers(),
     ]
+
+
+def three_finger_cases() -> list[Case]:
+    """The cases of pivot_two_fingers and grasp_and_lift_box with a third finger, which stays free."""
+    return [_pivot_three_fingers(), _grasp_and_lift_box_three_fingers()]
 
 
 def box_problem(
@@ -100,6 +110,15 @@ def _overhang(face: int, sliding: int = 0) -> ObjectState:
 
 
 NO_TABLE_CONTACT = ObjectState(TableContact.NONE, 0, 0)
+WALL_X = 0.2
+
+
+def _against_wall(
+    state: ObjectState, wall_contact: WallContact, wall_index: int, wall_sliding: int = 0
+) -> ObjectState:
+    return state._replace(
+        wall_contact=wall_contact, wall_index=wall_index, wall_sliding=wall_sliding
+    )
 
 
 def _free(face: int, beyond_table_edge: bool = False) -> FingerState:
@@ -201,4 +220,121 @@ def _pick_up_card() -> Case:
         initial_pose=PlanarPose(0.0, 0.005, 0.0),
         initial_finger_positions=np.array([[-0.05, 0.06], [0.08, 0.06]]),
         target_pose=PlanarPose(0.2, 0.05, 0.0),
+    )
+
+
+def _box_next_to_wall(num_fingers: int) -> VerticalPlaneProblem:
+    return dataclasses.replace(
+        box_problem(0.2, 0.1, 0.1, num_fingers, 0.5, 0.5, np.inf), wall=Wall(WALL_X, 0.5)
+    )
+
+
+PIVOT_ON_CORNER_0_AGAINST_WALL = _against_wall(_pivot(0), WallContact.CORNER, 1)
+PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL = _against_wall(
+    _pivot(0)._replace(sliding=-1), WallContact.CORNER, 1, wall_sliding=-1
+)
+
+
+def _pivot_against_wall_one_finger() -> Case:
+    return Case(
+        name="pivot_against_wall_one_finger",
+        description="A 0.2 x 0.1 m box lying 0.05 m from a wall at x = 0.2, tipped up by one finger "
+        "onto its short side, with its top face against the wall. The finger on the top face turns "
+        "the box about its bottom right corner until the top right corner touches the wall, then "
+        "further, with the bottom right corner sliding left on the table and the top right corner "
+        "sliding down the wall. The box rests against the wall while the finger moves to the left "
+        "face, which finishes the turn.",
+        problem=_box_next_to_wall(1),
+        object_states=[
+            _flat(3),
+            _pivot(0),
+            PIVOT_ON_CORNER_0_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL,
+            _against_wall(_flat(0), WallContact.CORNER, 1),
+        ],
+        finger_states=[
+            (_free(1),),
+            (_contact(1),),
+            (_contact(1),),
+            (_contact(1),),
+            (_contact(1),),
+            (_free(1),),
+            (_free(2),),
+            (_contact(2),),
+        ],
+        initial_pose=PlanarPose(0.05, 0.05, 0.0),
+        initial_finger_positions=np.array([[0.0, 0.15]]),
+        target_pose=PlanarPose(WALL_X - 0.05, 0.1, -np.pi / 2),
+    )
+
+
+def _pivot_against_wall_two_fingers() -> Case:
+    return Case(
+        name="pivot_against_wall_two_fingers",
+        description="The same tip-up against the wall with two fingers: one on the top face turns "
+        "the box, and one on the left face takes over before the top face reaches the wall.",
+        problem=_box_next_to_wall(2),
+        object_states=[
+            _flat(3),
+            _pivot(0),
+            PIVOT_ON_CORNER_0_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL,
+            PIVOT_ON_CORNER_0_SLIDING_AGAINST_WALL,
+            _against_wall(_flat(0), WallContact.CORNER, 1),
+        ],
+        finger_states=[
+            (_free(1), _free(2)),
+            (_contact(1), _free(2)),
+            (_contact(1), _contact(2)),
+            (_contact(1), _contact(2)),
+            (_free(1), _contact(2)),
+            (_free(2), _contact(2)),
+            (_free(2), _contact(2)),
+        ],
+        initial_pose=PlanarPose(0.05, 0.05, 0.0),
+        initial_finger_positions=np.array([[0.0, 0.15], [-0.2, 0.0]]),
+        target_pose=PlanarPose(WALL_X - 0.05, 0.1, -np.pi / 2),
+    )
+
+
+def _pivot_three_fingers() -> Case:
+    return Case(
+        name="pivot_three_fingers",
+        description="The pivot of pivot_two_fingers with a third finger, which starts right of the "
+        "box and stays free.",
+        problem=box_problem(0.2, 0.1, 0.1, 3, 0.5, 0.5, np.inf),
+        object_states=[_flat(3), _flat(3), _pivot(0), _pivot(0), _flat(0)],
+        finger_states=[
+            (_free(2), _free(1), _free(0)),
+            (_free(2), _free(1), _free(0)),
+            (_contact(2), _contact(1), _free(0)),
+            (_contact(2), _contact(1), _free(0)),
+            (_contact(2), _contact(1), _free(0)),
+        ],
+        initial_pose=PlanarPose(0.0, 0.05, 0.0),
+        initial_finger_positions=np.array([[-0.2, 0.0], [0.0, 0.15], [0.2, 0.0]]),
+        target_pose=PlanarPose(0.15, 0.1, -np.pi / 2),
+    )
+
+
+def _grasp_and_lift_box_three_fingers() -> Case:
+    return Case(
+        name="grasp_and_lift_box_three_fingers",
+        description="The grasp and lift of grasp_and_lift_box with a third finger, which starts "
+        "above the box and stays free.",
+        problem=box_problem(0.1, 0.1, 0.1, 3, 0.5, 0.5, np.inf),
+        object_states=[_flat(3), _flat(3), NO_TABLE_CONTACT, NO_TABLE_CONTACT],
+        finger_states=[
+            (_free(2), _free(0), _free(1)),
+            (_contact(2), _contact(0), _free(1)),
+            (_contact(2), _contact(0), _free(1)),
+            (_contact(2), _contact(0), _free(1)),
+        ],
+        initial_pose=PlanarPose(0.0, 0.05, 0.0),
+        initial_finger_positions=np.array([[-0.15, 0.0], [0.15, 0.0], [0.0, 0.15]]),
+        target_pose=PlanarPose(0.0, 0.1, 0.0),
     )

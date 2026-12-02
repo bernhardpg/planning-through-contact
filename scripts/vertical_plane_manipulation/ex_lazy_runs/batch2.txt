@@ -1,0 +1,2 @@
+pivot_against_wall_two_fingers lazy_contact_face_sets=True prune_with_rounded_cost=True drop_unreachable_object_states=True
+pivot_against_wall_two_fingers lazy_contact_face_sets=True drop_unreachable_object_states=True

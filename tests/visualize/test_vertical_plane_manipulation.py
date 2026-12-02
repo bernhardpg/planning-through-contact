@@ -41,7 +41,12 @@ def test_animation_of_a_missing_trajectory_draws_no_object(tmp_path) -> None:
     """A trajectory given as None leaves its panel without an object, and a call with no
     trajectory at all raises."""
     z = knot_point_values(
-        INITIAL_POSE, np.array([[-0.2, 0.0]]), np.zeros((1, 2)), np.zeros((4, 2)), np.zeros(2)
+        INITIAL_POSE,
+        np.array([[-0.2, 0.0]]),
+        np.zeros((1, 2)),
+        np.zeros((4, 2)),
+        np.zeros(2),
+        np.zeros((0, 2)),
     )
     path = tmp_path / "animation.gif"
     trajectories = [("restriction infeasible", None), ("rounded", [z, z, z])]

@@ -510,6 +510,58 @@ differs between 43.85 and 44.26.
     $U = 0.948$ against 0.935, with 101\,s of building against 512\,s.
 \end{itemize}
 
+\section{A wall}
+\label{sec:wall}
+
+\paragraph{Model.} Optionally, a vertical wall at $x = x_w$ bounds the space on the right. Every
+corner has $x \le x_w$, and every finger has $w_x \le x_w - r$, which is bilinear like the
+finger-table constraint. The object touches the wall with a face $i$ (corners $c_i$ and $c_{i+1}$
+at $x = x_w$), with a corner, or not at all. A corner against the wall gets a force
+$\lambda = (\lambda_x, \lambda_z)$ in W with $\lambda_x \le 0$, and sticks,
+$|\lambda_z| \le -\mu_w \lambda_x$ with the corner's height fixed, or slides in the direction
+$d = \pm 1$ along $z$, $\lambda_z = d \mu_w \lambda_x$. The wall forces enter
+\eqref{eq:force} and \eqref{eq:torque} like the table forces. With face $i$ against the wall, every
+pose has $R n_i = (1, 0)$, so $\cos\theta = n_{i,x}$ and $\sin\theta = -n_{i,z}$, which we add as
+for a face on the table.
+
+\paragraph{States.} Each table state comes with each wall state. A state with both a table and a
+wall contact slides only when it pivots on a corner with a corner against the wall, and then both
+contacts slide. In the other states with both contacts the pose is fixed, so the contacts cannot
+move. Pivoting on one corner with the other corner against the wall, if one contact sticks, the
+other corner turns on a circle about it, so again the contacts cannot move. An edge of the graph
+changes the table contact or the wall contact, not both. For the box this gives 169 states and
+about 1300 edges per segment, against 17 states without the wall.
+
+\paragraph{Task.} The $0.2 \times 0.1$\,m box lies flat with its right face $0.05$\,m from the wall at
+$x_w = 0.2$, and ends standing on its right face with its top face against the wall
+($\theta = -90^\circ$). All friction coefficients are 0.5, and the plans have $n = 3$.
+The other way up, standing on the left face, needs corner 0 to slide up the wall while corner 3
+slides right on the table. That cannot start from flat: about corner 3, the weight, the wall's
+friction and any finger force on the left face have clockwise or zero torque, and nothing has
+counterclockwise torque. The restriction is infeasible there.
+
+\paragraph{Results.} With 2 MOSEK threads:
+\begin{itemize}
+  \item Two fingers, 7 segments. The graph took 606\,s to build and MOSEK 350\,s, and MOSEK did
+    not report optimal, at $L = 24.69$. Of 11 sequences, 2 rounded, the best with $U = 35.88$,
+    from its restriction at 34.90. One finger presses down on the top face's right corner, which
+    raises the table's normal force at corner 0 and so its friction, while the other pushes the top
+    of the left face to the right and up. The box turns on corner 0 until corner 1 meets the wall at
+    $-30^\circ$. The first finger then moves round the left face to the bottom face and pushes it up,
+    while corner 0 slides left and corner 1 slides down the wall. The hand-picked sequence (top face
+    finger, then left face finger) gives $L = 49.29$ and $U = 90.61$. The plan is quasi-static and
+    meets every constraint, but the two fingers come within $0.015$\,m of each other, less than two
+    radii, since finger-finger collisions are left out.
+  \item One finger, 8 segments. The graph took 315\,s to build and MOSEK 102\,s, and MOSEK did not
+    report optimal, at $L = 29.24$. Of 11 sequences, none rounded. Most largest-weight sequences
+    move the box from flat to touching the wall in a sticking state, and their restrictions are
+    infeasible. The hand-picked sequences (top face finger until the box leans on the wall, then
+    the left face finger) have restrictions at $L \approx 59$, but SNOPT fails on all of them, also
+    with friction coefficients up to 1, with the finger pressed into the wall. With the finger on
+    the top face, the normal force about corner 0 turns the box back, so one finger may not be
+    able to push the box past $-63.4^\circ$, where its center of mass passes corner 0.
+\end{itemize}
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions
