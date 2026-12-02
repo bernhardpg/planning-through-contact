@@ -2,9 +2,11 @@ import numpy as np
 import pytest
 from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
 
+from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     ObjectState,
+    RelaxationMethod,
     TableContact,
     VerticalPlaneProblem,
     all_object_states,
@@ -13,6 +15,9 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
     _add_orientation_of_face_on_table,
     _allows_transition,
+    _contact_face_program,
+    _is_infeasible,
+    plan,
 )
 
 FLAT = ObjectState(TableContact.FLAT, 3, 0)
@@ -20,16 +25,17 @@ PIVOT = ObjectState(TableContact.PIVOT, 0, 0)
 
 
 # TODO: Move the box problem to a module that both the tests and the scripts import.
-def _box(table_edge_x: float = np.inf) -> VerticalPlaneProblem:
-    """Returns a 0.2 x 0.1 m box of mass 0.1 kg with one finger. Face 3 is the bottom face and
-    corner 0 its right end."""
+def _box(table_edge_x: float = np.inf, num_fingers: int = 1) -> VerticalPlaneProblem:
+    """Returns a 0.2 x 0.1 m box of mass 0.1 kg with num_fingers fingers. Face 0 is the right face,
+    face 2 the left face, face 3 the bottom face, and corner 0 the bottom face's right end.
+    """
     return VerticalPlaneProblem(
         object_vertices=np.array([[0.1, -0.05], [0.1, 0.05], [-0.1, 0.05], [-0.1, -0.05]]),
         mass=0.1,
         gravity=9.81,
         table_friction_coeff=0.5,
         table_edge_x=table_edge_x,
-        num_fingers=1,
+        num_fingers=num_fingers,
         finger_radius=0.015,
         finger_object_friction_coeff=0.5,
         workspace_half_width=0.5,
@@ -86,3 +92,65 @@ def test_next_states_are_states_of_the_graph(table_edge_x: float, allow_sliding:
     has_overhang = any(state.contact == TableContact.OVERHANG for state in states)
     assert has_overhang == np.isfinite(table_edge_x)
     assert any(state.sliding != 0 for state in states) == allow_sliding
+
+
+def test_lifted_box_needs_a_finger_in_contact() -> None:
+    """Off the table, only the fingers hold the box against gravity. So the set with both fingers
+    free is infeasible, and the set with the fingers on the left and right faces is not."""
+    problem = _box(num_fingers=2)
+    lifted = ObjectState(TableContact.NONE, 0, 0)
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
+
+    def is_infeasible(contact_faces: tuple[int | None, ...]) -> bool:
+        program = _contact_face_program(problem, lifted, contact_faces, 3, None, None)
+        return _is_infeasible(program.convex_program, options)
+
+    assert is_infeasible((None, None))
+    assert not is_infeasible((2, 0))
+
+
+def test_contact_face_sets_without_pairs_raises() -> None:
+    """plan raises for contact_face_sets without pairwise_coupling, since the combinations of
+    contact faces are built from the pair programs."""
+    with pytest.raises(ValueError, match="contact_face_sets needs pairwise_coupling"):
+        plan(
+            _box(num_fingers=2),
+            2,
+            3,
+            PlanarPose(0.0, 0.05, 0.0),
+            np.array([[-0.2, 0.0], [0.2, 0.0]]),
+            PlanarPose(0.0, 0.05, 0.0),
+            allow_sliding=False,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=False,
+            contact_face_sets=True,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+        )
+
+
+def test_contact_face_sets_keep_a_lower_bound_at_least_as_high() -> None:
+    """The contact face sets only add constraints that every plan meets, on top of the pairs. On a
+    two-finger box that stays where it is, the bound with them is at least the bound without them,
+    and both relaxations solve."""
+
+    def relaxed_cost(contact_face_sets: bool) -> float:
+        result = plan(
+            _box(num_fingers=2),
+            2,
+            3,
+            PlanarPose(0.0, 0.05, 0.0),
+            np.array([[-0.2, 0.0], [0.2, 0.0]]),
+            PlanarPose(0.0, 0.05, 0.0),
+            allow_sliding=False,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=True,
+            contact_face_sets=contact_face_sets,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+        )
+        assert result.relaxed_success
+        return result.relaxed_cost
+
+    assert relaxed_cost(True) >= relaxed_cost(False) - 1e-6

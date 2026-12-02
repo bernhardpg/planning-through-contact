@@ -3,10 +3,11 @@
 The graph has the object's states of all_object_states, with sliding if ALLOW_SLIDING, and the
 fingers' states, also past the table's edge when the table has one, over as many segments as the
 case's hand-picked sequence. Each case is planned with the settings of PAIRWISE_COUPLING_SETTINGS
-for the set per pair of states. Rounding tries the sequence of largest weight and up to
-NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best. The script prints the
-graph's bound and every tried sequence, saves a
-GIF of the best rounded plan, and writes run.json, with one entry per case and pairs setting.
+for the set per pair of states. With pairs and several fingers, each segment also has a set per
+combination of an object state and every finger's contact face. Rounding tries the sequence of
+largest weight and up to NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best.
+The script prints the graph's bound and every tried sequence, saves a GIF of the best rounded
+plan, and writes run.json, with one entry per case and pairs setting.
 
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
@@ -78,6 +79,7 @@ def main() -> None:
 def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dict:
     """Plans the case, prints and saves the outcome, and returns its run.json entry."""
     n = NUM_KNOT_POINTS_PER_SEGMENT
+    contact_face_sets = pairwise_coupling and case.problem.num_fingers >= 2
     result = plan(
         case.problem,
         len(case.object_states),
@@ -88,6 +90,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
         allow_sliding=ALLOW_SLIDING,
         relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
         pairwise_coupling=pairwise_coupling,
+        contact_face_sets=contact_face_sets,
         num_sampled_paths=NUM_SAMPLED_PATHS,
         num_mosek_threads=NUM_MOSEK_THREADS,
     )
@@ -151,6 +154,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
         "segments": _segments_data(case, best.object_states, best.finger_states),
         "graph": {
             "pairwise_coupling": pairwise_coupling,
+            "contact_face_sets": contact_face_sets,
             "cost": _finite_or_none(result.relaxed_cost),
             "success": result.relaxed_success,
             "mosek_reported_solve_time": result.relaxed_mosek_time,
