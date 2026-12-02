@@ -678,13 +678,17 @@ $d = \pm 1$ along $z$, $\lambda_z = d \mu_w \lambda_x$. The wall forces enter
 pose has $R n_i = (1, 0)$, so $\cos\theta = n_{i,x}$ and $\sin\theta = -n_{i,z}$, which we add as
 for a face on the table.
 
-\paragraph{States.} Each table state is paired with each wall state. A state with both a table and a
-wall contact slides only when it pivots on a corner with a corner against the wall, and then both
-contacts slide. In the other states with both contacts the pose is fixed, so the contacts cannot
-move. Pivoting on a corner with a second corner against the wall, if one contact sticks, the
-second corner turns on a circle about the first, so again the contacts cannot move. An edge of
-the graph changes the table contact or the wall contact, not both. For the box this gives 169
-states and 2169 edges per segment, against 17 states without the wall.
+\paragraph{States.} Each table state is paired with each wall state, except the pairs left out
+below. A state with both a table and a wall contact slides only when it pivots on a corner with
+another corner against the wall, and then both contacts slide with the same sign $d$, so the pivot
+corner moves right on the table exactly when the other corner moves up the wall. A state that pivots
+on corner $i$ with corner $w$ against the wall is left out when no angle of the object makes corner
+$i$ a lowest corner and corner $w$ a rightmost corner, since then no pose has both contacts. In the
+other states with both contacts the pose is fixed, so the contacts cannot move. Pivoting on a corner
+with a second corner against the wall, if one contact sticks, the second corner turns on a circle
+about the first, so again the contacts cannot move. An edge of the graph changes the table contact
+or the wall contact, not both. For the box this gives 117 states and 1325 edges per segment, against
+17 states without the wall.
 
 \paragraph{Task.} The $0.2 \times 0.1$\,m box lies flat with its right face $0.05$\,m from the wall at
 $x_w = 0.2$, and ends standing on its right face with its top face against the wall
@@ -695,7 +699,8 @@ friction and any finger force on the left face have clockwise or zero torque, an
 counterclockwise torque. The restriction of one segment of this motion, starting flat against
 the wall, is infeasible.
 
-\paragraph{Results.} With 2 MOSEK threads:
+\paragraph{Results.} With 2 MOSEK threads, on the graph of all 169 pairs of table and wall
+states, which includes the pairs with no pose and the pivoting states with opposite slidings:
 \begin{itemize}
   \item Two fingers, 7 segments. The graph took 606\,s to build and MOSEK 350\,s, and MOSEK did
     not report optimal, at $L = 24.69$. Of 11 sequences, 2 rounded, the best with $U = 35.88$,

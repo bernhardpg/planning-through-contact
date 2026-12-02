@@ -69,10 +69,10 @@ def test_without_a_wall_the_states_have_no_wall_contact() -> None:
     assert all(state.wall_contact == WallContact.NONE for state in states)
 
 
-def test_with_a_wall_each_table_state_is_paired_with_each_wall_state() -> None:
-    """Checks that the box next to a wall has the 169 states that the note's section "A wall"
+def test_with_a_wall_the_box_has_117_states() -> None:
+    """Checks that the box next to a wall has the 117 states that the note's section "A wall"
     counts."""
-    assert len(all_object_states(_box(Wall(WALL_X, 0.5)), allow_sliding=True)) == 169
+    assert len(all_object_states(_box(Wall(WALL_X, 0.5)), allow_sliding=True)) == 117
 
 
 def test_box_pushed_against_the_wall_by_a_finger_on_the_left_face_is_feasible() -> None:
@@ -102,3 +102,33 @@ def test_corner_cannot_start_sliding_up_the_wall_from_flat() -> None:
     """
     state = ObjectState(TableContact.PIVOT, 3, 1, WallContact.CORNER, 0, 1)
     assert not _solve_one_segment(state, FingerState(2, True), [-0.115, 0.0])
+
+
+def test_pivoting_on_a_corner_against_the_wall_keeps_only_possible_slidings() -> None:
+    """Checks which states pivoting on a corner with a corner against the wall all_object_states
+    holds.
+
+    Corner 0 is the bottom right corner and corner 1 the top right corner.
+
+    - Corner 0 on the table and corner 1 against the wall leave the box one degree of freedom, so
+      corner 0 sliding right towards the wall moves corner 1 up. Only sticking and sliding in the
+      same direction are held.
+    - Corner 0 on the table and against the wall is at a fixed point, so it only sticks.
+    - Corner 1 on the table with corner 0 against the wall has no pose, since corner 0 would then
+      lie below height 0.
+    """
+    states = all_object_states(_box(Wall(WALL_X, 0.5)), allow_sliding=True)
+
+    def pivoting_states(index: int, wall_index: int) -> set[tuple[int, int]]:
+        return {
+            (state.sliding, state.wall_sliding)
+            for state in states
+            if state.contact == TableContact.PIVOT
+            and state.index == index
+            and state.wall_contact == WallContact.CORNER
+            and state.wall_index == wall_index
+        }
+
+    assert pivoting_states(0, 1) == {(0, 0), (1, 1), (-1, -1)}
+    assert pivoting_states(0, 0) == {(0, 0)}
+    assert pivoting_states(1, 0) == set()

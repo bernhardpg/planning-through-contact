@@ -233,15 +233,35 @@ def all_object_states(problem: VerticalPlaneProblem, allow_sliding: bool) -> lis
     wall, with these slidings:
 
     - Not touching the table, the wall contact sticks and, if allow_sliding, slides both ways.
-    - Pivoting with a corner against the wall, both contacts stick or, if allow_sliding, both slide,
-      in any pair of directions.
+    - Pivoting on corner i with corner w against the wall, both contacts stick. If allow_sliding
+      and w ≠ i, both also slide with the same sign, so corner i moves right on the table exactly
+      when corner w moves up the wall.
     - Flat or overhanging, or pivoting with a face against the wall, both contacts stick.
 
-    In the last case, the pose is fixed: the face on the table or against the wall fixes θ, and
-    then the two contacts fix p. So the contacts cannot move, and a sliding variant would only
-    have smaller friction cones than the sticking one. Pivoting with a corner against the wall,
-    when one contact sticks, the other corner turns on a circle about it, which meets the table top
-    or the wall at isolated points. So again the contacts cannot move.
+    Pivoting on corner i with corner w against the wall is left out when no angle of the object
+    makes corner i a lowest corner and corner w a rightmost corner, since then no pose has both
+    contacts.
+
+    Flat or overhanging, or pivoting with a face against the wall, the pose is fixed: the face on the table or against the wall
+    fixes θ, and then the two contacts fix p. So the contacts cannot move, and a sliding variant
+    would only have smaller friction cones than the sticking one. Pivoting with a corner against
+    the wall, when one contact sticks, the other corner turns on a circle about it, which meets the
+    table top or the wall at isolated points. So again the contacts cannot move.
+
+    Pivoting on corner i with corner w against the wall, the contacts cannot slide in opposite
+    directions:
+
+    - When w = i, the corner is at x = x_w and at height 0 at every knot point, so it does not
+      move.
+    - When w ≠ i, let d be the vector from corner i to corner w in the world frame, with length
+      L > 0. Then d_x ≥ 0, because no corner is beyond the wall, and d_z ≥ 0, because no corner is
+      below the table. So d = L (cos φ, sin φ) for some φ ∈ [0, π/2]. Corner i is at
+      x = x_w − L cos φ and corner w at height L sin φ. Both increase strictly with φ, so corner i
+      moves right on the table exactly when corner w moves up the wall.
+
+    So with opposite slidings the contact points stay in place at every knot point. The contact
+    forces then lie on the edges of the friction cones, inside the sticking cones, and the state
+    with both contacts sticking holds the same poses and forces.
     """
     sliding_contacts = [TableContact.FLAT]
     if np.isfinite(problem.table_edge_x):
@@ -273,16 +293,58 @@ def all_object_states(problem: VerticalPlaneProblem, allow_sliding: bool) -> lis
         for contact in [*sliding_contacts, TableContact.PIVOT]
         for index in range(problem.num_faces)
         for wall_contact, wall_index in wall_contacts
+        if contact != TableContact.PIVOT
+        or wall_contact != WallContact.CORNER
+        or _has_pose_with_corner_on_table_and_corner_against_wall(problem, index, wall_index)
     ]
     pivoting_and_sliding = [
-        ObjectState(TableContact.PIVOT, index, sliding, WallContact.CORNER, wall_index, wall_sliding)
+        ObjectState(TableContact.PIVOT, index, sliding, WallContact.CORNER, wall_index, sliding)
         for index in range(problem.num_faces)
         for wall_index in range(problem.num_faces)
         for sliding in _sliding_directions(allow_sliding)
-        for wall_sliding in _sliding_directions(allow_sliding)
-        if sliding != 0 and wall_sliding != 0
+        if sliding != 0
+        and wall_index != index
+        and _has_pose_with_corner_on_table_and_corner_against_wall(problem, index, wall_index)
     ]
     return table_states + not_touching_table + sticking + pivoting_and_sliding
+
+
+def _has_pose_with_corner_on_table_and_corner_against_wall(
+    problem: VerticalPlaneProblem, i: int, w: int
+) -> bool:
+    """Returns whether some angle θ of the object makes corner i a lowest corner and corner w a
+    rightmost corner.
+
+    Such a θ exists when a pose has corner i at height 0 and corner w at x = x_w, where x_w is the
+    x of the wall, with the other corners at height ≥ 0 and x ≤ x_w. Conversely, given such a θ,
+    one position p puts corner i at height 0 and corner w at x = x_w. That pose may still break
+    the workspace bound on p or the table's edge, which this function does not check.
+
+    Corner i is lowest when the direction down, in the object's frame B, is in the normal cone of
+    corner i. Corner w is rightmost when the direction right is in the normal cone of corner w.
+    The direction right is the direction down turned by +90°. So such a θ exists exactly when the
+    normal cone of corner i meets the normal cone of corner w turned by −90°.
+    """
+    start_i, length_i = _compute_normal_cone(problem, i)
+    start_w, length_w = _compute_normal_cone(problem, w)
+    start_w -= np.pi / 2
+    # Absorbs the rounding of arctan2 when the two cones share only an edge.
+    tolerance = 1e-9
+    return bool(
+        np.mod(start_w - start_i, 2 * np.pi) <= length_i + tolerance
+        or np.mod(start_i - start_w, 2 * np.pi) <= length_w + tolerance
+    )
+
+
+def _compute_normal_cone(problem: VerticalPlaneProblem, corner: int) -> tuple[float, float]:
+    """Returns (start, length): start is the angle in B, from B's x axis, of the outward normal of face
+    corner − 1, and length ∈ [0, 2π) the angle counterclockwise from that normal to the outward normal
+    of face corner. The normal cone of the corner holds the directions at angles in [start, start + length]."""
+    _, _, normal_before = problem.face((corner - 1) % problem.num_faces)
+    _, _, normal_after = problem.face(corner)
+    start = np.arctan2(normal_before[1], normal_before[0])
+    end = np.arctan2(normal_after[1], normal_after[0])
+    return float(start), float(np.mod(end - start, 2 * np.pi))
 
 
 def _sliding_directions(allow_sliding: bool) -> tuple[int, ...]:
