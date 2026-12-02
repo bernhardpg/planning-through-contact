@@ -917,6 +917,7 @@ def _add_affine_quadratic_products(
     prefixes = {
         "all": None,
         "finger": ("x0", "f0"),
+        "fingers": ("x0", "f0", "x1", "f1"),
         "finger_forces": ("f0",),
         "table_forces": ("lambda",),
         "forces": ("f0", "lambda"),

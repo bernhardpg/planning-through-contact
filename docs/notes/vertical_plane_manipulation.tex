@@ -497,6 +497,92 @@ differs between 43.85 and 44.26.
     $U = 0.948$ against 0.935, with 101\,s of building against 512\,s.
 \end{itemize}
 
+\section{The gap of the pivot with a short slide}
+\label{sec:slide_gap}
+
+Variants 4 to 7 of the two-finger pivot shift the target by about 1.2 to 1.5\,cm (variant 6 by
+0.1\,cm) from where the pivot alone puts it, so the box has to slide a little and pivot. The graph
+gives $L = 33.48$, 33.63, 43.10 and 33.50, and the best plans known cost $U = 43.49$, 43.60, 44.53
+and 43.47. The scripts are \path{scripts/gap_study/slide_gap_*.py}, with Mosek on 2 threads.
+
+\paragraph{The restriction to the best sequence is tight.} On the best rounded sequence of
+variant 4, the restriction gives $L = 43.465$ with a moment matrix per pair of knot points,
+43.479 with one per two consecutive segments and the products of the affine quadratic
+inequalities with the fingers' linear inequalities, and 43.479 with one per three segments. For
+variant 7 the values are 43.447, 43.462 and 43.462. The sequence of largest flow pivots without
+sliding, and its linear equalities have no solution: a sticking pivot keeps its corner in place,
+so the target's $x$ cannot be reached.
+
+\paragraph{The bound comes from mixing sequences of the box's states.} Confining the box's flow
+in the graph to one sequence of its states, with the fingers' graphs left free, gives for
+variants 4 and 7: no solution for the pivot alone, $L = 43.47$ and 43.45 with a slide in
+segment 1 (the restrictions' values), 46.44 and 46.42 with a slide in segment 4, and 72.56 and
+70.39 with both. In the graph's solution, a flow of about 0.97 follows the pivot alone, about
+0.015 slides in segment 1 and about 0.013 slides in segment 4. The pivot's sets hold the
+corner's $x$ as about $0.985$ at 0.10 and 0.015 at 0.47 at one segment, and give it out as
+0.987 at 0.19 and 0.013 at $-0.20$ at a later one, with the same mean and second moment but the
+third moment of opposite sign. Both slides then move the box by about 40\,cm in the same
+direction, and their small flows move the mean by the 1.2\,cm the target needs.
+
+\paragraph{What did not help.}
+\begin{itemize}
+  \item \emph{Third and fourth moments of the corners' $x$.} In finger 0's pairs, for each
+    corner $i$ with $x$ coordinate $a_i$ and each pair of weight $y$, at the first and the last
+    knot point, new variables $t_3$ and $t_4$ for $y a_i^3$ and $y a_i^4$, with
+    $\left[\begin{smallmatrix} y & m_1 & m_2 \\ m_1 & m_2 & t_3 \\ m_2 & t_3 & t_4
+    \end{smallmatrix}\right] \succeq 0$, where $m_1$ and $m_2$ are the pair's scaled first and
+    second moments of $a_i$, and $t_4 \le B^2 m_2$, where $B$ bounds $|a_i|$. The variables are
+    the same at both knot points when the corner sticks on the table, and the sums of $m_2$,
+    $t_3$ and $t_4$ over a segment's pairs at their last knot point equal those over the next
+    segment's pairs at their first. Every plan meets these, since its lift has rank one and its
+    pose is continuous. On variant 4, $L$ stayed at 33.48, also with the cut below (41.02). The
+    pivot's sets hold a spread of the corner's $x$ inside them, so the moments up to degree 4
+    still match.
+  \item \emph{Sets over two consecutive segments, on the one-finger pivot with the target
+    shifted by 1.2\,cm.} Without them $L = 55.59$, and the best rounded plan costs 64.8. With
+    them $L = 63.44$, but Mosek did not report optimal (31.6\,s, 240\,s of building), so 63.44 is
+    not a bound. The shift barely changes this case (the unshifted best plan costs 65.71), so it
+    does not test the mixing above. We did not build these sets for two fingers.
+\end{itemize}
+
+\paragraph{A cut for when every plan slides or lifts the box.} Let $S$ be the box's states that
+slide or do not touch the table. Let $X_0$ and $X_T$ be the $x$ of the corners on the table at
+the initial and the target pose, and $l_i$ the length of face $i$. If some $x \in X_T$ is not
+$x_0 + \sum_i k_i l_i$, for any $x_0 \in X_0$ and integers $k_i$ with
+$\sum_i |k_i|$ at most the number of segments, then every plan passes a state of $S$. Without
+$S$ the corners on the table only stay or, when the box tips from a pivot onto a face, land a
+face length from a corner already on the table. Each object edge's flow is then split as
+$\varphi_e = \varphi_e^0 + \varphi_e^1$ with $\varphi_e^0, \varphi_e^1 \ge 0$, the flow of paths
+that have not passed $S$ at the edge's first vertex and of those that have. Each bit's flow is
+conserved at vertices outside $S$, a vertex of $S$ sends all its flow on as bit 1, source edges
+carry bit 0, and only bit 1 enters the target. A plan that passes $S$ meets these with each
+edge's flow put on the bit its path has there. The check holds for variants 4 to 7, and for grasp and lift and the card, whose target is off the table. With the cut:
+
+\begin{center}
+\begin{tabular}{lrrrr}
+  case & $L$ before & $L$ with the cut & best known $U$ & gap with the cut \\
+  \hline
+  variant 4 & 33.48 & 41.02 & 43.49 & 5.7\,\% \\
+  variant 5 & 33.63 & 40.99 & 43.60 & 6.0\,\% \\
+  variant 6 & 43.10 & 43.68 & 44.53 & 1.9\,\% \\
+  variant 7 & 33.50 & 41.00 & 43.47 & 5.7\,\% \\
+  pivot, one finger & 55.34 & 55.34 & 65.71 & 15.8\,\% \\
+  pivot, two fingers & 33.11 & 33.11 & 33.16 & 0.2\,\% \\
+  slide the box & 1.248 & 1.248 & 1.279 & 2.4\,\% \\
+  grasp and lift & 5.25 & 5.25 & 5.25 & 0\,\% \\
+  pick up the card & 0.733 & 0.733 & 0.900 & 18.5\,\%
+\end{tabular}
+\end{center}
+
+Mosek reports optimal on all of them and takes 12 to 13\,s on the variants and 70.5\,s on the card. Building the program
+takes 54 to 60\,s on the variants, as before. The peak memory of the process is 1.2 to 1.4\,GB, and 3.1\,GB after the card. The best known
+$U$ of the variants comes from the rounding that fixes the box's states. The rounding in this
+code found plans of 44.69 for variant 5 and none for the other variants, since SNOPT reported
+failure on restrictions of $L \approx 43.8$. The cut changes nothing on the cases where the
+check fails, since it is not added there. The remaining gap of about 2.5 comes again from
+mixing, now between sequences that all slide: in segment 4, flows of 0.355 and 0.038 slide in
+opposite directions.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions

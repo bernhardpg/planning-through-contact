@@ -157,10 +157,13 @@ class PlanResult(NamedTuple):
 
 
 class _PairVariables(NamedTuple):
-    """The variables of a pair's program: the object's and the finger's over one segment."""
+    """The variables of a pair's program: the object's and the finger's over one segment, and, when
+    the program was built with corner_moments, the second moments of _pose_moment_pairs in its
+    relaxation."""
 
     object_variables: ObjectSegmentVariables
     finger_variables: FingerSegmentVariables
+    pose_moments: SecondMoments | None = None
 
 
 class _FixedValues(NamedTuple):
@@ -204,6 +207,8 @@ def plan(
     num_sampled_paths: int,
     num_mosek_threads: int,
     consecutive_segment_sets: bool = False,
+    corner_moment_ties: bool = False,
+    cut_paths_without_sliding_or_lifting: bool = False,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -230,6 +235,14 @@ def plan(
     which the set holds since the plan meets both segments' constraints and is continuous at the
     boundary, and weight 0 to the others. The products hold at every point of the set's program,
     so at the lift.
+
+    With corner_moment_ties, which needs pairwise_coupling, the pairs of finger 0 also hold the
+    third and fourth moments of each corner's x, tied across segments, see
+    _add_corner_moment_ties.
+
+    With cut_paths_without_sliding_or_lifting, when _every_plan_slides_or_lifts shows that every
+    plan has a segment in which the object slides or does not touch the table, the object's flows
+    meet _add_cut_on_paths_without_sliding_or_lifting.
 
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
     If pairwise_coupling, _paths_from_pair_weights picks them from the pairs' weights. Otherwise,
@@ -262,8 +275,13 @@ def plan(
         contact_face_sets,
         consecutive_segment_sets,
         num_mosek_threads,
+        corner_moment_ties,
     )
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
+    if cut_paths_without_sliding_or_lifting and _every_plan_slides_or_lifts(
+        problem, num_segments, _pose_values(initial_pose), _pose_values(target_pose)
+    ):
+        _add_cut_on_paths_without_sliding_or_lifting(prog, object_edges)
     build_wall_time = time.time() - graph_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
@@ -316,6 +334,7 @@ def _add_graphs(
     contact_face_sets: bool,
     consecutive_segment_sets: bool,
     num_mosek_threads: int,
+    corner_moment_ties: bool = False,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
@@ -384,6 +403,7 @@ def _add_graphs(
                 initial_values=(initial_pose_values, initial_finger_positions[j]),
                 final_pose_values=target_pose_values,
                 num_mosek_threads=num_mosek_threads,
+                corner_moments=corner_moment_ties and j == 0,
             )
             for j in range(problem.num_fingers)
         ]
@@ -504,6 +524,8 @@ def _add_graphs(
                 _exclude_fingers_beyond_the_face_on_the_table(
                     prog, segment, object_edges, finger_edges
                 )
+    if corner_moment_ties:
+        _add_corner_moment_ties(prog, problem, pairs[0], n)
     return object_edges, finger_graphs, pairs
 
 
@@ -692,6 +714,115 @@ def _add_finger_force_and_torque_bounds(
     for k in range(len(variables.poses) - 1):
         prog.AddBoundingBoxConstraint(-force_bound, force_bound, variables.finger_forces[k])
         prog.AddBoundingBoxConstraint(-torque_bound, torque_bound, variables.finger_torques[k])
+
+
+# A corner is on the table when its height is below this, and two x values on the table are
+# equal when they differ by less than this.
+ON_TABLE_TOL = 1e-7
+
+
+def _every_plan_slides_or_lifts(
+    problem: VerticalPlaneProblem,
+    num_segments: int,
+    initial_pose_values: npt.NDArray[np.float64],
+    target_pose_values: npt.NDArray[np.float64],
+) -> bool:
+    """Returns True only if every plan has a segment in which the object slides or does not touch
+    the table.
+
+    Let X₀ be the x of the corners on the table at the initial pose, X_T those at the target pose,
+    and l_i the length of face i. It returns True if X₀ or X_T is empty, or if some x ∈ X_T is
+    not x₀ + Σᵢ k_i l_i, with x₀ ∈ X₀ and integers k_i with Σᵢ |k_i| ≤ num_segments.
+
+    Argument. If X₀ is empty, the plan's first state does not touch the table, and if X_T is
+    empty, its last state does not, since the table states fix a corner at height 0. Otherwise,
+    take a plan whose states all stick and touch the table, and let C be the set of x of the
+    corners on the table. Within a sticking segment, the corners on the table do not move, so C
+    stays. From flat on face i, the plan can only pivot on a corner of face i, which stays where it
+    is. From pivoting on corner j, the plan can only become flat on a face of corner j, whose other
+    corner then lands at the x of corner j plus or minus that face's length. Overhanging sticks the
+    same way. So each change of state adds to C at most one x, a face length from an x already in
+    C, and the plan has at most num_segments changes of state. Every x in C, and so in X_T, is
+    then x₀ + Σᵢ k_i l_i as above.
+    """
+
+    def on_table_x(pose_values: npt.NDArray[np.float64]) -> list[float]:
+        p, c, s = pose_values[:2], pose_values[2], pose_values[3]
+        R = np.array([[c, -s], [s, c]])
+        corners = p + problem.object_vertices @ R.T
+        return [float(x) for x, z in corners if abs(z) < ON_TABLE_TOL]
+
+    initial_x, target_x = on_table_x(initial_pose_values), on_table_x(target_pose_values)
+    if not initial_x or not target_x:
+        return True
+    lengths = [
+        np.linalg.norm(problem.object_vertices[(i + 1) % problem.num_faces] - problem.object_vertices[i])
+        for i in range(problem.num_faces)
+    ]
+    reachable = set()
+    for counts in itertools.product(range(-num_segments, num_segments + 1), repeat=len(lengths)):
+        if sum(abs(k) for k in counts) <= num_segments:
+            reachable.add(float(np.dot(counts, lengths)))
+    offsets = np.array(sorted(reachable))
+    return any(
+        all(np.min(np.abs(x - x0 - offsets)) > ON_TABLE_TOL for x0 in initial_x) for x in target_x
+    )
+
+
+def _add_cut_on_paths_without_sliding_or_lifting(
+    prog: MathematicalProgram, object_edges: list[GraphEdge]
+) -> None:
+    """Adds that every path of the object's flow passes a state that slides or does not touch
+    the table, for when every plan does.
+
+    Let S be the states that slide or do not touch the table. Each object edge's flow is split as
+    φₑ = φₑ⁰ + φₑ¹ with φₑ⁰, φₑ¹ ≥ 0, the flow of paths that have not passed a vertex of S yet
+    (bit 0) and of those that have (bit 1), counting the edge's first vertex.
+
+    - A source edge has φₑ¹ = 0.
+    - At a vertex in S, the flow in, of both bits, equals the bit 1 flow out, and the bit 0 flow
+      out is 0.
+    - At any other vertex, each bit's flow in equals its flow out.
+    - A target edge has φₑ⁰ = 0.
+
+    Argument. Take a plan whose path passes a vertex of S. Put the flow 1 of each edge of the path
+    on bit 1 if the path has passed a vertex of S at the edge's first vertex or before, and on
+    bit 0 otherwise, and set every other edge's split to 0. A source edge has no first vertex, so
+    it gets bit 0. Into a vertex not in S the path comes with the bit it leaves with, a vertex of
+    S always sends bit 1 on, and the target edge leaves the path's last vertex, after the path
+    has passed S, so it has bit 1.
+    """
+
+    def in_s(state: ObjectState) -> bool:
+        return state.sliding != 0 or state.contact == TableContact.NONE
+
+    bits = prog.NewContinuousVariables(len(object_edges), 2, "phi_bit")
+    prog.AddBoundingBoxConstraint(0, np.inf, bits)
+    into: dict[tuple, list[int]] = {}
+    out: dict[tuple, list[int]] = {}
+    for i, e in enumerate(object_edges):
+        prog.AddLinearEqualityConstraint(bits[i, 0] + bits[i, 1] - e.phi == 0)
+        if e.v is None:
+            prog.AddLinearEqualityConstraint(bits[i, 0] == 0)
+        else:
+            into.setdefault((e.v.segment, e.v.state), []).append(i)
+        if e.u is None:
+            prog.AddLinearEqualityConstraint(bits[i, 1] == 0)
+        else:
+            out.setdefault((e.u.segment, e.u.state), []).append(i)
+    for vertex, incoming in into.items():
+        outgoing = out.get(vertex, [])
+        if in_s(vertex[1]):
+            prog.AddLinearEqualityConstraint(
+                sum(bits[i, 0] + bits[i, 1] for i in incoming) - sum(bits[i, 1] for i in outgoing) == 0
+            )
+            for i in outgoing:
+                prog.AddLinearEqualityConstraint(bits[i, 0] == 0)
+        else:
+            for b in range(2):
+                prog.AddLinearEqualityConstraint(
+                    sum(bits[i, b] for i in incoming) - sum(bits[i, b] for i in outgoing) == 0
+                )
 
 
 def _object_states_holding_pose(
@@ -1124,6 +1255,7 @@ def _pair_programs_by_segment(
     initial_values: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     final_pose_values: npt.NDArray[np.float64],
     num_mosek_threads: int,
+    corner_moments: bool = False,
 ) -> tuple[list[dict[tuple[ObjectState, FingerState], StateProgram]], list[_FixedValues]]:
     """Returns, per segment, the program of each pair of an object state and a finger state that
     can occur together, as _pair_programs builds them, and the values the programs fix.
@@ -1160,6 +1292,7 @@ def _pair_programs_by_segment(
                 first_finger_position,
                 last_pose,
                 num_mosek_threads,
+                corner_moments,
             )
         pair_programs = cache[key]
         by_segment.append(pair_programs)
@@ -1262,6 +1395,7 @@ def _pair_programs(
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
     num_mosek_threads: int,
+    corner_moments: bool = False,
 ) -> dict[tuple[ObjectState, FingerState], StateProgram]:
     """Returns the program of each pair of an object state and a finger state that can occur
     together in a segment, as _pair_program builds it.
@@ -1280,6 +1414,7 @@ def _pair_programs(
             first_pose,
             first_finger_position,
             last_pose,
+            corner_moments=corner_moments,
         )
         for o in object_states
         for f in finger_states
@@ -1314,6 +1449,7 @@ def _pair_program(
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
     previous_object_state: ObjectState | None = None,
+    corner_moments: bool = False,
 ) -> StateProgram:
     """Returns the equality coordinates relaxation of the joint program of an object state and a
     finger state over a segment, with its costs removed and returned.
@@ -1335,11 +1471,16 @@ def _pair_program(
 
     Its costs are the finger's, and the object's if with_object_cost.
 
+    With corner_moments, the program also holds p_x² ≤ W² at the first and the last knot point,
+    where p_x is the object's x and W the workspace's half width, which every pose meets, so that
+    the relaxation holds the second moments of p_x. The returned variables then hold the second
+    moments of _pose_moment_pairs.
+
     NOTE: The equality coordinates relaxation eliminates the coordinates that the linear
     equalities fix, so its moment matrices can be positive definite.
     """
     pair_prog = MathematicalProgram()
-    obj, finger = _add_pair_program(
+    obj, finger, _ = _add_pair_program(
         pair_prog,
         problem,
         object_state,
@@ -1352,14 +1493,123 @@ def _pair_program(
         last_pose,
         previous_object_state,
     )
-    return _relaxed_state_program(
-        pair_prog,
-        _PairVariables(obj, finger),
-        _consecutive_knot_point_variables(
-            lambda k: _object_entries(obj, k) + _finger_entries(finger, k), n
-        ),
-        RelaxationMethod.EQUALITY_COORDINATES,
+    variable_groups = _consecutive_knot_point_variables(
+        lambda k: _object_entries(obj, k) + _finger_entries(finger, k), n
     )
+    if not corner_moments:
+        return _relaxed_state_program(
+            pair_prog,
+            _PairVariables(obj, finger),
+            variable_groups,
+            RelaxationMethod.EQUALITY_COORDINATES,
+        )
+    for k in (0, n - 1):
+        x = obj.poses[k][0]
+        pair_prog.AddConstraint(x * x <= problem.workspace_half_width**2)
+    relaxation, moments = make_relaxation_and_second_moments(
+        pair_prog, variable_groups, "pivot", None, _pose_moment_pairs(obj)
+    )
+    costs = relaxation.GetAllCosts()
+    for cost in costs:
+        relaxation.RemoveCost(cost)
+    return StateProgram(_PairVariables(obj, finger, moments), relaxation, costs)
+
+
+def _pose_moment_pairs(obj: ObjectSegmentVariables) -> list[tuple[Variable, Variable]]:
+    """Returns the pairs (p_x, p_x), (p_x, cos θ), (p_x, sin θ), (cos θ, cos θ), (cos θ, sin θ),
+    (sin θ, sin θ) of the object's pose at the first knot point, then those at the last."""
+    pairs = []
+    for pose in (obj.poses[0], obj.poses[-1]):
+        x, c, s = pose[0], pose[2], pose[3]
+        pairs += [(x, x), (x, c), (x, s), (c, c), (c, s), (s, s)]
+    return pairs
+
+
+def _add_corner_moment_ties(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    pairs_by_segment: list[dict[tuple[ObjectState, FingerState], VertexCopy]],
+    n: int,
+) -> None:
+    """Adds, for one finger's pairs, the third and fourth moments of each corner's x at the first
+    and the last knot point of each pair, and ties the second, third and fourth moments across
+    segments.
+
+    Let r_i be corner i in the object's frame and a_i = p_x + cos θ r_ix − sin θ r_iy its x in the
+    world, at a knot point. Let B = W + maxᵢ |r_i|, where W is the workspace's half width, so that
+    |a_i| ≤ B. For a pair with weight y, at its first and its last knot point, and each corner i:
+
+    - Let m₁ and m₂ be the pair's scaled first and second moments of a_i, linear in its scaled
+      point. New variables t₃ and t₄ stand for y a_i³ and y a_i⁴, with
+          [ y   m₁  m₂ ]
+          [ m₁  m₂  t₃ ]  ⪰ 0   and   t₄ ≤ B² m₂.
+          [ m₂  t₃  t₄ ]
+    - If the object's state sticks with corner i on the table, t₃ and t₄ are the same at the first
+      and the last knot point.
+    - For each corner i and each two consecutive segments, the sums of m₂, of t₃ and of t₄ over the
+      pairs of the first segment at their last knot point equal those over the pairs of the next
+      segment at their first knot point. A corner whose second moments some pair of either
+      segment does not hold at that knot point is not tied there.
+
+    Argument. In a plan, the pair of the plan's states has weight 1 and holds the lift of the
+    plan's point, and every other pair has weight 0 and point 0. Take t₃ = y a_i³ and t₄ = y a_i⁴.
+    The matrix is y v vᵀ with v = (1, a_i, a_i²), so it is positive semidefinite, and
+    t₄ = y a_i² a_i² ≤ B² y a_i² = B² m₂. A sticking corner on the table does not move within the
+    segment, so a_i and its powers are the same at both knot points. The plan's pose is the same at
+    the last knot point of a segment and the first of the next, so each sum is y a_i^k = a_i^k on
+    both sides.
+    """
+    radius = max(np.linalg.norm(r) for r in problem.object_vertices)
+    bound = problem.workspace_half_width + radius
+    num_corners = len(problem.object_vertices)
+    # moments[s][side][i]: per pair of segment s, at its first (side 0) or last (side 1) knot
+    # point, (m₂, t₃, t₄) of corner i, or None if the pair does not hold the second moments.
+    moments: list[list[list[list]]] = []
+    for pairs in pairs_by_segment:
+        by_side = [[[] for _ in range(num_corners)] for _ in range(2)]
+        for (object_state, _), pair in pairs.items():
+            pose_moments = pair.variables.pose_moments
+            obj = pair.variables.object_variables
+            sticking_corners = (
+                object_state.corners_on_table(num_corners) if object_state.sliding == 0 else []
+            )
+            for i, r in enumerate(problem.object_vertices):
+                shared = None
+                for side, pose in enumerate((obj.poses[0], obj.poses[-1])):
+                    rows = slice(6 * side, 6 * side + 6)
+                    if pose_moments is None or not pose_moments.is_held[rows].all():
+                        by_side[side][i].append(None)
+                        continue
+                    scaled_moments = np.array([pair.scaled(v) for v in pose_moments.variables])
+                    xx, xc, xs, cc, cs, ss = pose_moments.coefficients[rows] @ scaled_moments
+                    m1 = pair.scaled(pose[0]) + r[0] * pair.scaled(pose[2]) - r[1] * pair.scaled(pose[3])
+                    m2 = (
+                        xx + r[0] ** 2 * cc + r[1] ** 2 * ss
+                        + 2 * r[0] * xc - 2 * r[1] * xs - 2 * r[0] * r[1] * cs
+                    )
+                    X = prog.NewSymmetricContinuousVariables(3, "corner_moments")
+                    prog.AddPositiveSemidefiniteConstraint(X)
+                    for entry, value in ((X[0, 0], pair.flow), (X[0, 1], m1), (X[0, 2], m2), (X[1, 1], m2)):
+                        prog.AddLinearEqualityConstraint(entry - value == 0)
+                    prog.AddLinearConstraint(X[2, 2] - bound**2 * m2 <= 0)
+                    if i in sticking_corners:
+                        if shared is None:
+                            shared = X
+                        else:
+                            prog.AddLinearEqualityConstraint(X[1, 2] - shared[1, 2] == 0)
+                            prog.AddLinearEqualityConstraint(X[2, 2] - shared[2, 2] == 0)
+                    by_side[side][i].append((m2, X[1, 2], X[2, 2]))
+        moments.append(by_side)
+    for s in range(len(moments) - 1):
+        for i in range(num_corners):
+            left = moments[s][1][i]
+            right = moments[s + 1][0][i]
+            if not left or not right or any(m is None for m in left + right):
+                continue
+            for k in range(3):
+                prog.AddLinearEqualityConstraint(
+                    sum(m[k] for m in left) - sum(m[k] for m in right) == 0
+                )
 
 
 def _add_pair_program(
