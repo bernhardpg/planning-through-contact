@@ -47,7 +47,7 @@ contact, and the pairs carry only the costs of free fingers.
 
 import itertools
 import time
-from typing import Callable, Iterable, NamedTuple
+from typing import Callable, Hashable, Iterable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -225,6 +225,7 @@ def plan(
     num_sampled_paths: int,
     num_mosek_threads: int,
     tie_second_moments_across_segments: bool = True,
+    cut_paths_without_sliding_or_lifting: bool = True,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -240,6 +241,12 @@ def plan(
     requires, for every two consecutive segments and every product of two entries they share, that
     the weighted second moments of the product summed over the sets of each segment are equal, as
     _tie_second_moments_across_segments states. Every plan meets these constraints.
+
+    With cut_paths_without_sliding_or_lifting, when _every_plan_slides_or_lifts shows that every
+    plan has a segment in which the object slides or does not touch the table, the relaxation also
+    requires that every path of the object's flow passes a vertex whose state slides or does not
+    touch the table, as _add_cut_on_paths_without_sliding_or_lifting states. Every plan meets this
+    constraint.
 
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
     If pairwise_coupling, paths_from_pair_weights picks them from the pairs' weights. Otherwise,
@@ -272,6 +279,10 @@ def plan(
         num_mosek_threads,
     )
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
+    if cut_paths_without_sliding_or_lifting and _every_plan_slides_or_lifts(
+        problem, num_segments, _pose_values(initial_pose), _pose_values(target_pose)
+    ):
+        _add_cut_on_paths_without_sliding_or_lifting(prog, object_edges)
     if tie_second_moments_across_segments:
         for finger_pairs in pairs:
             _tie_second_moments_across_segments(
@@ -703,6 +714,144 @@ def _add_finger_force_and_torque_bounds(
     for k in range(len(variables.poses) - 1):
         prog.AddBoundingBoxConstraint(-force_bound, force_bound, variables.finger_forces[k])
         prog.AddBoundingBoxConstraint(-torque_bound, torque_bound, variables.finger_torques[k])
+
+
+# The tolerance below which a corner's height counts as 0 and two x values count as equal.
+_CORNER_COORDINATE_TOL = 1e-7
+
+
+def _every_plan_slides_or_lifts(
+    problem: VerticalPlaneProblem,
+    num_segments: int,
+    initial_pose_values: npt.NDArray[np.float64],
+    target_pose_values: npt.NDArray[np.float64],
+) -> bool:
+    """Returns True only if every plan has a segment in which the object slides or does not touch
+    the table.
+
+    Let X₀ and X_T be the sets of x coordinates of the corners within _CORNER_COORDINATE_TOL of
+    height 0 at the initial and the target pose. Let l_i be the length of face i, which joins
+    corners i and i + 1, and S the number of segments. It returns True if X₀ or X_T is empty, or if
+    there is x ∈ X_T that differs by more than _CORNER_COORDINATE_TOL from
+
+        x₀ + Σᵢ k_i l_i      for every x₀ ∈ X₀ and all integers k_i with Σᵢ |k_i| ≤ S.
+
+    It assumes that no three of the object's vertices lie on a line.
+
+    Argument. Every state that touches the table puts a corner at height 0 at every knot point. So
+    if X₀ is empty, the plan's first state does not touch the table, and if X_T is empty, its last
+    state does not. Otherwise, take a plan whose states all stick and touch the table. For
+    s = 1, …, S, let D_s be the set of x coordinates of the corners at height 0 at the last knot
+    point of segment s, and let D₀ = X₀. A segment's state holds at its first knot point, which is
+    the last knot point of the segment before. In segment s:
+
+    - Flat or overhanging on face i, corners i and i + 1 are at height 0 at every knot point, corner
+      i keeps its x, and the other corners are at height ≥ 0. So the pose does not change.
+    - Pivoting on corner j, corner j keeps its x. At the last knot point, the other corners at
+      height 0 are neighbours of corner j, since the object is convex and no three vertices lie on
+      a line. They lie a face length from corner j.
+
+    So each x in D_s is in D_{s−1} or a face length from an element of D_{s−1}. By induction, each
+    x in D_S = X_T is x₀ + Σᵢ k_i l_i as above. The argument does not use where the table ends.
+    So it holds when the table has an edge, and X₀, X_T and D_s include an overhanging corner past
+    the edge.
+    """
+    initial_x = _x_of_corners_at_zero_height(problem, initial_pose_values)
+    target_x = _x_of_corners_at_zero_height(problem, target_pose_values)
+    if initial_x.size == 0 or target_x.size == 0:
+        return True
+    reachable_x = (initial_x[:, None] + _sums_of_face_lengths(problem, num_segments)).ravel()
+    return any(np.min(np.abs(reachable_x - x)) > _CORNER_COORDINATE_TOL for x in target_x)
+
+
+def _x_of_corners_at_zero_height(
+    problem: VerticalPlaneProblem, pose_values: npt.NDArray[np.float64]
+) -> npt.NDArray[np.float64]:
+    """Returns the x coordinates of the corners within _CORNER_COORDINATE_TOL of height 0 at the
+    pose (p, cos θ, sin θ), where corner c is at p + R c and R is the rotation by θ."""
+    p, cos_th, sin_th = pose_values[:2], pose_values[2], pose_values[3]
+    R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
+    corners = p + problem.object_vertices @ R.T
+    return corners[np.abs(corners[:, 1]) < _CORNER_COORDINATE_TOL, 0]
+
+
+def _sums_of_face_lengths(problem: VerticalPlaneProblem, num_terms: int) -> npt.NDArray[np.float64]:
+    """Returns the distinct values Σᵢ k_i l_i over integers k_i with Σᵢ |k_i| ≤ num_terms, where
+    l_i is the length of face i.
+
+    The sums are rounded to 12 decimals, so sums that differ only by rounding errors appear once.
+    """
+    faces = [problem.face(i) for i in range(problem.num_faces)]
+    lengths = [np.linalg.norm(end - start) for start, end, _ in faces]
+    steps = np.concatenate([lengths, np.negative(lengths)])
+    sums = np.zeros(1)
+    for _ in range(num_terms):
+        sums = np.unique(np.round(np.concatenate([sums, (sums[:, None] + steps).ravel()]), 12))
+    return sums
+
+
+def _add_cut_on_paths_without_sliding_or_lifting(
+    prog: MathematicalProgram, object_edges: list[GraphEdge]
+) -> None:
+    """Adds the constraint that every path of the object's flow passes a vertex whose state slides
+    or does not touch the table. If every plan passes such a vertex, every plan meets the
+    constraint.
+
+    Let S be the object's states that slide or do not touch the table. The constraint splits each
+    object edge e's flow as φₑ = φₑ⁰ + φₑ¹ with φₑ⁰, φₑ¹ ≥ 0. φₑ¹ is the flow of paths that have
+    passed a vertex with a state in S at e's first vertex or before. φₑ⁰ is the flow of the other
+    paths. The constraint is
+
+        φₑ¹ = 0                            for every source edge e
+        φₑ⁰ = 0                            for every edge e out of a vertex with a state in S
+        Σ_{e in} φₑᵇ = Σ_{e out} φₑᵇ       for b = 0, 1, at every other vertex
+        φₑ⁰ = 0                            for every target edge e
+
+    Since φ is conserved at every vertex, a vertex with a state in S sends on all its flow as φ¹.
+
+    Argument. Take a plan whose path passes a vertex with a state in S. Each edge of the path has
+    flow 1, and every other edge has φ⁰ = φ¹ = 0.
+
+    - A source edge has no first vertex, so its flow is on φ⁰.
+    - An edge with a first vertex has its flow on φ¹ if the path has passed a vertex with a state
+      in S at that vertex or before, and on φ⁰ otherwise. So the path comes into a vertex whose
+      state is not in S and goes out of it on the same φᵇ.
+    - The target edge leaves the path's last vertex, after the path has passed a vertex with a
+      state in S, so its flow is on φ¹.
+
+    So the plan meets the constraint.
+    """
+
+    def slides_or_lifts(state: ObjectState) -> bool:
+        return state.sliding != 0 or state.contact == TableContact.NONE
+
+    # split_flows[i] = (φₑ⁰, φₑ¹) for e = object_edges[i]
+    split_flows = prog.NewContinuousVariables(len(object_edges), 2, "phi_split")
+    prog.AddBoundingBoxConstraint(0, np.inf, split_flows)
+    for i, edge in enumerate(object_edges):
+        prog.AddLinearEqualityConstraint(split_flows[i, 0] + split_flows[i, 1] - edge.phi == 0)
+    for i, edge in enumerate(object_edges):
+        if edge.u is None:
+            prog.AddBoundingBoxConstraint(0, 0, split_flows[i, 1])
+        if edge.v is None:
+            prog.AddBoundingBoxConstraint(0, 0, split_flows[i, 0])
+    incoming: dict[tuple[int, Hashable], list[int]] = {}
+    outgoing: dict[tuple[int, Hashable], list[int]] = {}
+    for i, edge in enumerate(object_edges):
+        if edge.v is not None:
+            incoming.setdefault((edge.v.segment, edge.v.state), []).append(i)
+        if edge.u is not None:
+            outgoing.setdefault((edge.u.segment, edge.u.state), []).append(i)
+    for vertex, edges_in in incoming.items():
+        edges_out = outgoing.get(vertex, [])
+        # GraphEdge holds a vertex's state as Hashable, and the object's graph has ObjectState.
+        if slides_or_lifts(vertex[1]):  # pyright: ignore[reportArgumentType]
+            prog.AddBoundingBoxConstraint(0, 0, split_flows[edges_out, 0])
+            continue
+        for b in range(2):
+            prog.AddLinearEqualityConstraint(
+                split_flows[edges_in, b].sum() - split_flows[edges_out, b].sum() == 0
+            )
 
 
 def _object_states_holding_pose(

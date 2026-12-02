@@ -17,6 +17,8 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
     _allows_transition,
     _contact_face_program,
+    _every_plan_slides_or_lifts,
+    _pose_values,
     plan,
 )
 
@@ -128,6 +130,7 @@ def test_contact_face_sets_without_pairs_raises() -> None:
             num_sampled_paths=0,
             num_mosek_threads=1,
             tie_second_moments_across_segments=False,
+            cut_paths_without_sliding_or_lifting=False,
         )
 
 
@@ -149,6 +152,7 @@ def test_tying_second_moments_without_pairs_raises() -> None:
             num_sampled_paths=0,
             num_mosek_threads=1,
             tie_second_moments_across_segments=True,
+            cut_paths_without_sliding_or_lifting=False,
         )
 
 
@@ -172,6 +176,7 @@ def test_contact_face_sets_keep_a_lower_bound_at_least_as_high() -> None:
             num_sampled_paths=0,
             num_mosek_threads=1,
             tie_second_moments_across_segments=True,
+            cut_paths_without_sliding_or_lifting=False,
         )
         assert result.relaxed_success
         return result.relaxed_cost
@@ -199,6 +204,7 @@ def test_tying_second_moments_keeps_the_bound_between_the_untied_bound_and_a_rou
             num_sampled_paths=0,
             num_mosek_threads=1,
             tie_second_moments_across_segments=tie,
+            cut_paths_without_sliding_or_lifting=False,
         )
 
     tied, untied = solve(True), solve(False)
@@ -206,3 +212,75 @@ def test_tying_second_moments_keeps_the_bound_between_the_untied_bound_and_a_rou
     assert tied.relaxed_cost >= untied.relaxed_cost - 1e-6
     assert tied.best.rounded.success
     assert tied.relaxed_cost <= tied.best.rounded.cost + 1e-5
+
+
+@pytest.mark.parametrize(
+    "target_pose, num_segments, every_plan_slides_or_lifts",
+    [
+        (PlanarPose(0.0, 0.05, 0.0), 2, False),
+        (PlanarPose(0.15, 0.1, -np.pi / 2), 2, False),
+        (PlanarPose(0.16, 0.1, -np.pi / 2), 2, True),
+        (PlanarPose(0.3, 0.05, -np.pi), 2, False),
+        (PlanarPose(0.3, 0.05, -np.pi), 1, True),
+        (PlanarPose(0.05, 0.05, 0.0), 2, True),
+        (PlanarPose(0.0, 0.1, 0.0), 2, True),
+    ],
+)
+def test_every_plan_slides_or_lifts(
+    target_pose: PlanarPose, num_segments: int, every_plan_slides_or_lifts: bool
+) -> None:
+    """_every_plan_slides_or_lifts returns True exactly when a target corner at height 0 is not an
+    initial corner's x plus at most num_segments face lengths, or no corner is at height 0.
+
+    The box starts flat at x = 0, with its bottom corners at x = ±0.1, and its face lengths are 0.1
+    and 0.2. The targets are:
+
+    - the initial pose, with 2 segments: False
+    - pivoted by −90° about the bottom right corner, with corners at 0.1 and 0.2: False
+    - the same, 1 cm further right: True
+    - flat at x = 0.3 upside down, with corners at 0.2 = 0.1 + 0.1 and 0.4 = 0.1 + 0.1 + 0.2,
+      with 2 segments: False
+    - the same with 1 segment: True
+    - moved 5 cm to the right: True
+    - lifted off the table: True
+    """
+    result = _every_plan_slides_or_lifts(
+        _box(), num_segments, _pose_values(PlanarPose(0.0, 0.05, 0.0)), _pose_values(target_pose)
+    )
+    assert result == every_plan_slides_or_lifts
+
+
+def test_cut_on_paths_without_sliding_or_lifting_keeps_a_sliding_plan() -> None:
+    """Moving the box 5 cm to the right in two segments needs a slide or a lift, so
+    _every_plan_slides_or_lifts returns True and plan adds the cut. Adding a constraint cannot
+    lower the optimal cost. Every plan meets the cut, so the relaxation with the cut solves, and its
+    optimal cost is at most the cost of the best rounded plan, which slides."""
+    initial_pose, target_pose = PlanarPose(0.0, 0.05, 0.0), PlanarPose(0.05, 0.05, 0.0)
+    assert _every_plan_slides_or_lifts(
+        _box(), 2, _pose_values(initial_pose), _pose_values(target_pose)
+    )
+
+    def solve(cut: bool):
+        return plan(
+            _box(),
+            2,
+            3,
+            initial_pose,
+            np.array([[-0.2, 0.0]]),
+            target_pose,
+            allow_sliding=True,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=True,
+            contact_face_sets=False,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+            tie_second_moments_across_segments=True,
+            cut_paths_without_sliding_or_lifting=cut,
+        )
+
+    with_cut, without_cut = solve(True), solve(False)
+    assert with_cut.relaxed_success and without_cut.relaxed_success
+    assert with_cut.relaxed_cost >= without_cut.relaxed_cost - 1e-6
+    assert with_cut.best.rounded.success
+    assert any(state.sliding != 0 for state in with_cut.best.object_states)
+    assert with_cut.relaxed_cost <= with_cut.best.rounded.cost + 1e-5

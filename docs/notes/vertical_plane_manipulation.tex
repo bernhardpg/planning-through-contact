@@ -584,6 +584,86 @@ differs between 43.85 and 44.26.
     $U = 0.948$ against 0.935, with 101\,s of building against 512\,s.
 \end{itemize}
 
+\section{A pivot with a short slide, and a cut on paths that never slide or lift}
+\label{sec:slide_cut}
+
+\paragraph{Cases.} Variants 4 to 7 of the two-finger pivot start with the $0.2 \times 0.1$\,m box flat
+at a random $x_0$ and end with it pivoted by $\mp 90^\circ$ onto a short face, as the pivot about
+its bottom right or left corner would put it, but shifted by $1.2$, $1.5$, $0.1$ and $1.3$\,cm. So the
+box has to slide or lift as well as pivot. The variants are drawn with seed 0 by
+\path{V/cut_paths_without_sliding_or_lifting/plan_cases_2_threads.py}, which runs
+\path{plan_cases_with_graph.py} with Mosek on 2 threads.
+
+\paragraph{Mixing fakes the slide.} Without the cut below, the graph gives variants 4, 5 and 7
+$L \approx 33.6$, close to the 33.11 of the unshifted pivot, while the best plans known cost
+$U = 43.49$, 43.60, 44.53 and 43.47. The restriction to the sequence of the best plan known for variant 4 gives 43.47, so the
+gap comes from the graph and not from the sets. In a run of the graph with $L = 33.48$ on variant
+4, a flow of about 0.97 follows the pivot without a slide, about 0.015 slides in segment 1 and
+about 0.013 slides in segment 4. Both slides move the box by about 40\,cm in the same direction.
+Their small flows move the mean $x$ of the box's corners by the 1.2\,cm that the target needs. The
+pivot's sets hold the pivot corner's $x$ as a mixture, about 0.985 of it at 0.10 and 0.015 at
+0.47 in one segment, and 0.987 at 0.19 and 0.013 at $-0.20$ in a later one. The two mixtures have
+the same mean and second moment, so tying the second moments across segments does not see the
+difference. Their third moments have opposite signs. Tying the third and fourth moments of the
+corners' $x$ across segments as well left $L = 33.48$ on variant 4.
+
+\paragraph{Without a slide or a lift, the corners move by face lengths.} Let $X_0$ and $X_T$ be the
+sets of $x$ of the corners at height 0 at the initial and the target pose, $l_i$ the length of
+face $i$ and $S$ the number of segments. Take a plan whose states all stick and touch the table.
+Flat or overhanging on face $i$, both corners of face $i$ are at height 0 and corner $i$ keeps its
+$x$, so the pose does not change. Pivoting on corner $j$, corner $j$ keeps its $x$, and at the
+segment's last knot point any other corner at height 0 is a neighbour of corner $j$, a face length
+away. So each segment adds at most one face length, and every $x \in X_T$ is
+\begin{equation}
+  \label{eq:corner_x_reachable}
+  x_0 + \textstyle\sum_i k_i l_i \quad \text{for some } x_0 \in X_0 \text{ and integers } k_i
+  \text{ with } \textstyle\sum_i |k_i| \le S.
+\end{equation}
+The argument does not use where the table ends, and holds for convex objects with no three
+vertices on a line. If $X_0$ or $X_T$ is empty, or some $x \in X_T$ is not of the form
+\eqref{eq:corner_x_reachable}, then every plan passes a state that slides or does not touch the
+table. The condition is sufficient, not necessary: a pivot can only follow a flat state, so the
+bound on $\sum_i |k_i|$ is loose. It holds for variants 4 to 7, for grasp and lift, and for the
+card, whose targets are off the table. It does not hold for the two pivots and the slide.
+
+\paragraph{The cut.} Let $\mathcal{S}$ be the box's states that slide or do not touch the table. When the
+condition above holds, each object edge $e$'s flow is split as $\varphi_e = \varphi_e^0 +
+\varphi_e^1$ with $\varphi_e^0, \varphi_e^1 \ge 0$, where $\varphi_e^1$ is the flow of paths that
+have passed a vertex with a state in $\mathcal{S}$ at $e$'s first vertex or before. Source edges have
+$\varphi_e^1 = 0$, edges out of a vertex with a state in $\mathcal{S}$ have $\varphi_e^0 = 0$, each of
+$\varphi^0$ and $\varphi^1$ is conserved at every other vertex, and target edges have
+$\varphi_e^0 = 0$. A plan that passes a vertex with a state in $\mathcal{S}$ meets these constraints
+with each edge's flow on $\varphi^1$ once its path has passed such a vertex. \texttt{plan} adds the
+cut by default, and \texttt{cut\_paths\_without\_sliding\_or\_lifting=False} leaves it out.
+
+\paragraph{Results.} Without and with the cut
+(\path{V/cut_paths_without_sliding_or_lifting/without_cut/2026-12-02_11-24-17} and
+\path{V/cut_paths_without_sliding_or_lifting/with_cut/2026-12-02_11-40-03}), with up to 100
+sampled sequences:
+
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  case & $L$ without & $L$ with & Mosek without & Mosek with & $U$ without & $U$ with \\
+  \hline
+  variant 4 & 33.57 & 42.98 & 25.5\,s & 18.5\,s & none & none \\
+  variant 5 & 33.87 & 43.07 & 20.6\,s & 22.0\,s & 44.69 & 44.69 \\
+  variant 6 & 43.14 & 43.78 & 19.6\,s & 13.8\,s & 76.80 & 44.53 \\
+  variant 7 & 33.60 & 42.96 & 18.5\,s & 18.3\,s & none & 43.47 \\
+  pivot, one finger & 55.49 & 55.49 & 1.3\,s & 1.4\,s & 65.71 & 65.71 \\
+  pivot, two fingers & 33.11 & 33.11 & 12.6\,s & 11.6\,s & 33.16 & 33.16 \\
+  slide the box & 1.267 & 1.267 & 0.9\,s & 0.8\,s & 1.273 & 1.273 \\
+  grasp and lift & 5.25 & 5.25 & 3.9\,s & 3.8\,s & 5.25 & 5.25 \\
+  pick up the card & 0.7815 & 0.7814 & 49.4\,s & 46.7\,s & 0.7972 & 0.7972
+\end{tabular}
+\end{center}
+
+Mosek reports optimal on every run. With the cut, the gap $(U - L)/U$ against the best plans known
+is 1.2, 1.2, 1.7 and 1.2\,\% on variants 4 to 7, against 22.3 to 22.8\,\% on variants 4, 5 and 7
+without it. Those plans come from the rounding that fixes the box's states. On grasp and lift and the card the cut is added but
+changes $L$ by at most $10^{-4}$, since every path there already ends off the table. On variant 4
+no sequence rounds, and the restriction to the sequence of largest flow has no solution. Building the program takes 69 to 77\,s on the
+variants with the cut and 77 to 102\,s without it, on a shared machine.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions

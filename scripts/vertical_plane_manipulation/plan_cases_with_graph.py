@@ -12,10 +12,12 @@ GIF of the best rounded plan, and writes run.json, with one entry per case and p
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_cases_with_graph.py [--no-tie-second-moments] \
-        [case ...]
+        [--no-cut-paths-without-sliding-or-lifting] [case ...]
 
 Pairs tie the second moments across segments, as plan's tie_second_moments_across_segments, unless
---no-tie-second-moments is given.
+--no-tie-second-moments is given. The relaxation has plan's cut on paths that never slide or lift
+the object, as cut_paths_without_sliding_or_lifting, unless
+--no-cut-paths-without-sliding-or-lifting is given.
 """
 
 import argparse
@@ -65,8 +67,14 @@ def main() -> None:
         action="store_true",
         help="Plan with tie_second_moments_across_segments=False.",
     )
+    parser.add_argument(
+        "--no-cut-paths-without-sliding-or-lifting",
+        action="store_true",
+        help="Plan with cut_paths_without_sliding_or_lifting=False.",
+    )
     arguments = parser.parse_args()
     tie_second_moments = not arguments.no_tie_second_moments
+    cut_paths = not arguments.no_cut_paths_without_sliding_or_lifting
     names = arguments.cases or CASES_IN_GRAPH
     cases = [case for case in all_cases() if case.name in names]
     if len(cases) != len(names):
@@ -75,7 +83,7 @@ def main() -> None:
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
     entries = [
-        _plan_and_save(case, pairwise_coupling, tie_second_moments, output_dir)
+        _plan_and_save(case, pairwise_coupling, tie_second_moments, cut_paths, output_dir)
         for case in cases
         for pairwise_coupling in PAIRWISE_COUPLING_SETTINGS
     ]
@@ -83,6 +91,7 @@ def main() -> None:
         "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
         "num_mosek_threads": NUM_MOSEK_THREADS,
         "tie_second_moments_across_segments": tie_second_moments,
+        "cut_paths_without_sliding_or_lifting": cut_paths,
         "settings": [SETTING],
         "cases": entries,
     }
@@ -91,7 +100,11 @@ def main() -> None:
 
 
 def _plan_and_save(
-    case: Case, pairwise_coupling: bool, tie_second_moments: bool, output_dir: Path
+    case: Case,
+    pairwise_coupling: bool,
+    tie_second_moments: bool,
+    cut_paths: bool,
+    output_dir: Path,
 ) -> dict:
     """Plans the case, prints and saves the outcome, and returns its run.json entry."""
     n = NUM_KNOT_POINTS_PER_SEGMENT
@@ -110,6 +123,7 @@ def _plan_and_save(
         num_sampled_paths=NUM_SAMPLED_PATHS,
         num_mosek_threads=NUM_MOSEK_THREADS,
         tie_second_moments_across_segments=tie_second_moments and pairwise_coupling,
+        cut_paths_without_sliding_or_lifting=cut_paths,
     )
     pairs = "with pairs" if pairwise_coupling else "without pairs"
     print(
