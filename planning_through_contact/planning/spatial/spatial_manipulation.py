@@ -16,9 +16,9 @@ The row cross products imply det R = 1, and RRᵀ = I follows from RᵀR = I.
 NOTE: RRᵀ = I is redundant in the nonconvex program but tightens the semidefinite relaxation.
 
 Object states. The corners on the table are the corners that lie on every face of a set of faces:
-one face when the box is flat on it, two adjacent faces when it pivots on their shared edge. The
-contacts stick: a corner on the table is at height 0 and keeps its x and y. Every corner stays at
-or above height 0.
+one face when the box is flat on it, two adjacent faces when it pivots on their shared edge, and
+three pairwise adjacent faces when it rests on their shared corner. The contacts stick: a corner
+on the table is at height 0 and keeps its x and y. Every corner stays at or above height 0.
 
 Table forces. Each corner on the table gets a force λ = (λ_x, λ_y, λ_z) in W, in the friction
 pyramid
@@ -134,12 +134,13 @@ class SpatialManipulationProblem:
 
 class ObjectState(NamedTuple):
     """The box rests on the table with the corners that lie on every face in faces: one face when
-    flat on it, two adjacent faces when pivoting on their shared edge. The contacts stick."""
+    flat on it, two adjacent faces when pivoting on their shared edge, and three pairwise adjacent
+    faces when resting on their shared corner. The contacts stick."""
 
     faces: tuple[int, ...]
 
     def name(self) -> str:
-        kind = {1: "flat", 2: "pivot"}[len(self.faces)]
+        kind = {1: "flat", 2: "pivot", 3: "corner"}[len(self.faces)]
         return f"{kind}_{'_'.join(str(i) for i in self.faces)}"
 
 
@@ -173,14 +174,18 @@ def knot_point_values(
     return np.concatenate([pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten()])
 
 
-def distance_to_rotation(R: npt.NDArray[np.float64]) -> float:
-    """Returns ‖R − Q‖_F for Q the rotation nearest to R in the Frobenius norm.
+def nearest_rotation(R: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Returns the rotation Q nearest to R in the Frobenius norm.
 
     With R = U Σ Vᵀ, Q = U diag(1, 1, det(U Vᵀ)) Vᵀ.
     """
     U, _, Vt = np.linalg.svd(R)
-    Q = U @ np.diag([1.0, 1.0, np.linalg.det(U @ Vt)]) @ Vt
-    return float(np.linalg.norm(R - Q))
+    return U @ np.diag([1.0, 1.0, np.linalg.det(U @ Vt)]) @ Vt
+
+
+def distance_to_rotation(R: npt.NDArray[np.float64]) -> float:
+    """Returns ‖R − Q‖_F for Q the rotation nearest to R in the Frobenius norm."""
+    return float(np.linalg.norm(R - nearest_rotation(R)))
 
 
 def add_object_segment_variables(

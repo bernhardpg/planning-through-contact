@@ -14,13 +14,17 @@
 
 We extend the model of \texttt{vertical\_plane\_manipulation.tex} to 3D and test whether the
 semidefinite relaxation of a fixed sequence of states stays tight. One point finger pivots a cube
-by $90^\circ$ about a bottom edge. The relaxation of \texttt{equality\_coordinate\_moment\_relaxation}
-gives $L = 63.78$ against SNOPT's $U = 65.30$, a gap of 2.3\,\%, in 0.1\,s of Mosek time. The
+by $90^\circ$ about a bottom edge. The relaxation of
+\texttt{equality\_coordinate\_moment\_relaxation} gives $L = 63.78$ against SNOPT's $U = 65.30$, a
+gap of 2.3\,\%, in 0.1\,s of Mosek time. The
 relaxed rotations lie within $3 \times 10^{-10}$ of SO(3), so the gap does not come from the
 rotation. As in 2D, the relaxation spreads the finger's position on the top face in the pivot
 segments. The method does not close this gap. Drake's relaxation
 with all products of linear constraints gives the same bound to three digits, in about 1{,}000\,s
-of Mosek time, roughly $10^4$ times longer.
+of Mosek time, roughly $10^4$ times longer. With two fingers, the relaxation is tight on four
+$90^\circ$ pivots (gap 0.00\,\%) and has gaps of 2.4\,\% on two cases with two pivots in a row
+(Section~\ref{sec:two_fingers}). A sequence that rests the cube on one corner and turns it
+about that corner has a gap of 0.34\,\% (Section~\ref{sec:corner}).
 
 \section{Model}
 
@@ -65,8 +69,9 @@ bilinear in $R$ and $x$.
 
 \paragraph{Cost.} As in 2D, summed over consecutive knot points: $100 \|\Delta p\|^2 + 50 \|\Delta
 R\|_F^2$, $10 \|\Delta x\|^2$, $\|f\|^2$ per finger force and $0.1 \|\lambda\|^2$ per table force.
-For a rotation about one axis, $\frac{1}{2} \|\Delta R\|_F^2 = \|\Delta(\cos\theta, \sin\theta)\|^2$,
-so the rotation term equals the 2D one.
+For a rotation about one axis,
+$\frac{1}{2} \|\Delta R\|_F^2 = \|\Delta(\cos\theta, \sin\theta)\|^2$, so the rotation term equals
+the 2D one.
 
 \paragraph{Relaxation.} For a fixed sequence of states the program is a QCQP. Its relaxation has
 one moment matrix per segment and pair of consecutive knot points, as in 2D. We compare Drake's
@@ -115,8 +120,9 @@ as the gap of the 2D one-finger pivot. The finger-table constraint at the target
 finger's position along the top face, $x_0 \le 0.035$. Each contact segment has its own copy of
 $x$, tied to the next by a linear equality, and the bound reaches only the copy of the last
 segment. In the pivot segments the relaxation spreads $x_0$ over the face, so the torque
-$(x - r n) \times f$ balances the table forces with a smaller finger force. At the first pivot knot point the relaxed finger force is
-$(0.49, 0, -0.98)$\,N against $(0.70, 0, -1.40)$\,N after rounding.
+$(x - r n) \times f$ balances the table forces with a smaller finger force. At the first pivot
+knot point the relaxed finger force is $(0.49, 0, -0.98)$\,N against $(0.70, 0, -1.40)$\,N after
+rounding.
 In the moment matrices of Drake's relaxation, the standard deviation
 $\sqrt{E[y^2] - E[y]^2}$ is at most $7 \times 10^{-5}$ for every entry of $R$ and
 $8 \times 10^{-5}$ for every table force, but up to 0.040 for the finger position in contact, on a
@@ -145,13 +151,96 @@ time.
 \paragraph{Conclusions.} The rotation part of the relaxation stays tight in 3D on this pivot: the
 relaxed rotations are rotations. The gap of 2.3\,\% comes from the spread of the finger position
 across contact segments, as in 2D. The method leaves this gap open. Only changes specific to the
-known sequence close it. The case has one finger, one pivot edge and a fixed sequence. The pivot by a push on the
-side face has a gap of 22\,\% that we have not explained.
+known sequence close it. The case has one finger, one pivot edge and a fixed sequence. The pivot
+by a push on the side face has a gap of 22\,\% that we have not explained.
+
+\section{Two fingers and several targets}
+\label{sec:two_fingers}
+
+The cases are in \texttt{scripts/spatial\_manipulation/cases.py}, with the model and weights
+above, two fingers of radius 0.015\,m, and the cube starting flat with its center at
+$(0, 0, 0.05)$. The table contacts only stick, so the cube moves only by pivots about bottom edges
+and rotations about a bottom corner (Section~\ref{sec:corner}). In every pivot one finger presses
+the face that is on top.
+\begin{itemize}
+  \item Pivot by $90^\circ$ onto face $+x$, $-x$, $+y$ or $-y$: 5 segments (flat, flat, pivot,
+  pivot, flat). Finger 0 presses the top face and finger 1 the side face opposite the pivot edge,
+  both free in the first two segments.
+  \item Flip by $180^\circ$ about $y$: two pivots toward $+x$, 7 segments (flat, pivot, pivot,
+  flat, pivot, pivot, flat), ending at $p = (0.2, 0, 0.05)$ on the top face. Finger 0 presses the
+  top face in the first pivot. In the second pivot, finger 1 presses the $-x$ face, which the first
+  pivot turns to the top. Finger 0 moves beyond the $+y$ face, since the top face ends on the table.
+  \item Pivot toward $+x$, then toward $+y$: 7 segments, ending translated to
+  $p = (0.1, 0.1, 0.05)$ and rotated. Finger 0 presses the top face in the first pivot and stays
+  free above the top face after it. In the second pivot, finger 1 presses the $-x$ face, which the
+  first pivot turns to the top.
+\end{itemize}
+The relaxation is \texttt{EQUALITY\_COORDINATES}, with Mosek on 4 threads on a shared machine.
+
+\begin{center}
+\begin{tabular}{lrrrrc}
+  case & $L$ & $U$ & gap & Mosek time & SNOPT \\
+  \hline
+  pivot onto $+x$ & 61.790 & 61.790 & 0.00\,\% & 0.32\,s & success \\
+  pivot onto $-x$ & 61.790 & 61.790 & 0.00\,\% & 0.23\,s & success \\
+  pivot onto $+y$ & 61.790 & 61.790 & 0.00\,\% & 0.22\,s & success \\
+  pivot onto $-y$ & 61.790 & 61.790 & 0.00\,\% & 0.35\,s & success \\
+  flip by $180^\circ$ about $y$ & 127.429 & 130.496 & 2.35\,\% & 0.42\,s & success \\
+  pivot toward $+x$, then $+y$ & 127.410 & 130.474 & 2.35\,\% & 0.28\,s & success
+\end{tabular}
+\end{center}
+
+The four single pivots give the same numbers, as the cube is symmetric. With a second finger on
+the side face, the single pivot is tight (gap 0.00\,\%). In all six cases the relaxed rotations lie
+within $1.2 \times 10^{-7}$ of SO(3). We have not studied where the gaps of
+the two cases with two pivots come from. The run is
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/solve\_cases/2026-12-01\_21-39-40}, with a GIF and
+Meshcat animations per case, and the page \texttt{cases.html}, which shows the relaxed and the
+rounded animation of every case side by side.
+
+\subsection{Rotation about a corner}
+\label{sec:corner}
+
+A third object state lets the cube rest on the corner shared by three pairwise adjacent faces. In
+this state
+\begin{itemize}
+  \item the corner is at height 0 and keeps its $x$ and $y$,
+  \item every other corner stays at or above height 0,
+  \item the corner gets one table force in the friction pyramid.
+\end{itemize}
+The model needs no other change, since the corners on the table are the corners on every face of
+the state.
+
+The case \texttt{rotate\_about\_corner\_onto\_face\_0} has 6 segments of 3 knot points: flat on
+$-z$, pivoting on the bottom edge of the $+x$ face, resting on the $+x\,+y\,-z$ corner (two
+segments), pivoting on the edge shared by the $+x$ and $+y$ faces, and flat on the $+x$ face. The
+corner stays at $(0.05, 0.05, 0)$ throughout. The target rotation is
+$R = R_z(30^\circ) R_y(90^\circ)$, with $p = (0.118, 0.032, 0.05)$. $R$ puts the $+x$ face on the
+table. $R$ is not a rotation about a horizontal axis, so one pivot about a bottom edge does not
+reach it. Finger 0 presses the top face and finger 1 the $-y$ face, both free in the first segment
+and in contact from the pivot onward. In SNOPT's solution the cube tips by $29^\circ$ about the
+edge, then lifts the edge's other corner by up to 13\,mm and turns about the corner. Finger 1
+pushes the $-y$ face toward $+y$ with an upward friction force. This turns the cube about the
+corner. Finger 0 presses the top face down and toward $+x$. This tips the cube onto the $+x$ face.
+
+\begin{center}
+\begin{tabular}{lrrrrc}
+  case & $L$ & $U$ & gap & Mosek time & SNOPT \\
+  \hline
+  rotation about a corner onto $+x$ & 48.469 & 48.632 & 0.34\,\% & 0.37\,s & success
+\end{tabular}
+\end{center}
+
+In the relaxed rotations, the largest absolute entry of $R^T R - I$ is at most
+$8.8 \times 10^{-10}$ and $|\det R - 1|$ is at most $1.3 \times 10^{-9}$. The relaxed rotations lie
+within $7.2 \times 10^{-10}$ of SO(3). The case is in the same run as the table above.
 
 \paragraph{Code.} The model is \texttt{planning/spatial/spatial\_manipulation.py}, the figures
 are drawn by \texttt{visualize/spatial\_manipulation.py}, and the script is
 \texttt{scripts/spatial\_manipulation/pivot\_cube.py}, with outputs under
-\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/pivot\_cube/}. Figure~\ref{fig:pivot} comes from run
-\texttt{2026-12-01\_15-40-08}.
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/pivot\_cube/}. Figure~\ref{fig:pivot} comes from
+run \texttt{2026-12-01\_15-40-08}. The cases of Sections~\ref{sec:two_fingers}
+and~\ref{sec:corner} are solved by \texttt{scripts/spatial\_manipulation/solve\_cases.py} and
+animated by \texttt{scripts/spatial\_manipulation/show\_cases\_in\_meshcat.py}.
 
 \end{document}

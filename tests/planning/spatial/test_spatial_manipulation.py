@@ -1,12 +1,14 @@
 import numpy as np
 import pytest
 from pydrake.solvers import MathematicalProgram
+from pydrake.symbolic import Variable
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import RelaxationMethod
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectState,
     SpatialManipulationProblem,
+    add_object_segment_variables,
     add_rotation_constraints,
     distance_to_rotation,
     pose_values,
@@ -38,6 +40,20 @@ def test_corners_on_faces() -> None:
     edge = PROBLEM.corners_on_faces((0, 5))
     assert len(bottom) == 4 and len(edge) == 2
     assert np.allclose(PROBLEM.corners[edge][:, [0, 2]], [0.05, -0.05])
+
+
+def test_corner_state_has_one_table_force() -> None:
+    """Faces 0, 2 and 5 share one corner, +x +y −z. Resting on that corner, the box gets one table
+    force at each knot point except the last."""
+    state = ObjectState((0, 2, 5))
+    corner = PROBLEM.corners_on_faces(state.faces)
+    assert len(corner) == 1
+    assert np.allclose(PROBLEM.corners[corner[0]], [0.05, 0.05, -0.05])
+    assert state.name() == "corner_0_2_5"
+    variables = add_object_segment_variables(MathematicalProgram(), PROBLEM, state, 3)
+    has_force = [[isinstance(force[0], Variable) for force in knot] for knot in variables.table_forces]
+    assert [sum(knot) for knot in has_force] == [1, 1, 0]
+    assert has_force[0][corner[0]]
 
 
 def test_distance_to_rotation() -> None:
