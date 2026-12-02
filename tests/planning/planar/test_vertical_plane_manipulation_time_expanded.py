@@ -15,6 +15,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     object_next_states,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
+    GraphStates,
     _allows_transition,
     _contact_face_program,
     plan,
@@ -127,6 +128,7 @@ def test_contact_face_sets_without_pairs_raises() -> None:
             contact_face_sets=True,
             num_sampled_paths=0,
             num_mosek_threads=1,
+            graph_states=None,
         )
 
 
@@ -149,8 +151,83 @@ def test_contact_face_sets_keep_a_lower_bound_at_least_as_high() -> None:
             contact_face_sets=contact_face_sets,
             num_sampled_paths=0,
             num_mosek_threads=1,
+            graph_states=None,
         )
         assert result.relaxed_success
         return result.relaxed_cost
 
     assert relaxed_cost(True) >= relaxed_cost(False) - 1e-6
+
+
+def test_graph_states_limit_the_rounded_sequences() -> None:
+    """With graph_states holding only flat on face 3 sticking and the finger free beyond face 2 or
+    in contact with it, every rounded sequence uses only those states, since the graphs hold no
+    other vertex."""
+    object_states = frozenset({FLAT})
+    finger_states = (frozenset({FingerState(2, False), FingerState(2, True)}),)
+    result = plan(
+        _box(),
+        2,
+        3,
+        PlanarPose(0.0, 0.05, 0.0),
+        np.array([[-0.2, 0.0]]),
+        PlanarPose(0.0, 0.05, 0.0),
+        allow_sliding=True,
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        pairwise_coupling=True,
+        contact_face_sets=True,
+        num_sampled_paths=1,
+        num_mosek_threads=1,
+        graph_states=GraphStates(object_states, finger_states),
+    )
+    assert result.relaxed_success
+    for candidate in result.candidates:
+        assert set(candidate.object_states) <= object_states
+        assert {fingers[0] for fingers in candidate.finger_states} <= finger_states[0]
+
+
+def test_graph_states_without_a_path_give_no_candidates() -> None:
+    """A target 0.1 m to the right is not reachable with the object flat and sticking, so the
+    object's graph has no path. plan then reports no success, an infinite cost and no candidates
+    instead of building a program."""
+    result = plan(
+        _box(),
+        2,
+        3,
+        PlanarPose(0.0, 0.05, 0.0),
+        np.array([[-0.2, 0.0]]),
+        PlanarPose(0.1, 0.05, 0.0),
+        allow_sliding=True,
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        pairwise_coupling=True,
+        contact_face_sets=True,
+        num_sampled_paths=0,
+        num_mosek_threads=1,
+        graph_states=GraphStates(frozenset({FLAT}), (frozenset({FingerState(2, False)}),)),
+    )
+    assert not result.relaxed_success
+    assert result.relaxed_cost == np.inf
+    assert result.candidates == []
+
+
+def test_a_finger_on_a_face_can_start_in_contact() -> None:
+    """A finger that starts on face 2, at distance r from it, meets the constraints of both the
+    contact and the free state of face 2. The graph then has a path that starts in contact, and
+    with only the contact state allowed it still has one."""
+    result = plan(
+        _box(),
+        1,
+        3,
+        PlanarPose(0.0, 0.05, 0.0),
+        np.array([[-0.1 - 0.015, 0.0]]),
+        PlanarPose(0.0, 0.05, 0.0),
+        allow_sliding=False,
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        pairwise_coupling=True,
+        contact_face_sets=True,
+        num_sampled_paths=0,
+        num_mosek_threads=1,
+        graph_states=GraphStates(frozenset({FLAT}), (frozenset({FingerState(2, True)}),)),
+    )
+    assert result.relaxed_success
+    assert result.candidates[0].finger_states == [(FingerState(2, True),)]

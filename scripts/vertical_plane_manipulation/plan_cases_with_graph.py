@@ -93,6 +93,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
         contact_face_sets=contact_face_sets,
         num_sampled_paths=NUM_SAMPLED_PATHS,
         num_mosek_threads=NUM_MOSEK_THREADS,
+        graph_states=None,
     )
     pairs = "with pairs" if pairwise_coupling else "without pairs"
     print(

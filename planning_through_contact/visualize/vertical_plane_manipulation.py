@@ -23,6 +23,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     TableContact,
     VerticalPlaneProblem,
 )
+from planning_through_contact.simulation.vertical_plane_manipulation import SimulationLog
 
 GIF_FRAMES_PER_SECOND = 3
 # Length in metres of a force arrow for a force of 1 N.
@@ -84,6 +85,63 @@ def animate_trajectories(
     animation = FuncAnimation(fig, draw_frame, frames=num_frames)
     animation.save(path, writer=PillowWriter(fps=GIF_FRAMES_PER_SECOND))
     plt.close(fig)
+
+
+def animate_simulation_logs(
+    problem: VerticalPlaneProblem,
+    target_pose: PlanarPose,
+    logs: list[tuple[str, SimulationLog]],
+    frame_period: float,
+    path: Path,
+) -> None:
+    """Saves a GIF with one panel per titled simulation log, one frame every frame_period seconds.
+
+    Each panel shows the table, the target pose dashed in red, the object in blue and each finger
+    in its own color with its earlier positions as a trail. The logs must have the same times.
+    """
+    times = logs[0][1].times
+    frames = np.searchsorted(times, np.arange(times[0], times[-1] + 1e-9, frame_period))
+    trajectories = [
+        [_simulated_knot_point(problem, log, i) for i in range(len(log.times))] for _, log in logs
+    ]
+    fig, axes = plt.subplots(1, len(logs), figsize=(6 * len(logs), 5))
+    axes = np.atleast_1d(axes)
+    limits = _compute_axis_limits(problem, target_pose, trajectories)
+    layout = _Layout(problem)
+    outline = np.vstack([problem.object_vertices, problem.object_vertices[:1]])
+
+    def draw_frame(frame: int) -> None:
+        i = frames[frame]
+        for ax, (title, log), knot_points in zip(axes, logs, trajectories):
+            ax.clear()
+            _draw_table_and_target(ax, problem, target_pose, limits)
+            z = knot_points[i]
+            outline_W = z[0:2] + outline @ _rotation(z[2], z[3]).T
+            ax.plot(outline_W[:, 0], outline_W[:, 1], color="tab:blue", lw=2)
+            for j in range(problem.num_fingers):
+                trail = log.finger_positions[: i + 1, j]
+                ax.plot(trail[:, 0], trail[:, 1], color=FINGER_COLORS[j], lw=1, alpha=0.6)
+                finger_W = layout.finger_in_world(z, j)
+                ax.add_patch(plt.Circle(finger_W, problem.finger_radius, color=FINGER_COLORS[j], lw=2, fill=False))
+            ax.set_xlim(limits[0])
+            ax.set_ylim(limits[1])
+            ax.set_aspect("equal")
+            ax.set_title(f"{title}\nt = {log.times[i]:.2f} s", fontsize=9)
+
+    animation = FuncAnimation(fig, draw_frame, frames=len(frames))
+    animation.save(path, writer=PillowWriter(fps=round(1 / frame_period)))
+    plt.close(fig)
+
+
+def _simulated_knot_point(
+    problem: VerticalPlaneProblem, log: SimulationLog, i: int
+) -> npt.NDArray[np.float64]:
+    """Returns sample i of log ordered as knot_point_values, with the forces 0."""
+    x, z, theta = log.object_poses[i]
+    R = _rotation(np.cos(theta), np.sin(theta))
+    fingers_B = (log.finger_positions[i] - [x, z]) @ R
+    num_forces = 2 * problem.num_fingers + 2 * problem.num_faces + 2
+    return np.concatenate([[x, z, np.cos(theta), np.sin(theta)], fingers_B.flatten(), np.zeros(num_forces)])
 
 
 def _draw_table_and_target(

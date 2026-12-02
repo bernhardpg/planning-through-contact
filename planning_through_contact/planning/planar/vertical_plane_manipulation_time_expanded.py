@@ -139,7 +139,8 @@ class PlanResult(NamedTuple):
     each candidate sequence of states.
 
     relaxed_cost is a lower bound on the cost of every plan through the graphs' states. Without
-    pairs, the relaxation leaves out the finger-table constraints. graph_build_wall_time includes
+    pairs, the relaxation leaves out the finger-table constraints. When the graphs have no path,
+    relaxed_cost is ∞, relaxed_success is False and there are no candidates. graph_build_wall_time includes
     the solves that check which pair sets are infeasible. candidates[0] follows the largest flow.
     """
 
@@ -157,6 +158,13 @@ class PlanResult(NamedTuple):
         if not succeeded:
             return self.candidates[0]
         return min(succeeded, key=lambda c: c.rounded.cost)
+
+
+class GraphStates(NamedTuple):
+    """The states the object's graph holds, and, per finger, the states the finger's graph holds."""
+
+    object_states: frozenset[ObjectState]
+    finger_states: tuple[frozenset[FingerState], ...]
 
 
 class _PairVariables(NamedTuple):
@@ -187,6 +195,7 @@ def plan(
     contact_face_sets: bool,
     num_sampled_paths: int,
     num_mosek_threads: int,
+    graph_states: GraphStates | None,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -203,6 +212,10 @@ def plan(
     _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
     restriction to its states with the equality coordinates relaxation, which holds the finger-table
     constraints. Rounding then runs SNOPT from the restriction's first moments.
+
+    The graphs hold only the states of graph_states, or every state when graph_states is None. A
+    finger's graph starts in each of its states whose constraints on x at the first knot point hold
+    at the finger's initial position, in contact or free.
     """
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
@@ -221,7 +234,10 @@ def plan(
         pairwise_coupling,
         contact_face_sets,
         num_mosek_threads,
+        graph_states,
     )
+    if not object_edges:
+        return PlanResult(np.inf, False, 0.0, time.time() - graph_start, [])
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
     build_wall_time = time.time() - graph_start
     options = SolverOptions()
@@ -278,6 +294,7 @@ def _add_graphs(
     pairwise_coupling: bool,
     contact_face_sets: bool,
     num_mosek_threads: int,
+    graph_states: GraphStates | None,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
@@ -286,21 +303,27 @@ def _add_graphs(
     """Adds the object's and each finger's graph to prog. With pairwise_coupling, it adds the
     pairs, and also the contact face sets if contact_face_sets. Without it, it adds the constraints
     of _exclude_fingers_beyond_the_face_on_the_table. Returns the object's edges, each finger's
-    edges, and each finger's pairs per segment, which are empty lists without pairs.
+    edges, and each finger's pairs per segment, which are empty lists without pairs. The graphs hold
+    only the states of graph_states, or every state when graph_states is None. When the object's
+    graph has no path, it adds nothing and returns empty lists.
     """
     object_states = all_object_states(problem, allow_sliding)
+    finger_states = [
+        _finger_graph_states_with_beyond_table_edge(problem, n, initial_finger_positions[j])
+        for j in range(problem.num_fingers)
+    ]
+    if graph_states is not None:
+        object_states = [s for s in object_states if s in graph_states.object_states]
+        finger_states = [
+            ([s for s in states if s in allowed], [s for s in initial if s in allowed])
+            for (states, initial), allowed in zip(finger_states, graph_states.finger_states)
+        ]
     object_initial_states = _object_states_holding_pose(
         problem, object_states, n, 0, initial_pose_values
     )
     object_final_states = _object_states_holding_pose(
         problem, object_states, n, n - 1, target_pose_values
     )
-    finger_states = [
-        _finger_graph_states_with_beyond_table_edge(
-            problem, n, initial_finger_positions[j]
-        )
-        for j in range(problem.num_fingers)
-    ]
 
     def object_vertices_on_paths(is_vertex: Callable[[int, ObjectState], bool]) -> list[list]:
         return vertices_on_paths(
@@ -371,6 +394,8 @@ def _add_graphs(
             finger_vertices_on_paths(j, lambda segment, state: True)
             for j in range(problem.num_fingers)
         ]
+    if not object_vertices[0]:
+        return [], [], []
     object_edges = add_time_expanded_graph_relaxation(
         prog,
         object_states,
@@ -561,10 +586,15 @@ def _state_sequences(
 def _finger_graph_states_with_beyond_table_edge(
     problem: VerticalPlaneProblem, n: int, initial_finger_position: npt.NDArray[np.float64]
 ) -> tuple[list[FingerState], list[FingerState]]:
-    """Returns the states of a finger's graph and its initial states, as finger_graph_states gives
-    them, and, when the table has a finite edge, a copy of each with beyond_table_edge = True.
+    """Returns the states of a finger's graph, as finger_graph_states gives them, and its initial
+    states: those whose constraints on x at the first knot point hold at initial_finger_position.
+    When the table has a finite edge, both lists also hold a copy of each state with
+    beyond_table_edge = True.
     """
-    states, initial_states = finger_graph_states(problem, n, initial_finger_position)
+    states, _ = finger_graph_states(problem, n, initial_finger_position)
+    initial_states = [
+        state for state in states if _holds_finger_position(problem, state, n, initial_finger_position)
+    ]
     if not np.isfinite(problem.table_edge_x):
         return states, initial_states
 
@@ -572,6 +602,15 @@ def _finger_graph_states_with_beyond_table_edge(
         return states + [state._replace(beyond_table_edge=True) for state in states]
 
     return with_beyond_table_edge(states), with_beyond_table_edge(initial_states)
+
+
+def _holds_finger_position(
+    problem: VerticalPlaneProblem, state: FingerState, n: int, position: npt.NDArray[np.float64]
+) -> bool:
+    """Returns whether x = position at the first knot point meets the state's constraints on x."""
+    prog = MathematicalProgram()
+    variables = add_finger_segment_constraints(prog, problem, state, n)
+    return holds_values(prog, variables.xs[0], position)
 
 
 def _finger_next_states_with_beyond_table_edge(

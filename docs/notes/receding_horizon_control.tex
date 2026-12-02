@@ -1,0 +1,205 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage{url}
+\def\UrlBreaks{\do\/\do\_\do\-}
+
+\title{Receding-Horizon Control of the Two-Finger Pivot with a Fallback Chain}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent\textbf{Status.} Exploratory and unreviewed. The code is in
+\path{planning_through_contact/simulation/controllers/vertical_plane_receding_horizon.py}, the
+graph planner's option to limit its states in
+\path{planning_through_contact/planning/planar/vertical_plane_manipulation_time_expanded.py}, and
+the experiment in
+\path{scripts/vertical_plane_manipulation/simulate_pivot_receding_horizon.py}.
+
+\section{Summary}
+
+We extend the receding-horizon controller of the two-finger pivot with a fallback chain that
+changes the state sequence when the restriction of the current one fails or ends far from the
+target. On eight disturbances, the chain recovers one of the three failures of the fixed sequence:
+with friction 30\,\% lower, the fingers slip off, and the local graph planner replans a regrasp and
+pivot that ends 4.7\,mm from the target, where the fixed sequence ends 153\,mm away. It does not
+recover the push before contact (21.0\,mm, unchanged) or the push during the pivot (11.6\,mm,
+unchanged). Both need the box to slide back, and no sequence the chain tries does that. The nearby
+sequences take at most 1\,s per step. The local graph takes 0.8 to 25\,s, mostly in building the
+graph, and finds no path in 7 of its 12 runs. The four disturbances that passed before still pass,
+with the same errors.
+
+\section{Setup}
+
+The plan is the two-finger pivot of \texttt{vertical\_plane\_manipulation.tex}: a $0.2 \times
+0.1$\,m box of mass 0.1\,kg is pivoted by $90^\circ$ about its bottom right corner with one finger
+on its left face and one on its top face. Let $S = 5$ be the number of segments, $n = 3$ the number
+of knot points per segment and $T = 1$\,s the duration of a segment. The plan's state sequence is
+flat on face 3, then pivoting on corner 0 for four segments. It is planned with every friction
+coefficient multiplied by 0.8, with each finger contact at least 1\,cm from the ends of its face,
+and rounded by SNOPT. The simulation is Drake's SAP solver with hydroelastic contact, the box on a
+planar joint, and each finger on two prismatic joints with a PD controller and a force
+feedforward.
+
+Each run lasts $S T + 1$\,s, and succeeds when the final pose is within 1\,cm and $5^\circ$ of
+the target. The simulation is paused while a controller solves, and every solve's wall time is
+recorded.
+
+\section{Controller}
+
+\paragraph{Receding horizon on the fixed sequence.} Every 0.2\,s, the controller moves the
+measured state onto the equality constraints of the current segment's states and solves the
+convex restriction of the remaining sequence from it. Let $z \in \mathbb{R}^4$ be the last pose
+$(x, z, \cos\theta, \sin\theta)$ and $z^\star$ the target pose. The restriction replaces the
+constraint $z = z^\star$ by the cost $w \lVert z - z^\star \rVert^2$ with $w = 10^4$. The
+controller commands the restriction's first moments, unless MOSEK reports failure or the first knot
+point differs from the initial state by more than $10^{-4}$, in which case it keeps its previous
+command.
+
+\paragraph{Fallback chain.} Let $\varepsilon = 0.01$. The chain runs when the restriction's solution
+is not used, or when $\lVert z - z^\star \rVert > \varepsilon$. It tries, in order:
+\begin{enumerate}
+  \item \textbf{Nearby sequences}, solved in order until 1\,s of wall time has passed. First come
+  the graph planner's other rounded sequences, here one, then every sequence that differs from the
+  remaining sequence in one place: a switch of the object's state or of one finger's state moved
+  one segment earlier or later, a sticking table state replaced by sliding in either direction, a
+  finger free instead of in contact or the reverse, and a finger on a neighbouring face. Only
+  sequences whose transitions the graphs allow are kept. A sequence that changes the current
+  segment's states is solved only when moving the measured state onto its constraints changes the
+  box's position, its angle in radians and the fingers' positions by at most 5\,mm.
+  \item \textbf{Local graph}, when no nearby sequence reaches $\lVert z - z^\star \rVert \le
+  \varepsilon$: the graph planner from the measured state over the $S - s$ remaining segments,
+  where $s$ is the current segment. The first of these segments runs from the current time to the
+  end of segment $s$. The graphs hold only the states at most two transitions of the graphs from a
+  state of the remaining sequence, with sliding allowed. Its lower bound therefore holds only for
+  plans through those states, not for every plan. The planner starts from the measured state moved
+  onto the constraints of the object state that moves it least and, for each finger, of the free
+  state on the face the finger is farthest beyond. It rounds the sequence of largest weight and two
+  sampled ones, and the controller solves its own restriction on each. It runs at most once per
+  segment.
+\end{enumerate}
+The controller switches to the tried sequence with the lowest restriction cost among those whose
+solution it would use. When it would use the current sequence's solution, it only switches to a
+sequence with $\lVert z - z^\star \rVert \le \varepsilon$, so it does not switch between sequences
+of nearly equal cost.
+
+We limit the local graph to two transitions instead of one because undoing the push before contact
+needs a finger on a face that pushes the box to the left, and those states are two transitions from
+the plan's states.
+
+\section{Results}
+
+Table~\ref{tab:results} compares the three controllers. Run details, GIFs and the per-step
+records are in \path{SCRIPT_OUTPUTS/vertical_plane_manipulation_receding_horizon/2026-12-02_09-26-59/}.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccc}
+\toprule
+disturbance & open loop & receding horizon & with fallback \\
+\midrule
+none & yes, 0.8 & yes, 0.6 & yes, 0.6 \\
+push before contact & no, 137.7 & no, 21.0 & no, 21.0 \\
+push during pivot & no, 10.4 & no, 11.6 & no, 11.6 \\
+friction $-30$\,\% & no, 151.1 & no, 153.3 & yes, 4.7 \\
+friction $+30$\,\% & yes, 1.0 & yes, 1.0 & yes, 1.0 \\
+mass $-30$\,\% & yes, 0.7 & yes, 0.6 & yes, 0.6 \\
+mass $+30$\,\% & yes, 0.5 & yes, 0.3 & yes, 0.3 \\
+finger offset & yes, 2.0 & yes, 1.0 & yes, 1.0 \\
+\bottomrule
+\end{tabular}
+\caption{Success and final position error in mm. The angle error is $0^\circ$ in every successful
+run, except $2.8^\circ$ for the open loop with the finger offset.}
+\label{tab:results}
+\end{table}
+
+\paragraph{Which fallback fired.}
+\begin{itemize}
+  \item \textbf{No disturbance, friction $+30$\,\%, mass $\pm 30$\,\%.} At $t = 3.6$\,s the
+  restriction of the fixed sequence fails, as it does without the chain. The nearby sequences
+  (0.33 to 0.38\,s) switch finger 1 into contact one segment earlier, which ends within
+  $\varepsilon$ of the target. The final errors are unchanged.
+  \item \textbf{Push before contact.} The push moves the box 2\,cm to the right, so the target
+  error stays near 21\,mm. No nearby sequence reaches $\varepsilon$. The local graph runs once per
+  segment, at $t = 0.6, 1.0, 2.0, 3.0, 4.0$\,s, for 24.8, 11.7, 23.1, 5.7 and 1.1\,s. It has no path
+  at 0.6, 1.0 and 3.0\,s. At 2.0\,s MOSEK solves it in 4.4\,s, but its two rounded sequences end no
+  closer to the target. At 4.0\,s its sequences are not used.
+  \item \textbf{Push during the pivot.} The local graph runs at 2.6, 3.0 and 4.0\,s, for 10.6, 5.0
+  and 1.0\,s, and finds no usable sequence. The nearby sequences switch at 3.6\,s as without a
+  disturbance.
+  \item \textbf{Friction $-30$\,\%.} The fingers slip off at the start of the pivot and the box
+  falls back flat. The nearby sequences keep the pivot in the current segment, so the measured
+  state is farther than 5\,mm from their constraints and none is solved. The local graph has no
+  path at 1.2\,s (11.3\,s). At 2.0\,s (12.7\,s, of which 11.5\,s building the graph and 0.57\,s in
+  MOSEK, which reports no success) it rounds three sequences, and the controller switches to flat
+  on face 3 for two segments, with the fingers moving around the box, then pivoting on corner 0
+  with both fingers in contact. Its restriction ends 10\,mm from the target, and the box ends
+  4.7\,mm from it.
+\end{itemize}
+
+\paragraph{Limitations.} The local graph's bound holds only for plans through its limited states.
+The graph's relaxation is not tight from the pushed state: run offline from the box shifted 2\,cm,
+it picks the plan's own pivot sequence with a lower bound of 35.1, and the restriction with the
+target as a constraint is infeasible on every rounded sequence. A sequence that slides the box back
+needs a finger on the box's right face and a sliding table state together, which the nearby
+sequences, changing one place, never contain. The controller does not know that the friction is
+lower, so the regrasp after the slip could slip again. The local graph's build time, 0.8 to 25\,s
+with 2 MOSEK threads, is far above the 0.2\,s control period, and the simulation is paused while it
+runs.
+
+\section{Sliding sequences that lengthen the plan}
+
+\paragraph{Target weight.} From the state 0.1\,s after the push before contact, the box is
+20.5\,mm right of where the plan has it. On the plan's sequence, the restriction ends 21.4\,mm from
+the target at cost 38.3 with $w = 10^4$. With $w = 10^5$ it ends 23.7\,mm away at cost 73.1, and
+with $w = 10^6$ MOSEK reports success but the solution violates the initial state, so it is not
+used. With the target as a constraint it is infeasible. Raising $w$ does not help, since the
+sequence holds the pivot corner fixed.
+
+\paragraph{Horizon.} Every five-segment sequence that slides the box back failed or ended far from
+the target, 54 to 329\,mm, because the finger that pushes the box left, on its right face, cannot
+also reach the top face in time to start the pivot. Adding segments works: two added segments, in
+which finger 1 moves beyond the right face and then pushes the box left while it slides, give a
+restriction of cost 34.1 that ends 5.6\,mm from the target with $w = 10^4$, 6.2\,mm with $10^5$,
+2.0\,mm with $10^6$, and 0\,mm (cost 34.2) with the target as a constraint. The cost is lower than
+the plan sequence's 38.3, so $w = 10^4$ already prefers it. We keep $w = 10^4$.
+
+\paragraph{Sliding sequences.} When the current solution is used and its last pose is off in $x$,
+the nearby sequences start with sequences that add, after a segment $t \ge 1$, $a \ge 1$ sticking
+segments flat on a face $i$, one segment sliding back with one finger in contact with a face that
+pushes the box that way, and $r \ge 0$ more sticking segments, with at most 4 added segments. The
+finger is free beyond that face in the segment before the slide. The fingers' other states are the
+ones closest to the plan's that the graphs' transitions allow, found by dynamic programming. The
+fewest added segments come first. The plan's end time moves later by the added segments, and every
+run now lasts $(5 + 4) T + 1$\,s.
+
+\paragraph{Results.} Both pushes now succeed (Table~\ref{tab:sliding}), in
+\path{SCRIPT_OUTPUTS/vertical_plane_manipulation_receding_horizon/2026-12-02_09-46-48/}. After the
+push before contact, at 0.6\,s, the nearby sequences (1.14\,s) switch to two added segments after
+segment 1: flat on face 3, finger 1 beyond face 0, then sliding left pushed by finger 1 on face 0,
+then the pivot. During the pivot, at 2.6\,s, they (1.02\,s) switch to two added segments flat on
+face 0 after segment 2, sliding right pushed by finger 0 on face 3. In that run, 10 of the 35
+restrictions of the current sequence fail and the controller keeps its previous command, and the
+local graph runs at 3.0, 5.0 and 6.4\,s (19.3, 3.5 and 0.6\,s) and finds no usable sequence. Without a disturbance the controller does not
+add segments.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccc}
+\toprule
+disturbance & open loop & receding horizon & with fallback \\
+\midrule
+none & yes, 0.8 & yes, 0.6 & yes, 0.6 \\
+push before contact & no, 137.7 & no, 21.0 & yes, 1.2 \\
+push during pivot & no, 10.4 & no, 11.6 & yes, 2.3 \\
+\bottomrule
+\end{tabular}
+\caption{Success and final position error in mm with the sliding sequences. The angle error is
+$0^\circ$ in every run but the open loop of the push before contact, at $90^\circ$.}
+\label{tab:sliding}
+\end{table}
+
+\end{document}

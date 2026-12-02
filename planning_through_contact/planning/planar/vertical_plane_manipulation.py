@@ -436,14 +436,19 @@ def solve_state_sequence_restriction(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
     finger_states: list[tuple[FingerState, ...]],
-    n: int,
+    n: int | list[int],
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     relaxation_method: RelaxationMethod,
     num_mosek_threads: int,
+    target_pose_weight: float | None = None,
 ) -> RestrictionSolution:
     """Solves the semidefinite relaxation of the program of solve_state_sequence_with_snopt.
+
+    n is the number of knot points of every segment, or one number per segment. The last pose equals
+    target_pose when target_pose_weight is None, and otherwise adds the cost
+    target_pose_weight ‖z − target_pose‖², where z is the last pose (x, z, cos θ, sin θ).
 
     The relaxation has one moment matrix per segment and pair of consecutive knot points.
     relaxation_method decides which variables of those knot points each matrix holds and which
@@ -451,7 +456,14 @@ def solve_state_sequence_restriction(
     """
     build_start = time.time()
     prog, segments, entries = _build_state_sequence_program(
-        problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose
+        problem,
+        object_states,
+        finger_states,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        target_pose_weight,
     )
 
     def knot_point_variables(obj: ObjectSegmentVariables, xs, fs, k: int) -> list[Variable]:
@@ -469,7 +481,7 @@ def solve_state_sequence_restriction(
     variable_groups = [
         Variables(knot_point_variables(obj, xs, fs, k) + knot_point_variables(obj, xs, fs, k + 1))
         for obj, xs, fs in segments
-        for k in range(n - 1)
+        for k in range(len(obj.poses) - 1)
     ]
     if relaxation_method == RelaxationMethod.EQUALITY_COORDINATES:
         relaxation = make_equality_coordinate_relaxation(prog, variable_groups, "pivot")
@@ -501,7 +513,7 @@ def solve_state_sequence_with_snopt(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
     finger_states: list[tuple[FingerState, ...]],
-    n: int,
+    n: int | list[int],
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
@@ -509,12 +521,14 @@ def solve_state_sequence_with_snopt(
 ) -> SnoptSolution:
     """Solves the nonconvex program of one object state and one state per finger per segment.
 
+    n is the number of knot points of every segment, or one number per segment.
+
     Consecutive segments share the object pose and finger positions at their shared instant. The
     first instant has initial_pose and initial_finger_positions, and the last has target_pose.
     initial_guess has one entry per segment and knot point, ordered as knot_point_values.
     """
     prog, _, entries = _build_state_sequence_program(
-        problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose
+        problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose, None
     )
     guess = np.zeros(prog.num_vars())
     for knot_entries, values in zip(entries, initial_guess):
@@ -532,17 +546,21 @@ def _build_state_sequence_program(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
     finger_states: list[tuple[FingerState, ...]],
-    n: int,
+    n: int | list[int],
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
+    target_pose_weight: float | None,
 ) -> tuple[MathematicalProgram, list, list[npt.NDArray[np.object_]]]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
-    ordered as knot_point_values, one per segment and knot point."""
+    ordered as knot_point_values, one per segment and knot point. The last pose z equals target_pose
+    when target_pose_weight is None, and otherwise has the cost target_pose_weight ‖z − target_pose‖².
+    """
     prog = MathematicalProgram()
+    knot_point_counts = [n] * len(object_states) if isinstance(n, int) else n
     segments = [
-        _add_segment(prog, problem, object_state, fingers, n)
-        for object_state, fingers in zip(object_states, finger_states)
+        _add_segment(prog, problem, object_state, fingers, segment_n)
+        for object_state, fingers, segment_n in zip(object_states, finger_states, knot_point_counts)
     ]
     for (obj, xs, _), (next_obj, next_xs, _) in zip(segments[:-1], segments[1:]):
         prog.AddLinearEqualityConstraint(next_obj.poses[0] - obj.poses[-1], np.zeros(4))
@@ -551,11 +569,16 @@ def _build_state_sequence_program(
     prog.AddLinearEqualityConstraint(segments[0][0].poses[0], initial_pose)
     for x, initial_x in zip(segments[0][1], initial_finger_positions):
         prog.AddLinearEqualityConstraint(x[0], initial_x)
-    prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
+    last_pose = segments[-1][0].poses[-1]
+    if target_pose_weight is None:
+        prog.AddLinearEqualityConstraint(last_pose, target_pose)
+    else:
+        error = last_pose - target_pose
+        prog.AddQuadraticCost(target_pose_weight * (error @ error), is_convex=True)
     entries = [
         knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], obj.edge_forces[k])
         for obj, xs, fs in segments
-        for k in range(n)
+        for k in range(len(obj.poses))
     ]
     return prog, segments, entries
 
