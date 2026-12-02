@@ -347,4 +347,78 @@ with the 2D graph in \texttt{planning/planar/time\_expanded\_graph.py}. The scri
 \texttt{scripts/spatial\_manipulation/plan\_with\_graph.py}, with outputs under
 \texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/plan\_with\_graph/}.\par}
 
+\section{Planning the box first}
+\label{sec:object_first}
+
+\paragraph{Method.} As in \texttt{vertical\_plane\_manipulation.tex}, \texttt{plan\_object\_states}
+solves the relaxation of the cube's graph alone, without the fingers' graphs. Each edge into a
+segment has one set, as each edge has its pairs in Section~\ref{sec:graph}: the cube's program,
+with the previous state's pose constraints at the first knot point for an edge $o \to o'$,
+$o \ne o'$. The fingers enter only through the summed force $F$ and torque $\tau$, in B, at each
+knot point. \texttt{plan\_object\_states\_then\_fingers} then runs \texttt{plan} with the cube's
+states fixed to each of up to 5 sequences: the one of largest flow, those sampled from the flows,
+then the sequences one segment away from the first, in increasing order of the cube graph's bound
+with the cube's states fixed to them. \texttt{plan} with the cube's states fixed has a graph over
+the fingers' states only, and rounds with up to 10 sampled sequences.
+
+\paragraph{The set of the fingers' wrenches.} In contact with face $i$, a finger's contact point
+$c = x - r n_i$ lies on the face, a square with corners $c_0, \dots, c_3$, its force $f$ lies in
+the friction pyramid of face $i$ with $|f_r| \le 20$, a polytope $C_i$, and $\tau = c \times f$.
+For a fixed $f$, $\tau$ is linear in $c$, so the wrenches of face $i$ lie in the convex hull of the
+points $(g, c_m \times g)$ over the vertices $g$ of $C_i$ and the corners $c_m$. Let $W_{j,s}$ be
+the convex hull of $0$ and these points over the faces of the contact states in finger $j$'s graph
+in segment $s$, without the face the cube is flat on, if any. Then $(F_k, \tau_k) \in
+W_{0,s} + \dots + W_{J-1,s}$ at each knot point $k$. We write it with a weight per point and per
+finger, $(F_k, \tau_k) = \sum_j \sum_p \lambda_{jpk} p$ with $\lambda_{jpk} \ge 0$ and
+$\sum_p \lambda_{jpk} \le 1$. The facets of the hull are 1{,}460 per knot point with all 6 faces.
+With them, the cube graph of the rotation about a corner with two fingers did not finish its
+build and solve in 14 minutes on 1 thread. With the weights, 96 per finger, it took 98\,s.
+
+\paragraph{Why it is a relaxation of \texttt{plan}.} Take a plan of \texttt{plan}. Its cube states
+form a path of the cube's graph, each finger is in a state of its graph's segment, and no finger
+touches the face the cube is flat on, since \texttt{plan} has no pair of these states. So
+$(F_k, \tau_k)$ lies in the set above, and the plan's lift is feasible for the cube graph's
+relaxation. The fingers' displacement costs are nonnegative and are left out. Their force costs
+are replaced by $(w/J)\|F_k\|^2$, where $w$ is the force weight and $J$ the number of fingers,
+since $\sum_j w \|f_{jk}\|^2 \ge (w/J) \|\sum_j f_{jk}\|^2$. So the cube graph's bound $L$ is at
+most the cost of every plan. As a check, the cube graph restricted to the cube sequence of the plan
+of Section~\ref{sec:graph} for the pivot with one finger gives $L = 63.22 \le U = 65.23$, and the
+bound of each of the 8 sequences below is below its $U$.
+
+\paragraph{Results.} With Mosek on 4 threads, 3 knot points per segment, and no other solve
+running (\path{SCRIPT_OUTPUTS/spatial_manipulation/plan_object_states_first/2026-12-02_13-38-09}
+and \path{2026-12-02_13-43-06}). $L$ is the cube graph's bound, ``graph'' its vertices and edges,
+``fingers'' the build and Mosek time of \texttt{plan} with the cube's states fixed, summed over
+the sequences, and $U$ the best rounded cost. The current graph is that of
+Section~\ref{sec:graph}, rerun at this commit for the pivot (run \texttt{2026-12-02\_13-38-21} of
+\texttt{plan\_with\_graph.py}).
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+  case & $L$ & Mosek & graph & fingers & total & $U$ & rounded \\
+  \hline
+  pivot, 1 finger, $T = 3$ & 63.22 & 0.17\,s & 5 / 8 & 7\,s & 12\,s & 65.23 & 3 of 3 \\
+  \quad current graph & 63.70 & 0.6\,s & & & 11\,s & 65.23 & \\
+  corner, 2 fingers, $T = 6$ & 28.09 & 34\,s & 77 / 347 & 677\,s & 1524\,s & 30.03 & 5 of 5 \\
+  \quad current graph & \multicolumn{7}{l}{did not finish in over 6 hours}
+\end{tabular}
+\end{center}
+
+On the pivot with $T = 3$, the cube graph has 5 vertices, and both methods take about 11\,s and find
+the same plan. On the rotation about a corner with two fingers, the best plan costs $U = 30.03$, a
+gap of 6.5\,\% to $L = 28.09$, against $U = 48.68$ for the hand-picked sequence of
+Section~\ref{sec:corner}. Its cube sequence is flat, pivot, then 4 segments resting on a corner,
+and every one of the 5 sequences rounded. Of the 1{,}524\,s, the cube graph's build and solve
+took 98\,s, ranking the neighbours of the first sequence 649\,s, and the 5 runs of \texttt{plan}
+777\,s. The run's peak memory was 9.5\,GB. With the cube's states fixed, \texttt{plan}'s bound
+was 1.3 above the cube graph's on each sequence, so the mixing of wrenches of opposite faces
+into a pure torque did not change the ranking much here. We did not check its share of that gap.
+
+\paragraph{Limitations.} The set of wrenches is per knot point, so it does not see that a finger's
+contact point is fixed within a segment, or the finger-table constraint. Ranking the neighbours
+solves the cube graph once per neighbour, which took 43\,\% of the corner run. A plan two segments
+away from the first sequence is tried only if sampled from the flows.
+
 \end{document}

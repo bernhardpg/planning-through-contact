@@ -73,11 +73,13 @@ from planning_through_contact.planning.planar.time_expanded_graph import (
     add_pair,
     add_sum_equalities,
     add_time_expanded_graph_relaxation,
+    follow_largest_flow,
     holds_values,
     incoming_copies,
     incoming_copies_by_state,
     is_infeasible,
     paths_from_pair_weights,
+    sample_path,
     value_fixed_by_linear_equalities,
     vertices_on_paths,
     vertices_with_pairs,
@@ -235,6 +237,7 @@ def plan(
     couple_contact_faces: bool,
     num_sampled_paths: int,
     num_mosek_threads: int,
+    object_state_sequence: list[ObjectState] | None = None,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the pairs' weights, and rounds each.
 
@@ -247,6 +250,10 @@ def plan(
     of a box state and the contact face of every finger, as _contact_face_programs_by_segment
     builds them, coupled as _add_contact_face_coupling does. The tuples then carry the box's costs
     and the force costs of the fingers in contact, and the pairs only the costs of free fingers.
+
+    If object_state_sequence is given, the box's graph has only the vertex of that state in each
+    segment, so the graphs choose only the fingers' states. It raises NoPathThroughGraphsError when
+    no path of the box's graph then has a pair with a path through every finger's graph.
     """
     if couple_contact_faces and problem.num_fingers < 2:
         raise ValueError(
@@ -265,6 +272,7 @@ def plan(
         include_corner_states,
         couple_contact_faces,
         num_mosek_threads,
+        object_state_sequence,
     )
     if problem.num_fingers > 1:
         _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
@@ -327,6 +335,530 @@ def _follows_object_state(
     return previous_object_state in (None, next_o)
 
 
+class NoPathThroughGraphsError(ValueError):
+    """Raised when no path through the box's graph has a pair with a path through every finger's
+    graph, so no plan follows the graphs."""
+
+
+class ObjectGraphResult(NamedTuple):
+    """The outcome of the relaxation of the graph over the box's states only, with MOSEK's own
+    verdict and time, and the box's sequences of states picked from its flows.
+
+    relaxed_cost is a lower bound on the cost of every plan of plan, as plan_object_states argues.
+    num_vertices and num_edges count the box graph's vertices and edges, and num_sets the sets of
+    _add_object_sets. The first sequence of object_state_sequences follows the largest flow.
+    sequence_costs holds, per sequence, the relaxation's cost with the box's states fixed to it, and
+    sequence_wall_time the wall time to pick the sequences and solve those relaxations.
+    """
+
+    relaxed_cost: float
+    relaxed_success: bool
+    relaxed_mosek_time: float
+    graph_build_wall_time: float
+    num_vertices: int
+    num_edges: int
+    num_sets: int
+    object_state_sequences: list[list[ObjectState]]
+    sequence_costs: list[float]
+    sequence_wall_time: float
+
+
+class ObjectStatesThenFingersResult(NamedTuple):
+    """The relaxation of the graph over the box's states, and plan's outcome with the box's states
+    fixed to each of its sequences, in the order of object_graph.object_state_sequences, or None when
+    no sequence of finger states fits that sequence of box states."""
+
+    object_graph: ObjectGraphResult
+    finger_plans: list[PlanResult | None]
+
+
+def plan_object_states_then_fingers(
+    problem: SpatialManipulationProblem,
+    num_segments: int,
+    n: int,
+    initial_pose: npt.NDArray[np.float64],
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    include_corner_states: bool,
+    num_object_state_sequences: int,
+    num_sampled_paths: int,
+    num_mosek_threads: int,
+) -> ObjectStatesThenFingersResult:
+    """Picks up to num_object_state_sequences sequences of the box's states with
+    plan_object_states, then runs plan with the box's states fixed to each of them, with the contact
+    face sets when there are several fingers, and num_sampled_paths sampled sequences."""
+    object_graph = plan_object_states(
+        problem,
+        num_segments,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        include_corner_states,
+        num_object_state_sequences,
+        num_mosek_threads,
+    )
+
+    def plan_fingers(sequence: list[ObjectState]) -> PlanResult | None:
+        try:
+            return plan(
+                problem,
+                num_segments,
+                n,
+                initial_pose,
+                initial_finger_positions,
+                target_pose,
+                include_corner_states,
+                couple_contact_faces=problem.num_fingers > 1,
+                num_sampled_paths=num_sampled_paths,
+                num_mosek_threads=num_mosek_threads,
+                object_state_sequence=sequence,
+            )
+        except NoPathThroughGraphsError:
+            return None
+
+    finger_plans = [plan_fingers(sequence) for sequence in object_graph.object_state_sequences]
+    return ObjectStatesThenFingersResult(object_graph, finger_plans)
+
+
+def plan_object_states(
+    problem: SpatialManipulationProblem,
+    num_segments: int,
+    n: int,
+    initial_pose: npt.NDArray[np.float64],
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    include_corner_states: bool,
+    num_sequences: int,
+    num_mosek_threads: int,
+    object_state_sequence: list[ObjectState] | None = None,
+) -> ObjectGraphResult:
+    """Solves the relaxation of the box's graph alone, in which the fingers are replaced by their
+    summed force F and torque τ, and picks sequences of the box's states from its flows.
+
+    The box's graph is that of plan: its vertex sets are the boxes of the bounds. Each segment has a
+    set per edge into it, as plan has a pair per edge and finger state, from
+    _object_set_programs_by_segment: the box's program with (F, τ) in the set of
+    _wrench_sets_by_segment at every knot point, coupled to the edges as _add_object_sets states.
+    If object_state_sequence is given, the graph has only the vertex of that state in each segment.
+
+    It returns up to num_sequences sequences: the one of largest flow, then those of
+    _object_state_sequences, sampled from the flows, then the sequences one segment apart from the
+    first that follow the graph's edges, in increasing order of the relaxation's cost with the
+    box's states fixed to each.
+
+    Argument for the bound. Take a plan of plan. Its box states form a path of the box's graph. In
+    each segment s, each finger j is free or touches a face of a contact state of its graph's
+    segment s, and no finger touches the face that the box is flat on, so (F, τ) is in the set of
+    _wrench_sets_by_segment for the box's state, and the plan's box point is feasible for the set
+    of its edge. The lift of the plan, with weight 1 on these sets and 0 on the others, is then
+    feasible for the relaxation. Its cost is the box's cost of the plan plus Σₖ (w / J) ‖Fₖ‖²,
+    where w is the force weight and J the number of fingers, and Σⱼ w ‖fⱼₖ‖² ≥ (w / J) ‖Σⱼ fⱼₖ‖²
+    by the Cauchy–Schwarz inequality. The fingers' displacement costs are nonnegative. So the
+    relaxed cost is at most the plan's cost.
+    """
+    graph_start = time.time()
+    prog = MathematicalProgram()
+    object_states = all_object_states(include_corner_states)
+    object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
+    object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
+
+    def object_vertices_on_paths(is_vertex: Callable[[int, ObjectState], bool]) -> list[list]:
+        return vertices_on_paths(
+            object_states,
+            num_segments,
+            lambda state: object_next_states(state, object_states),
+            object_initial_states,
+            object_final_states,
+            lambda segment, state: is_vertex(segment, state)
+            and (object_state_sequence is None or state == object_state_sequence[segment]),
+        )
+
+    set_programs = _object_set_programs_by_segment(
+        problem,
+        object_vertices_on_paths(lambda segment, state: True),
+        object_states,
+        num_segments,
+        n,
+        _wrench_sets_by_segment(problem, num_segments, n, initial_finger_positions),
+        initial_pose,
+        target_pose,
+        num_mosek_threads,
+    )
+    object_vertices = object_vertices_on_paths(lambda segment, state: (None, state) in set_programs[segment])
+    object_edges = add_time_expanded_graph_relaxation(
+        prog,
+        object_states,
+        num_segments,
+        {state: _object_segment_bounds_program(problem, state, n) for state in object_states},
+        lambda state: object_next_states(state, object_states),
+        object_initial_states,
+        object_final_states,
+        lambda segment, state: state in object_vertices[segment],
+        lambda variables: (variables.poses[0], variables.poses[-1]),
+        initial_values=initial_pose,
+        final_values=target_pose,
+    )
+    num_sets = sum(
+        len(_add_object_sets(prog, segment, object_edges, set_programs[segment])) for segment in range(num_segments)
+    )
+    build_wall_time = time.time() - graph_start
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    # As in plan, MOSEK's presolve eliminator can break linear equalities.
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
+    result = MosekSolver().Solve(prog, solver_options=options)
+    sequence_start = time.time()
+    sequences: list[list[ObjectState]] = []
+    sequence_costs: list[float] = []
+    if result.is_success():
+        sequences = _object_state_sequences(object_edges, result, num_sequences - 1)
+        sequence_costs = [
+            _cost_with_object_states_fixed(prog, options, object_edges, sequence) for sequence in sequences
+        ]
+        neighbors = [
+            sequence
+            for sequence in _object_sequences_one_segment_apart(object_edges, sequences[0])
+            if sequence not in sequences
+        ]
+        neighbor_costs = [
+            _cost_with_object_states_fixed(prog, options, object_edges, sequence) for sequence in neighbors
+        ]
+        for cost, sequence in sorted(zip(neighbor_costs, neighbors), key=lambda pair: pair[0]):
+            if len(sequences) >= num_sequences or not np.isfinite(cost):
+                break
+            sequences.append(sequence)
+            sequence_costs.append(cost)
+    return ObjectGraphResult(
+        relaxed_cost=result.get_optimal_cost(),
+        relaxed_success=result.is_success(),
+        relaxed_mosek_time=result.get_solver_details().optimizer_time,
+        graph_build_wall_time=build_wall_time,
+        num_vertices=len({(e.v.segment, e.v.state) for e in object_edges if e.v is not None}),
+        num_edges=len(object_edges),
+        num_sets=num_sets,
+        object_state_sequences=sequences,
+        sequence_costs=sequence_costs,
+        sequence_wall_time=time.time() - sequence_start,
+    )
+
+
+# A wrench set as one array of points per finger, with a point per row. The set is the sum over the
+# fingers of the convex hull of the finger's points and 0.
+_WrenchSet = tuple[npt.NDArray[np.float64], ...]
+
+
+def _wrench_sets_by_segment(
+    problem: SpatialManipulationProblem,
+    num_segments: int,
+    n: int,
+    initial_finger_positions: npt.NDArray[np.float64],
+) -> list[dict[tuple[int, ...], _WrenchSet]]:
+    """Returns, per segment s and for each face i the box can be flat on, keyed (i,), and for no
+    face, keyed (), a set that holds every summed force and torque, in B, that the fingers can apply
+    in segment s with no finger on face i.
+
+    Finger j can touch in segment s the faces of the contact states in its graph's segment s. The
+    set is the sum over the fingers of the convex hull of 0 and the points of _finger_wrench_points
+    over those faces without face i. It holds every summed wrench of the fingers, since the wrenches
+    of one finger on those faces lie in that hull, as _finger_wrench_points argues. A plan has no
+    finger on the face the box is flat on, since plan has no pair of these states.
+    """
+    states_of_finger = finger_states()
+
+    def contact_faces_by_segment(position: npt.NDArray[np.float64]) -> list[set[int]]:
+        vertices = vertices_on_paths(
+            states_of_finger,
+            num_segments,
+            finger_next_states,
+            _free_states_holding_position(problem, states_of_finger, n, position),
+            states_of_finger,
+            lambda segment, state: True,
+        )
+        return [{state.face_idx for state in segment if state.is_contact} for segment in vertices]
+
+    faces = [contact_faces_by_segment(position) for position in initial_finger_positions]
+
+    def wrench_set(segment: int, face_on_table: tuple[int, ...]) -> _WrenchSet:
+        return tuple(
+            _finger_wrench_points(problem, sorted(faces[j][segment] - set(face_on_table))) for j in range(len(faces))
+        )
+
+    return [
+        {key: wrench_set(segment, key) for key in [(), *[(i,) for i in range(NUM_FACES)]]}
+        for segment in range(num_segments)
+    ]
+
+
+def _finger_wrench_points(problem: SpatialManipulationProblem, faces: list[int]) -> npt.NDArray[np.float64]:
+    """Returns points whose convex hull with 0 holds every force f and torque τ, in B, that one
+    finger can apply in contact with one of the faces, and 0, with a point per row.
+
+    In contact with face i, the finger's contact point c = x − r nᵢ lies on the face, a rectangle
+    with corners c₀, …, c₃, and the finger applies f in the polytope Cᵢ of
+    _friction_pyramid_vertices, with τ = c × f. For a fixed f, τ is linear in c, so it lies in the
+    hull of cₘ × f over the corners. So the wrenches of face i lie in the convex hull of (g, cₘ × g)
+    over the vertices g of Cᵢ and the corners cₘ. The points are these over the faces.
+    """
+    points = [np.zeros((0, 6))]
+    for i in faces:
+        normal, offset, tangents = problem.face(i)
+        corners = [
+            offset * normal + a * (tangents[0] @ problem.half_extents) * tangents[0]
+            + b * (tangents[1] @ problem.half_extents) * tangents[1]
+            for a in (-1.0, 1.0)
+            for b in (-1.0, 1.0)
+        ]
+        for g in _friction_pyramid_vertices(problem, i):
+            points += [np.concatenate([g, np.cross(c, g)])[None, :] for c in corners]
+    return np.vstack(points)
+
+
+def _friction_pyramid_vertices(problem: SpatialManipulationProblem, face_idx: int) -> list[npt.NDArray[np.float64]]:
+    """Returns the vertices of the polytope of forces f of add_contact_force_constraints on face i
+    with |f_r| ≤ FORCE_COMPONENT_BOUND for each entry r.
+
+    They are the points where three of the polytope's boundary planes meet and every constraint
+    holds, with repeated points kept once.
+    """
+    normal, _, tangents = problem.face(face_idx)
+    mu = problem.finger_object_friction_coeff
+    # The constraints aᵀf ≤ β as pairs (a, β).
+    halfspaces = [(normal, 0.0)]
+    halfspaces += [(sign * tangent + mu * normal, 0.0) for tangent in tangents for sign in (1.0, -1.0)]
+    halfspaces += [(sign * np.eye(3)[r], FORCE_COMPONENT_BOUND) for r in range(3) for sign in (1.0, -1.0)]
+    vertices: list[npt.NDArray[np.float64]] = []
+    for planes in itertools.combinations(halfspaces, 3):
+        matrix = np.array([a for a, _ in planes])
+        if abs(np.linalg.det(matrix)) < 1e-12:
+            continue
+        f = np.linalg.solve(matrix, [beta for _, beta in planes])
+        is_feasible = all(a @ f <= beta + 1e-9 for a, beta in halfspaces)
+        if is_feasible and not any(np.allclose(f, v) for v in vertices):
+            vertices.append(f)
+    return vertices
+
+
+def _object_set_programs_by_segment(
+    problem: SpatialManipulationProblem,
+    object_vertices: list[list[ObjectState]],
+    object_states: list[ObjectState],
+    num_segments: int,
+    n: int,
+    wrench_sets_by_segment: list[dict[tuple[int, ...], _WrenchSet]],
+    initial_pose: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    num_mosek_threads: int,
+) -> list[dict[tuple[ObjectState | None, ObjectState], StateProgram]]:
+    """Returns, per segment s, the relaxed program of _object_set_nonconvex_program of each box
+    state o′ of object_vertices[s], keyed (None, o′), and of each edge o → o′ with o ≠ o′ and o in
+    object_vertices[s − 1], keyed (o, o′), whose set MOSEK does not report infeasible.
+
+    The wrench set of a program is that of the segment for the face o′ is flat on, or for no face.
+
+    - In the first segment, initial_pose fixes the pose at the first knot point.
+    - In the last segment, target_pose fixes the pose at the last knot point.
+    - When the linear equalities of every program (None, o′) of a segment fix the pose at the last
+      knot point to one value, the next segment's programs fix it at their first knot point to that
+      value. A program (o, o′) has the equalities of (None, o′) and more.
+
+    Programs with the same fixed values, states and wrench set are built once.
+    """
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    cache: dict[tuple, tuple[MathematicalProgram, ObjectSegmentVariables, StateProgram] | None] = {}
+    first_pose: npt.NDArray[np.float64] | None = initial_pose
+    by_segment = []
+    for segment in range(num_segments):
+        last_pose = target_pose if segment == num_segments - 1 else None
+        keys = [(None, state) for state in object_vertices[segment]]
+        if segment > 0:
+            keys += [
+                (o, next_o)
+                for o in object_vertices[segment - 1]
+                for next_o in object_next_states(o, object_states)
+                if next_o != o and next_o in object_vertices[segment]
+            ]
+        programs = {}
+        nonconvex = []
+        for previous_state, state in keys:
+            wrench_set = wrench_sets_by_segment[segment][state.faces if len(state.faces) == 1 else ()]
+            values_key = tuple(None if v is None else tuple(np.round(v, 9)) for v in (first_pose, last_pose))
+            wrench_key = tuple(tuple(np.round(points, 9).ravel()) for points in wrench_set)
+            key = (previous_state, state, wrench_key) + values_key
+            if key not in cache:
+                prog, variables = _object_set_nonconvex_program(
+                    problem, state, n, wrench_set, first_pose, last_pose, previous_state
+                )
+                relaxed = _relaxed_object_program(prog, variables, n)
+                cache[key] = None if is_infeasible(relaxed.convex_program, options) else (prog, variables, relaxed)
+            if cache[key] is not None:
+                prog, variables, relaxed = cache[key]
+                programs[(previous_state, state)] = relaxed
+                if previous_state is None:
+                    nonconvex.append((prog, variables.poses[-1]))
+        by_segment.append(programs)
+        first_pose = _value_fixed_in_all(nonconvex)
+    return by_segment
+
+
+def _object_set_nonconvex_program(
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    n: int,
+    wrench_set: _WrenchSet,
+    first_pose: npt.NDArray[np.float64] | None,
+    last_pose: npt.NDArray[np.float64] | None,
+    previous_state: ObjectState | None,
+) -> tuple[MathematicalProgram, ObjectSegmentVariables]:
+    """Returns the box's program of the state over a segment, _object_segment_program, with, at
+    each knot point k = 0, …, n − 2,
+
+    - (Fₖ, τₖ) = Σⱼ Pⱼᵀ λⱼₖ with λⱼₖ ≥ 0 and Σ λⱼₖ ≤ 1, for the points Pⱼ of finger j in
+      wrench_set, so that (Fₖ, τₖ) is in the set, or Fₖ = 0 and τₖ = 0 if no finger has points,
+    - the cost (w / J) ‖Fₖ‖², where w is the force weight and J the number of fingers,
+
+    and its variables. If given, first_pose fixes the pose at the first knot point and last_pose at
+    the last, and the pose at the first knot point also meets the constraints of
+    add_object_pose_constraints for previous_state.
+    """
+    prog, obj = _object_segment_program(problem, state, n)
+    for k in range(n - 1):
+        wrench = np.concatenate([obj.finger_forces[k], obj.finger_torques[k]])
+        combination = np.zeros(6, dtype=object)
+        for j, points in enumerate(wrench_set):
+            if len(points) == 0:
+                continue
+            weights = prog.NewContinuousVariables(len(points), f"lambda_{j}_{k}")
+            prog.AddBoundingBoxConstraint(0, 1, weights)
+            prog.AddLinearConstraint(np.ones((1, len(points))), [-np.inf], [1.0], weights)
+            combination = combination + points.T @ weights
+        for row in wrench - combination:
+            prog.AddLinearEqualityConstraint(row == 0)
+        F = obj.finger_forces[k]
+        prog.AddQuadraticCost(problem.force_weight / problem.num_fingers * (F @ F), is_convex=True)
+    if first_pose is not None:
+        prog.AddLinearEqualityConstraint(obj.poses[0], first_pose)
+    if last_pose is not None:
+        prog.AddLinearEqualityConstraint(obj.poses[-1], last_pose)
+    if previous_state is not None:
+        add_object_pose_constraints(prog, problem, previous_state, obj.poses[0])
+    return prog, obj
+
+
+def _relaxed_object_program(prog: MathematicalProgram, variables: ObjectSegmentVariables, n: int) -> StateProgram:
+    """Returns the equality coordinates relaxation of the box's program, with one moment matrix per
+    pair of consecutive knot points, with its costs removed and returned."""
+    groups = [
+        Variables([e for e in _object_entries(variables, k) + _object_entries(variables, k + 1) if isinstance(e, Variable)])
+        for k in range(n - 1)
+    ]
+    relaxation = make_equality_coordinate_relaxation(prog, groups, "pivot")
+    costs = relaxation.GetAllCosts()
+    for cost in costs:
+        relaxation.RemoveCost(cost)
+    return StateProgram(variables, relaxation, costs)
+
+
+def _add_object_sets(
+    prog: MathematicalProgram,
+    segment: int,
+    object_edges: list[GraphEdge],
+    set_programs: dict[tuple[ObjectState | None, ObjectState], StateProgram],
+) -> list[VertexCopy]:
+    """Adds a weight and a point in the weight times the set, with its costs, for each set of the
+    segment: (None, o′) for the edges into the box's vertex (segment, o′) from o′ or the source, and
+    (o, o′) for the edge o → o′, o ≠ o′. The weight equals the flows of those edges, and the point's
+    entries their copies' scaled entries. An edge without a set has flow 0. Returns the sets'
+    copies."""
+    copies_by_edge_states: dict[tuple[ObjectState | None, ObjectState], list[VertexCopy]] = {}
+    for edge in object_edges:
+        if edge.v is None or edge.v.segment != segment:
+            continue
+        o = None if edge.u is None or edge.u.state == edge.v.state else edge.u.state
+        copies_by_edge_states.setdefault((o, edge.v.state), []).append(edge.v)
+    sets = []
+    for key, copies in copies_by_edge_states.items():
+        pairs = [add_pair(prog, segment, key, set_programs[key])] if key in set_programs else []
+        add_sum_equalities(prog, pairs, lambda pair: _object_entries(pair.variables), copies, _object_entries_of_copy)
+        sets += pairs
+    return sets
+
+
+def _object_entries_of_copy(copy: VertexCopy) -> list[object]:
+    return _object_entries(copy.variables)
+
+
+def _cost_with_object_states_fixed(
+    prog: MathematicalProgram,
+    options: SolverOptions,
+    object_edges: list[GraphEdge],
+    object_states: list[ObjectState],
+) -> float:
+    """Returns the cost of prog solved with the flow of every box edge off object_states fixed to 0,
+    or infinity if MOSEK does not succeed. prog is unchanged afterwards."""
+
+    def is_on_sequence(copy: VertexCopy | None) -> bool:
+        return copy is None or copy.state == object_states[copy.segment]
+
+    fixed_flows = [
+        prog.AddBoundingBoxConstraint(0, 0, edge.phi)
+        for edge in object_edges
+        if not (is_on_sequence(edge.u) and is_on_sequence(edge.v))
+    ]
+    result = MosekSolver().Solve(prog, solver_options=options)
+    for binding in fixed_flows:
+        prog.RemoveConstraint(binding)
+    return result.get_optimal_cost() if result.is_success() else np.inf
+
+
+def _object_sequences_one_segment_apart(
+    object_edges: list[GraphEdge], object_states: list[ObjectState]
+) -> list[list[ObjectState]]:
+    """Returns the sequences of box states that differ from object_states in exactly one segment
+    and follow the graph's edges from a source edge to a target edge."""
+    edges = {
+        (
+            None if edge.u is None else (edge.u.segment, edge.u.state),
+            None if edge.v is None else (edge.v.segment, edge.v.state),
+        )
+        for edge in object_edges
+    }
+
+    def follows_edges(sequence: list[ObjectState]) -> bool:
+        vertices = [None] + list(enumerate(sequence)) + [None]
+        return all((u, v) in edges for u, v in zip(vertices[:-1], vertices[1:]))
+
+    states_by_segment = [
+        list(dict.fromkeys(e.v.state for e in object_edges if e.v is not None and e.v.segment == segment))
+        for segment in range(len(object_states))
+    ]
+    sequences = [
+        object_states[:s] + [state] + object_states[s + 1 :]
+        for s in range(len(object_states))
+        for state in states_by_segment[s]
+        if state != object_states[s]
+    ]
+    return [sequence for sequence in sequences if follows_edges(sequence)]
+
+
+def _object_state_sequences(
+    object_edges: list[GraphEdge], result: MathematicalProgramResult, num_sampled_paths: int
+) -> list[list[ObjectState]]:
+    """Returns the sequence of box states of largest flow, and up to num_sampled_paths more from
+    sample_path, with the random seed 0, skipping repeated sequences. Sampling stops after
+    10 · num_sampled_paths walks."""
+    rng = np.random.default_rng(0)
+    sequences = [[copy.state for copy in follow_largest_flow(object_edges, result)]]
+    for _ in range(10 * num_sampled_paths):
+        if len(sequences) > num_sampled_paths:
+            break
+        sequence = [copy.state for copy in sample_path(object_edges, result, rng)]
+        if sequence not in sequences:
+            sequences.append(sequence)
+    return sequences
+
+
 def _add_graphs(
     prog: MathematicalProgram,
     problem: SpatialManipulationProblem,
@@ -338,6 +870,7 @@ def _add_graphs(
     include_corner_states: bool,
     couple_contact_faces: bool,
     num_mosek_threads: int,
+    object_state_sequence: list[ObjectState] | None,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
@@ -346,7 +879,8 @@ def _add_graphs(
 ]:
     """Adds the box's graph, each finger's graph, the pairs and, if couple_contact_faces, the sets
     of _add_contact_face_coupling to prog, and returns the box's edges, each finger's edges, each
-    finger's pairs per segment and the contact face sets per segment."""
+    finger's pairs per segment and the contact face sets per segment. If object_state_sequence is
+    given, the box's graph has only the vertex of that state in each segment."""
     object_states = all_object_states(include_corner_states)
     object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
     object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
@@ -363,7 +897,8 @@ def _add_graphs(
             lambda state: object_next_states(state, object_states),
             object_initial_states,
             object_final_states,
-            is_vertex,
+            lambda segment, state: is_vertex(segment, state)
+            and (object_state_sequence is None or state == object_state_sequence[segment]),
         )
 
     def finger_vertices_on_paths(j: int, is_vertex: Callable[[int, FingerState], bool]) -> list[list]:
@@ -405,6 +940,10 @@ def _add_graphs(
         finger_vertices_on_paths,
         [[segment_programs.programs for segment_programs in finger_programs] for finger_programs in pair_programs],
     )
+    if not all(object_vertices):
+        raise NoPathThroughGraphsError(
+            "No path through the box's graph has a pair with a path through every finger's graph."
+        )
     object_edges = add_time_expanded_graph_relaxation(
         prog,
         object_states,

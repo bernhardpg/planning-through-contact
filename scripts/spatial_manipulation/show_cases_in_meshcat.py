@@ -36,7 +36,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import neare
 SECONDS_PER_KNOT_POINT = 0.6
 FRAMES_PER_SECOND = 30
 # Length in metres of a force arrow for a force of 1 N.
-FORCE_ARROW_LENGTH_PER_NEWTON = 0.05
+FORCE_ARROW_LENGTH_PER_NEWTON = 0.15
 FORCE_ARROW_RADIUS = 0.002
 FORCE_DRAWING_TOLERANCE = 1e-6
 TABLE_HALF_WIDTH = 0.25
