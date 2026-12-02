@@ -20,7 +20,8 @@ object's front face, from its contact point along the force.
 A scene of spatial_manipulation_scene has a box with rounded edges. A finger force is an arrow
 along the force that ends on the finger's surface, at x − r f/‖f‖ for the finger center x, radius
 r and force f, so that it is not hidden inside the box. The table forces act at corners under
-the box and are not drawn.
+the box. With show_table_forces they are drawn as arrows from the corner along the force, which
+points into the box, so they show only where the box is translucent.
 
 The video shows each finger's path up to the current time as a thin translucent tube. The still
 shows the final frame, the full paths, and translucent copies of the object and fingers at
@@ -79,6 +80,8 @@ class RenderSettings:
     num_ghost_copies: int = 3
     ghost_alpha: float = 0.3
     show_forces_in_still: bool = False
+    # Whether a spatial scene draws its table forces. A planar scene always draws them.
+    show_table_forces: bool = False
     # Camera position about the scene's center: azimuth from −y towards +x, elevation above the
     # table, and distance as a multiple of the scene's width, its largest extent in x or y.
     camera_azimuth_deg: float = 28.0
@@ -87,6 +90,15 @@ class RenderSettings:
     camera_lens_mm: float = 50.0
     # How far below the center of the motion the camera aims, as a multiple of the table's height.
     camera_target_drop_over_table_height: float = 0.3
+    # Total change of the camera's azimuth over the video, swept with a cosine ease in and out
+    # from camera_azimuth_deg. The still uses the fixed camera at camera_azimuth_deg.
+    camera_azimuth_sweep_deg: float = 0.0
+    # The video fades the object from opaque to object_fade_alpha, starting at the fraction
+    # object_fade_start_fraction of the video and lasting object_fade_duration_s seconds. The
+    # still shows the object opaque. An alpha of 1 means no fade.
+    object_fade_alpha: float = 1.0
+    object_fade_start_fraction: float = 0.5
+    object_fade_duration_s: float = 1.0
     key_light_energy: float = 45.0
     key_light_size: float = 1.5
     key_light_azimuth_deg: float = -35.0
@@ -121,7 +133,7 @@ def main() -> None:
     # Aim below the motion, so that the table's legs are in the picture.
     center.z -= settings.camera_target_drop_over_table_height * settings.table_height
     _add_world_and_lights(settings, center)
-    _add_camera(settings, center, width)
+    camera = _add_camera(settings, center, width)
     _add_floor_table_and_wall(settings, scene)
     object_material = _make_material("object", settings.object_color, settings.roughness)
     finger_materials = [
@@ -145,7 +157,13 @@ def main() -> None:
     bpy.ops.wm.save_as_mainfile(filepath=str(output_dir / "scene.blend"))
 
     if not still_only:
+        _keyframe_camera_orbit(settings, scene, camera, center, width)
+        _keyframe_object_fade(settings, scene, object_material)
         _render_video(settings, scene, output_dir, paths, frame_range)
+        camera.animation_data_clear()
+        _place_camera(camera, center, width, settings.camera_azimuth_deg, settings)
+        object_material.node_tree.animation_data_clear()
+        object_material.node_tree.nodes["Principled BSDF"].inputs["Alpha"].default_value = 1.0
     _render_still(settings, scene, output_dir, body, fingers, paths, arrows)
 
 
@@ -210,18 +228,58 @@ def _add_world_and_lights(settings: RenderSettings, center: Vector) -> None:
     _point_at(light_object, center)
 
 
-def _add_camera(settings: RenderSettings, center: Vector, width: float) -> None:
+def _add_camera(settings: RenderSettings, center: Vector, width: float) -> bpy.types.Object:
     camera_data = bpy.data.cameras.new("camera")
     camera_data.lens = settings.camera_lens_mm
     camera_data.clip_start = 0.01
     camera = bpy.data.objects.new("camera", camera_data)
     bpy.context.scene.collection.objects.link(camera)
-    distance = settings.camera_distance_over_scene_width * width
-    camera.location = center + distance * _direction(
-        settings.camera_azimuth_deg, settings.camera_elevation_deg
-    )
-    _point_at(camera, center)
+    _place_camera(camera, center, width, settings.camera_azimuth_deg, settings)
     bpy.context.scene.camera = camera
+    return camera
+
+
+def _place_camera(
+    camera: bpy.types.Object,
+    center: Vector,
+    width: float,
+    azimuth_deg: float,
+    settings: RenderSettings,
+) -> None:
+    distance = settings.camera_distance_over_scene_width * width
+    camera.location = center + distance * _direction(azimuth_deg, settings.camera_elevation_deg)
+    _point_at(camera, center)
+
+
+def _keyframe_camera_orbit(
+    settings: RenderSettings, scene: dict, camera: bpy.types.Object, center: Vector, width: float
+) -> None:
+    """Keys the camera at every frame on a sweep of its azimuth by camera_azimuth_sweep_deg."""
+    if settings.camera_azimuth_sweep_deg == 0.0:
+        return
+    num_frames = len(scene["frames"])
+    for k in range(num_frames):
+        t = k / (num_frames - 1)
+        eased = (1 - math.cos(math.pi * t)) / 2
+        azimuth = settings.camera_azimuth_deg + settings.camera_azimuth_sweep_deg * eased
+        _place_camera(camera, center, width, azimuth, settings)
+        camera.keyframe_insert("location", frame=k)
+        camera.keyframe_insert("rotation_euler", frame=k)
+
+
+def _keyframe_object_fade(
+    settings: RenderSettings, scene: dict, material: bpy.types.Material
+) -> None:
+    """Keys the alpha of the object's material from 1 to object_fade_alpha."""
+    if settings.object_fade_alpha == 1.0:
+        return
+    num_frames = len(scene["frames"])
+    start = round(settings.object_fade_start_fraction * (num_frames - 1))
+    end = start + max(1, round(settings.object_fade_duration_s * scene["frames_per_second"]))
+    alpha = material.node_tree.nodes["Principled BSDF"].inputs["Alpha"]
+    for frame, value in ((start, 1.0), (end, settings.object_fade_alpha)):
+        alpha.default_value = value
+        alpha.keyframe_insert("default_value", frame=frame)
 
 
 def _direction(azimuth_deg: float, elevation_deg: float) -> Vector:
@@ -676,6 +734,8 @@ def _force_arrows(settings: RenderSettings, scene: dict, frame: dict) -> list[tu
             length = f.length * settings.force_arrow_length_per_newton
             direction = f.normalized() if f.length > 0.0 else Vector((0.0, 0.0, 1.0))
             arrows.append((Vector(center) - (r + length) * direction, f))
+        if settings.show_table_forces:
+            arrows += [(Vector(f["point"]), Vector(f["vector"])) for f in frame["table_forces"]]
         return arrows
     y_front = -settings.object_depth / 2 - 0.003
     forces = [*frame["finger_forces"], *frame["table_forces"], frame["edge_force"], *frame["wall_forces"]]
