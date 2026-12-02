@@ -1,9 +1,14 @@
+import dataclasses
+
 import numpy as np
 import numpy.typing as npt
 import pytest
-from pydrake.solvers import MathematicalProgram
+from pydrake.solvers import MathematicalProgram, Solve
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
+from planning_through_contact.planning.planar.multi_finger_pushing_time_expanded import (
+    FORCE_COMPONENT_BOUND,
+)
 from planning_through_contact.planning.planar.time_expanded_graph import holds_values
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectState,
@@ -13,11 +18,14 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     pose_values,
 )
 from planning_through_contact.planning.spatial.spatial_manipulation_time_expanded import (
+    _finger_wrench_points,
     _follows_object_state,
+    _wrench_sets_by_segment,
     all_object_states,
     finger_next_states,
     object_next_states,
     plan,
+    plan_object_states_then_fingers,
 )
 
 PROBLEM = SpatialManipulationProblem(
@@ -128,3 +136,66 @@ def test_plan_raises_on_contact_face_coupling_with_one_finger() -> None:
             num_sampled_paths=0,
             num_mosek_threads=1,
         )
+
+
+def test_plan_object_states_then_fingers_rounds_a_pivot_above_the_bound() -> None:
+    """On a 90° pivot about a bottom edge with one finger and 3 segments, the search rounds a plan.
+    The box graph's first relaxed cost is a lower bound on the cost of every plan, so it is at
+    most the best rounded cost."""
+    result = plan_object_states_then_fingers(
+        PROBLEM,
+        num_segments=3,
+        n=3,
+        initial_pose=pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3)),
+        initial_finger_positions=np.array([[0.0, 0.0, 0.15]]),
+        target_pose=_pivot_pose(np.pi / 2),
+        include_corner_states=False,
+        num_sampled_paths=0,
+        num_mosek_threads=1,
+        num_rounding_processes=1,
+        seconds_after_first_plan=0.0,
+        max_seconds=60.0,
+    )
+    assert result.best is not None
+    assert result.root.relaxed_success
+    assert result.root.relaxed_cost <= result.best_cost + 1e-6
+
+
+def _is_in_summed_hulls(points: list[npt.NDArray[np.float64]], wrench: npt.NDArray[np.float64]) -> bool:
+    """Returns whether wrench = Σⱼ Pⱼᵀ λⱼ for some λⱼ ≥ 0 with Σ λⱼ ≤ 1, for the points Pⱼ of
+    finger j, one per row."""
+    prog = MathematicalProgram()
+    weights = [prog.NewContinuousVariables(len(P)) for P in points]
+    for P, weight in zip(points, weights):
+        prog.AddBoundingBoxConstraint(0.0, 1.0, weight)
+        prog.AddLinearConstraint(np.sum(weight) <= 1.0)
+    prog.AddLinearEqualityConstraint(np.hstack([P.T for P in points]), wrench, np.concatenate(weights))
+    return Solve(prog).is_success()
+
+
+def test_summed_finger_wrench_sets_hold_every_finger_wrench() -> None:
+    """In the first segment both fingers start far from the cube and are free, so the summed
+    wrench set is {0}. Two fingers on faces other than the bottom face 5, at points at least the
+    margin from the face's edges, with forces in their friction pyramids and every entry at most
+    FORCE_COMPONENT_BOUND in absolute value, apply a summed wrench in the sum of the fingers'
+    hulls of 0 and _finger_wrench_points. A force of 5 FORCE_COMPONENT_BOUND along x is not in it,
+    which shows that the membership check can fail."""
+    problem = dataclasses.replace(PROBLEM, num_fingers=2, contact_margin_from_face_ends=0.015)
+    wrench_sets = _wrench_sets_by_segment(problem, 3, 3, np.array([[0.0, 0.0, 0.3], [0.3, 0.0, 0.05]]))
+    assert all(len(points) == 0 for points in wrench_sets[0][(5,)])
+    faces = [0, 1, 2, 3, 4]
+    points = [_finger_wrench_points(problem, faces)] * 2
+    rng = np.random.default_rng(0)
+    for _ in range(100):
+        wrench = np.zeros(6)
+        for _ in range(2):
+            normal, offset, tangents = problem.face(int(rng.choice(faces)))
+            half_widths = [t @ problem.half_extents - problem.contact_margin_from_face_ends for t in tangents]
+            c = offset * normal + sum((2 * rng.random() - 1) * h * t for h, t in zip(half_widths, tangents))
+            normal_force = rng.random() * FORCE_COMPONENT_BOUND / 2
+            mu = problem.finger_object_friction_coeff
+            f = -normal_force * normal + sum((2 * rng.random() - 1) * mu * normal_force * t for t in tangents)
+            f *= min(1.0, FORCE_COMPONENT_BOUND / np.max(np.abs(f)))
+            wrench += np.concatenate([f, np.cross(c, f)])
+        assert _is_in_summed_hulls(points, wrench)
+    assert not _is_in_summed_hulls(points, np.array([5 * FORCE_COMPONENT_BOUND, 0.0, 0.0, 0.0, 0.0, 0.0]))

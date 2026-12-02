@@ -162,17 +162,15 @@ def main() -> None:
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}", flush=True)
-    sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout
-    patch = subprocess.run(["git", "diff", "HEAD"], capture_output=True, text=True, check=True).stdout
-    settings = {
-        "commit": sha.strip(),
-        "problem": {key: getattr(value, "tolist", lambda: value)() for key, value in vars(problem).items()},
-        "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
-        "num_mosek_threads": NUM_MOSEK_THREADS,
-        "num_sampled_paths": NUM_SAMPLED_PATHS,
-    }
-    (output_dir / "run_details.json").write_text(json.dumps(settings, indent=1))
-    (output_dir / "uncommitted.patch").write_text(patch)
+    write_run_details(
+        output_dir,
+        problem,
+        {
+            "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
+            "num_mosek_threads": NUM_MOSEK_THREADS,
+            "num_sampled_paths": NUM_SAMPLED_PATHS,
+        },
+    )
     results, drawn = [], []
     for case in cases:
         result, page_case = _plan_case(problem, case)
@@ -194,6 +192,19 @@ def main() -> None:
     print(f"Wrote {output_dir / 'run.json'}")
 
 
+def write_run_details(output_dir: Path, problem: SpatialManipulationProblem, settings: dict) -> None:
+    """Writes run_details.json with the commit SHA, the problem and settings, and
+    uncommitted.patch with the uncommitted changes, into output_dir."""
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout
+    patch = subprocess.run(["git", "diff", "HEAD"], capture_output=True, text=True, check=True).stdout
+    details = {
+        "commit": sha.strip(),
+        "problem": {key: getattr(value, "tolist", lambda: value)() for key, value in vars(problem).items()},
+    } | settings
+    (output_dir / "run_details.json").write_text(json.dumps(details, indent=1))
+    (output_dir / "uncommitted.patch").write_text(patch)
+
+
 def _plan_case(problem: SpatialManipulationProblem, case: GraphCase) -> tuple[dict, dict]:
     """Plans one case with the graph and with its hand-picked sequence, and returns the numbers and
     the best candidate's trajectories in the format of solve_cases.py."""
@@ -211,6 +222,9 @@ def _plan_case(problem: SpatialManipulationProblem, case: GraphCase) -> tuple[di
         problem.num_fingers > 1,
         NUM_SAMPLED_PATHS,
         NUM_MOSEK_THREADS,
+        object_state_sequence=None,
+        program_cache=None,
+        rounding_executor=None,
     )
     total_wall_time = time.time() - start
     print(

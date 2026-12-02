@@ -56,7 +56,7 @@ Forces act at the first n − 1 knot points of a segment.
 import itertools
 import time
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Iterable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -94,6 +94,10 @@ class SpatialManipulationProblem:
     weights multiply the squared terms of the cost between consecutive knot points: the box's
     displacement, ½‖ΔR‖²_F (which is ‖Δ(cos θ, sin θ)‖² for a rotation about one axis), each
     finger's displacement in B, and the finger and table forces.
+
+    A finger's contact point stays at least contact_margin_from_face_ends from every edge of its
+    face. Set to finger_radius, it keeps the whole finger within the face's edges. Unless
+    allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
     """
 
     half_extents: npt.NDArray[np.float64]
@@ -109,6 +113,14 @@ class SpatialManipulationProblem:
     finger_displacement_weight: float
     force_weight: float
     table_force_weight: float
+    contact_margin_from_face_ends: float = 0.0
+    allow_fingers_on_same_face: bool = False
+
+    def allows_contact_faces(self, contact_faces: Iterable[int | None]) -> bool:
+        """Returns whether the fingers may touch contact_faces at the same time, where None marks
+        a free finger. Unless allow_fingers_on_same_face, no two fingers touch the same face."""
+        faces = [face for face in contact_faces if face is not None]
+        return self.allow_fingers_on_same_face or len(faces) == len(set(faces))
 
     @property
     def corners(self) -> npt.NDArray[np.float64]:
@@ -431,7 +443,18 @@ def _build_state_sequence_program(
     list[npt.NDArray[np.object_]],
 ]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
-    ordered as knot_point_values, one per segment and knot point."""
+    ordered as knot_point_values, one per segment and knot point.
+
+    Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
+    as SpatialManipulationProblem.allows_contact_faces says.
+    """
+    for segment, fingers in enumerate(finger_states):
+        if not problem.allows_contact_faces(contact_faces(fingers)):
+            raise ValueError(
+                f"Two fingers are in contact with the same face in segment {segment}: "
+                f"{[state.name() for state in fingers]}. Set allow_fingers_on_same_face=True "
+                "in the problem to allow it."
+            )
     prog = MathematicalProgram()
     segments = [
         _add_segment(prog, problem, object_state, fingers, n)
@@ -503,15 +526,20 @@ def _add_segment(
     return obj, xs, fs
 
 
+def contact_faces(finger_states: tuple[FingerState, ...]) -> tuple[int | None, ...]:
+    """Returns, per finger, the face it is in contact with, or None when it is free."""
+    return tuple(state.face_idx if state.is_contact else None for state in finger_states)
+
+
 def add_contact_position_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, x: npt.NDArray[np.object_], face_idx: int
 ) -> None:
-    """Adds nᵢᵀx = dᵢ + r and |tᵀx| ≤ h_t for both tangents t of face i, with h_t the half extent
-    along t."""
+    """Adds nᵢᵀx = dᵢ + r and |tᵀx| ≤ h_t − m for both tangents t of face i, with h_t the half
+    extent along t and m the problem's contact_margin_from_face_ends."""
     normal, offset, tangents = problem.face(face_idx)
     prog.AddLinearEqualityConstraint(normal @ x, offset + problem.finger_radius)
     for tangent in tangents:
-        half_extent = tangent @ problem.half_extents
+        half_extent = tangent @ problem.half_extents - problem.contact_margin_from_face_ends
         prog.AddLinearConstraint(tangent @ x, -half_extent, half_extent)
 
 

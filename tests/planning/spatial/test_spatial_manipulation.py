@@ -1,6 +1,8 @@
+import dataclasses
+
 import numpy as np
 import pytest
-from pydrake.solvers import MathematicalProgram
+from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
 from pydrake.symbolic import Variable
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -8,6 +10,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectState,
     SpatialManipulationProblem,
+    add_contact_position_constraints,
     add_object_segment_variables,
     add_rotation_constraints,
     distance_to_rotation,
@@ -89,6 +92,38 @@ def test_finger_beyond_table_edge_raises() -> None:
             pose,
             [],
         )
+
+
+def test_two_fingers_on_one_face_raise() -> None:
+    """Unless allow_fingers_on_same_face, the restriction rejects two fingers on the same face."""
+    pose = pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3))
+    with pytest.raises(ValueError, match="same face"):
+        solve_state_sequence_with_snopt(
+            dataclasses.replace(PROBLEM, num_fingers=2),
+            [ObjectState((5,))],
+            [(FingerState(4, True), FingerState(4, True))],
+            3,
+            pose,
+            np.array([[0.0, 0.0, 0.15], [0.0, 0.0, 0.15]]),
+            pose,
+            [],
+        )
+    assert dataclasses.replace(PROBLEM, allow_fingers_on_same_face=True).allows_contact_faces([4, 4])
+    assert PROBLEM.allows_contact_faces([4, None, 0])
+
+
+@pytest.mark.parametrize("tangent_position, is_feasible", [(0.035, True), (0.036, False)])
+def test_contact_point_stays_a_margin_from_the_face_edges(tangent_position: float, is_feasible: bool) -> None:
+    """With a margin of 0.015 on a face of half extent 0.05, the contact point reaches 0.035 along a
+    tangent and no further."""
+    problem = dataclasses.replace(PROBLEM, contact_margin_from_face_ends=0.015)
+    prog = MathematicalProgram()
+    x = prog.NewContinuousVariables(3, "x")
+    add_contact_position_constraints(prog, problem, x, 0)
+    prog.AddBoundingBoxConstraint(tangent_position, tangent_position, x[1])
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
+    assert MosekSolver().Solve(prog, solver_options=options).is_success() == is_feasible
 
 
 def test_pivot_relaxation_bounds_snopt_cost() -> None:
