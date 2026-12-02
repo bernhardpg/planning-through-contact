@@ -2,8 +2,8 @@
 
 The graph has the object's states of all_object_states, with sliding if ALLOW_SLIDING, and the
 fingers' states, also past the table's edge when the table has one, over as many segments as the
-case's hand-picked sequence. Each case is planned with the settings of PAIRWISE_COUPLING_SETTINGS
-for the set per pair of states. With pairs and several fingers, each segment also has a set per
+case's hand-picked sequence, or T segments for an argument case=T. Each case is planned with the
+settings of PAIRWISE_COUPLING_SETTINGS for the set per pair of states. With pairs and several fingers, each segment also has a set per
 combination of an object state and every finger's contact face. Rounding tries the sequence of
 largest weight and up to NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best.
 The script prints the graph's bound and every tried sequence, saves a GIF of the best rounded
@@ -11,7 +11,7 @@ plan, and writes run.json, with one entry per case and pairs setting.
 
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
-        scripts/vertical_plane_manipulation/plan_cases_with_graph.py [case ...]
+        scripts/vertical_plane_manipulation/plan_cases_with_graph.py [case[=T] ...]
 """
 
 import json
@@ -48,22 +48,22 @@ ALLOW_SLIDING = True
 PAIRWISE_COUPLING_SETTINGS = [True]
 NUM_SAMPLED_PATHS = 10
 NUM_KNOT_POINTS_PER_SEGMENT = 3
-NUM_MOSEK_THREADS = 4
+NUM_MOSEK_THREADS = 2
 OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/vertical_plane_manipulation_graph")
 SETTING = "graph"
 
 
 def main() -> None:
-    names = sys.argv[1:] or CASES_IN_GRAPH
-    cases = [case for case in all_cases() if case.name in names]
-    if len(cases) != len(names):
-        raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
+    known = {case.name: case for case in all_cases()}
+    cases = [
+        _case_and_num_segments(known, argument) for argument in sys.argv[1:] or CASES_IN_GRAPH
+    ]
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
     entries = [
-        _plan_and_save(case, pairwise_coupling, output_dir)
-        for case in cases
+        _plan_and_save(case, num_segments, pairwise_coupling, output_dir)
+        for case, num_segments in cases
         for pairwise_coupling in PAIRWISE_COUPLING_SETTINGS
     ]
     run = {
@@ -76,13 +76,25 @@ def main() -> None:
     print(f"Wrote {output_dir / 'run.json'}")
 
 
-def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dict:
+def _case_and_num_segments(known: dict[str, Case], argument: str) -> tuple[Case, int]:
+    """Returns the case named by an argument "case" or "case=T", and the number of segments of
+    its graph: T if given, otherwise the length of the case's hand-picked sequence."""
+    name, _, num_segments = argument.partition("=")
+    if name not in known:
+        raise ValueError(f"Unknown case {name}. Known cases: {list(known)}.")
+    case = known[name]
+    return case, int(num_segments) if num_segments else len(case.object_states)
+
+
+def _plan_and_save(
+    case: Case, num_segments: int, pairwise_coupling: bool, output_dir: Path
+) -> dict:
     """Plans the case, prints and saves the outcome, and returns its run.json entry."""
     n = NUM_KNOT_POINTS_PER_SEGMENT
     contact_face_sets = pairwise_coupling and case.problem.num_fingers >= 2
     result = plan(
         case.problem,
-        len(case.object_states),
+        num_segments,
         n,
         case.initial_pose,
         case.initial_finger_positions,
@@ -117,7 +129,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
         f"{len(succeeded)} of {len(result.candidates)} sequences rounded",
         flush=True,
     )
-    name = f"{case.name}_{pairs.replace(' ', '_')}"
+    name = f"{case.name}_{num_segments}_segments_{pairs.replace(' ', '_')}"
     restriction_knot_points = drop_repeated_knot_points(best.restriction.knot_points, n)
     rounded_knot_points = drop_repeated_knot_points(best.rounded.knot_points, n)
     is_restriction_infeasible = best.restriction.cost == np.inf
