@@ -103,7 +103,7 @@ def test_lifted_box_needs_a_finger_in_contact() -> None:
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
 
     def is_contact_face_set_infeasible(contact_faces: tuple[int | None, ...]) -> bool:
-        program = _contact_face_program(problem, lifted, contact_faces, 3, None, None)
+        program = _contact_face_program(problem, lifted, contact_faces, 3, None, None, False)
         return is_infeasible(program.convex_program, options)
 
     assert is_contact_face_set_infeasible((None, None))
@@ -127,6 +127,28 @@ def test_contact_face_sets_without_pairs_raises() -> None:
             contact_face_sets=True,
             num_sampled_paths=0,
             num_mosek_threads=1,
+            tie_second_moments_across_segments=False,
+        )
+
+
+def test_tying_second_moments_without_pairs_raises() -> None:
+    """plan raises for tie_second_moments_across_segments without pairwise_coupling, since the
+    second moments are tied through the pairs."""
+    with pytest.raises(ValueError, match="tie_second_moments_across_segments needs pairwise"):
+        plan(
+            _box(),
+            2,
+            3,
+            PlanarPose(0.0, 0.05, 0.0),
+            np.array([[-0.2, 0.0]]),
+            PlanarPose(0.0, 0.05, 0.0),
+            allow_sliding=False,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=False,
+            contact_face_sets=False,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+            tie_second_moments_across_segments=True,
         )
 
 
@@ -149,8 +171,38 @@ def test_contact_face_sets_keep_a_lower_bound_at_least_as_high() -> None:
             contact_face_sets=contact_face_sets,
             num_sampled_paths=0,
             num_mosek_threads=1,
+            tie_second_moments_across_segments=True,
         )
         assert result.relaxed_success
         return result.relaxed_cost
 
     assert relaxed_cost(True) >= relaxed_cost(False) - 1e-6
+
+
+def test_tying_second_moments_keeps_the_bound_between_the_untied_bound_and_a_rounded_plan() -> None:
+    """Tying the second moments across segments adds only constraints that every plan meets. On a
+    one-finger box that moves 5 cm to the right in two segments, the relaxation's optimal cost with
+    the tie is at least the one without it and at most the cost of the best rounded plan."""
+
+    def solve(tie: bool):
+        return plan(
+            _box(),
+            2,
+            3,
+            PlanarPose(0.0, 0.05, 0.0),
+            np.array([[-0.2, 0.0]]),
+            PlanarPose(0.05, 0.05, 0.0),
+            allow_sliding=True,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=True,
+            contact_face_sets=False,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+            tie_second_moments_across_segments=tie,
+        )
+
+    tied, untied = solve(True), solve(False)
+    assert tied.relaxed_success and untied.relaxed_success
+    assert tied.relaxed_cost >= untied.relaxed_cost - 1e-6
+    assert tied.best.rounded.success
+    assert tied.relaxed_cost <= tied.best.rounded.cost + 1e-5

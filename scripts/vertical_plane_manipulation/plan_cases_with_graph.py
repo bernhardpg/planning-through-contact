@@ -11,11 +11,15 @@ GIF of the best rounded plan, and writes run.json, with one entry per case and p
 
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
-        scripts/vertical_plane_manipulation/plan_cases_with_graph.py [case ...]
+        scripts/vertical_plane_manipulation/plan_cases_with_graph.py [--no-tie-second-moments] \
+        [case ...]
+
+Pairs tie the second moments across segments, as plan's tie_second_moments_across_segments, unless
+--no-tie-second-moments is given.
 """
 
+import argparse
 import json
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -54,7 +58,16 @@ SETTING = "graph"
 
 
 def main() -> None:
-    names = sys.argv[1:] or CASES_IN_GRAPH
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("cases", nargs="*", help=f"Cases to plan. Default: {CASES_IN_GRAPH}.")
+    parser.add_argument(
+        "--no-tie-second-moments",
+        action="store_true",
+        help="Plan with tie_second_moments_across_segments=False.",
+    )
+    arguments = parser.parse_args()
+    tie_second_moments = not arguments.no_tie_second_moments
+    names = arguments.cases or CASES_IN_GRAPH
     cases = [case for case in all_cases() if case.name in names]
     if len(cases) != len(names):
         raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
@@ -62,13 +75,14 @@ def main() -> None:
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
     entries = [
-        _plan_and_save(case, pairwise_coupling, output_dir)
+        _plan_and_save(case, pairwise_coupling, tie_second_moments, output_dir)
         for case in cases
         for pairwise_coupling in PAIRWISE_COUPLING_SETTINGS
     ]
     run = {
         "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
         "num_mosek_threads": NUM_MOSEK_THREADS,
+        "tie_second_moments_across_segments": tie_second_moments,
         "settings": [SETTING],
         "cases": entries,
     }
@@ -76,7 +90,9 @@ def main() -> None:
     print(f"Wrote {output_dir / 'run.json'}")
 
 
-def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dict:
+def _plan_and_save(
+    case: Case, pairwise_coupling: bool, tie_second_moments: bool, output_dir: Path
+) -> dict:
     """Plans the case, prints and saves the outcome, and returns its run.json entry."""
     n = NUM_KNOT_POINTS_PER_SEGMENT
     contact_face_sets = pairwise_coupling and case.problem.num_fingers >= 2
@@ -93,6 +109,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
         contact_face_sets=contact_face_sets,
         num_sampled_paths=NUM_SAMPLED_PATHS,
         num_mosek_threads=NUM_MOSEK_THREADS,
+        tie_second_moments_across_segments=tie_second_moments and pairwise_coupling,
     )
     pairs = "with pairs" if pairwise_coupling else "without pairs"
     print(

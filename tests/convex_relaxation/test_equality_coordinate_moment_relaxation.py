@@ -7,6 +7,7 @@ from pydrake.symbolic import Variables
 from planning_through_contact.convex_relaxation import equality_coordinate_moment_relaxation
 from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
     make_relaxation,
+    make_relaxation_and_second_moments,
 )
 
 
@@ -175,3 +176,22 @@ def test_inconsistent_linear_equalities_give_an_infeasible_relaxation():
     relaxation = make_relaxation(prog, groups, "pivot")
     result = MosekSolver().Solve(relaxation)
     assert result.get_solution_result() == SolutionResult.kInfeasibleConstraints
+
+
+def test_second_moments_of_requested_pairs():
+    """Requesting the pairs (a, d), (e, e) and (b, e) makes b and e need second moments. The groups
+    are pruned to {a, c, d}, {b} and {e}, so (a, d) and (e, e) are held and (b, e) is not. At the
+    relaxation's optimum, the second moment of ad is c, by the constraint c = ad. The lifted cost
+    of (e − 1)² is E − 2e + 1, where E is the second moment of e. It is smallest when E equals its
+    lower bound e², so at the optimum E = e²."""
+    prog, groups = _bilinear_program()
+    a, b, c, d, e = prog.decision_variables()
+    relaxation, second_moments = make_relaxation_and_second_moments(
+        prog, groups, "pivot", [(a, d), (e, e), (b, e)]
+    )
+    assert list(second_moments.is_held) == [True, True, False]
+    result = MosekSolver().Solve(relaxation)
+    assert result.is_success()
+    ad, ee, _ = second_moments.coefficients @ result.GetSolution(second_moments.variables)
+    assert ad == pytest.approx(result.GetSolution(c), abs=1e-6)
+    assert ee == pytest.approx(result.GetSolution(e) ** 2, abs=1e-6)

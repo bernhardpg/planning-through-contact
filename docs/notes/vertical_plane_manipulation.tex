@@ -508,6 +508,53 @@ Only the slide's best $U$ changes, from 1.279 to 1.273. The rounding time grows 
 of sequences rounded (\path{V/num_sampled_paths_10/}, \path{V/num_sampled_paths_100/}, and the
 same with \path{_card_5_segments}).
 
+\paragraph{Second moments tied across segments.} Two consecutive segments share the pose and each
+finger's position at the knot point between them. For each finger, the graph requires that the
+second moment of every product of two of these entries, scaled by each pair's weight and summed
+over the pairs of the earlier segment at its last knot point, equal the same sum over the pairs of
+the later segment at its first knot point. The sets per combination of contact faces get the same
+constraints on the products of the pose's entries. Every plan meets them. In each segment, one
+pair has weight 1 and holds the moments of the plan, and every other pair has weight 0 and point 0.
+So both sums are the product of the plan's entries at the shared knot point.
+
+These constraints need the second moments of every entry of the pose and the finger's position at
+the first and the last knot point. In a pair's program, the pose's $x$ and $z$ are in no product
+of a quadratic constraint and share no cost term with a variable that has second moments. So
+without these constraints the relaxation gives them no second moments. An earlier
+version tied only the products that the relaxation already held, so it left out every product with
+$x$ or $z$. With pairs alone, it raised $L$ on the one-finger pivot from 55.34 to 55.49 and on the
+slide from 1.248 to 1.262 (\path{V/ties_across_segments/2026-12-01_21-29-33}). With the sets per
+combination of contact faces, it gave the same $L$ on the two-finger pivot and on grasp and lift,
+and the same $U$ on the card (\path{V/ties_across_segments_with_contact_face_sets/}). The relaxation of each pair and each set
+per combination of contact faces now gives second moments to these entries, so every product is
+tied. With Mosek on 2 threads and up to 100 sampled sequences, the graph gives the following, where
+$L$ without the ties is from \path{V/ties_across_segments_one_after_the_other/}, $U$ without them is from the
+table of 100 sampled sequences above, and the run with them is \path{G/2026-12-02_09-31-13}:
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+  & \multicolumn{2}{c}{graph $L$} & \multicolumn{2}{c}{best $U$} & sequences rounded \\
+  case & without & with & without & with & with \\
+  \hline
+  pivot, one finger & 55.34 & 55.49 & 65.71 & 65.71 & 4 of 4 \\
+  pivot, two fingers & 33.11 & 33.11 & 33.16 & 33.16 & 2 of 2 \\
+  slide the box & 1.248 & 1.267 & 1.273 & 1.273 & 8 of 11 \\
+  grasp and lift & 5.25 & 5.25 & 5.25 & 5.25 & 1 of 1 \\
+  pick up the card & 0.733 & 0.782 & 0.898 & 0.797 & 25 of 101
+\end{tabular}
+\end{center}
+Mosek reports optimal on every case. The gap $(U - L)/U$ falls from 18.4\,\% to 2.0\,\% on the card,
+from 15.8\,\% to 15.6\,\% on the one-finger pivot, and from 2.0\,\% to 0.47\,\% on the slide. In runs with
+and without the ties made one after the other, with Mosek on 4 threads, building the program took
+14 to 41\,\% longer with the ties, and Mosek's time changed by $-18$ to $+17\,\%$
+(\path{V/ties_across_segments_one_after_the_other/}). In \path{G/2026-12-02_09-31-13}, Mosek took 13.3\,s on the two-finger pivot and
+50.3\,s on the card, against 6.6 to 7.3\,s and 32.7 to 35.7\,s without the ties in the runs of the
+paragraph on rows left out of the relaxation, on a shared machine. On a 0.1\,m box that one finger drags over the table's edge and a second finger, past the
+edge, pinches from below and lifts, with 6 segments, the ties raise $L$ from 3.174 to 3.330, and 3
+of 11 sequences round to $U = 3.476$, against none without them. With 7 segments, they raise $L$
+from 3.048 to 3.263 and lower $U$ from 3.721 to 3.594 (\path{V/pick_up_box_with_and_without_ties/}).
+This case is not one of the five.
+
 \paragraph{What did not help.} The runs on the one-finger pivot from before the orientation fix
 also predate the transition check, and some tied second moments across segments, so their $L$
 differs between 43.85 and 44.26.
@@ -518,15 +565,6 @@ differs between 43.85 and 44.26.
     rounded. Without sliding it gave $L = 55.48$ in 16.4\,s
     (\path{V/joint_graph/2026-12-01_16-46-33}, \path{V/joint_graph/2026-12-01_16-48-06},
     \path{V/joint_graph/2026-12-01_16-57-10}).
-  \item \emph{Tying second moments across segments.} Equating the pairs' summed second moments of
-    the pose and finger position at the instant two segments share raised $L$ on the one-finger
-    pivot from 55.34 to 55.49, on the slide from 1.248 to 1.262, and on grasp and lift from 2.07
-    to 2.08, with pairs alone. The two-finger pivot went from 32.89 to 32.92 and no sequence
-    rounded (0 of 11, against 2 of 11) (\path{V/ties_across_segments/2026-12-01_21-29-33}). With
-    the sets per combination of contact faces, the two-finger pivot and grasp and lift give the
-    same $L$ with and without the ties, and the card's $U = 0.948$ is the same
-    (\path{V/ties_across_segments_with_contact_face_sets/}). There, building the program took 1.7
-    to 2.3 times as long as without the ties, on a shared machine.
   \item \emph{No-good cuts.} After each solve, the sequences whose restriction is infeasible were
     cut, as at most the number of pairs minus 1 of their pair weights summed. On the one-finger
     pivot with sliding, before the orientation fix, five rounds raised $L$ from 43.86 to 44.26,

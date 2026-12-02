@@ -101,11 +101,43 @@ class QuadraticCostPart(NamedTuple):
     c: float
 
 
+class SecondMoments(NamedTuple):
+    """The second moments of pairs of variables, as linear functions of a relaxation's variables.
+
+    - The second moment of pair k is coefficients[k] · variables.
+    - is_held[k] is true when the relaxation holds the second moment of pair k. Otherwise
+      coefficients[k] is zero.
+    """
+
+    coefficients: npt.NDArray[np.float64]
+    variables: npt.NDArray[np.object_]
+    is_held: npt.NDArray[np.bool_]
+
+
 def make_relaxation(
     prog: MathematicalProgram, variable_groups: list[Variables], model: str
 ) -> MathematicalProgram:
     """Returns the moment relaxation of prog, with one moment matrix for every group of
-    variable_groups. model is not used.
+    variable_groups, as make_relaxation_and_second_moments with no pairs builds it. model is not
+    used."""
+    return make_relaxation_and_second_moments(prog, variable_groups, model, [])[0]
+
+
+def make_relaxation_and_second_moments(
+    prog: MathematicalProgram,
+    variable_groups: list[Variables],
+    model: str,
+    pairs: list[tuple[Variable, Variable]],
+) -> tuple[MathematicalProgram, SecondMoments | None]:
+    """Returns the moment relaxation of prog, with one moment matrix for every group of
+    variable_groups, and the second moments of pairs. model is not used.
+
+    - A variable needs second moments if it is in a pair of pairs, in a product of a quadratic
+      constraint, or, repeatedly, in a cost term with a variable that needs second moments.
+    - The relaxation holds a pair's second moment when the pair's two variables are in one group
+      after each variable is kept only in the groups that use it. The second moment is read from
+      the first such group.
+    - The second moments are None when the linear equalities have no solution.
 
     prog may hold only linear, linear equality, bounding box and quadratic constraints, and linear
     and quadratic costs. Every quadratic constraint and every cost term must have its variables with
@@ -138,12 +170,16 @@ def make_relaxation(
 
     B = bilinear_pairs(prog, index, n)
     cost_parts = quadratic_cost_parts(prog, index)
-    needed = needed_variables(B, cost_parts)
+    also_needed = np.zeros(n, dtype=bool)
+    for pair in pairs:
+        for v in pair:
+            also_needed[index[v.get_id()]] = True
+    needed = needed_variables(B, cost_parts, also_needed)
     group_lists = pruned_groups(
         prog, index, [sorted(index[v.get_id()] for v in g) for g in variable_groups], cost_parts
     )
     if not _equalities_have_a_solution(H):
-        return _infeasible_program(x)
+        return _infeasible_program(x), None
     xstar, N_all, D = affine_set(prog, index, H, n)
     groups = [Group(g, H, xstar, N_all, D, needed) for g in group_lists]
 
@@ -209,7 +245,20 @@ def make_relaxation(
     relaxation.AddLinearCost(cost[nonzero], constant, z[nonzero])
     for part in convex_parts:
         _add_convex_quadratic_cost(relaxation, part, x)
-    return relaxation
+    coefficients = np.zeros((len(pairs), num_z))
+    is_held = np.zeros(len(pairs), dtype=bool)
+    for k, (vi, vj) in enumerate(pairs):
+        i, j = sorted((index[vi.get_id()], index[vj.get_id()]))
+        if (i, j) not in owner:
+            continue
+        group = groups[owner[(i, j)]]
+        C = np.zeros((1 + group.m, 1 + group.m))
+        C[1 + group.pos[i], 1 + group.pos[j]] += 0.5
+        C[1 + group.pos[j], 1 + group.pos[i]] += 0.5
+        coefficients[k, group.s_cols()] = group.reduce(C)
+        is_held[k] = True
+    used = np.flatnonzero(np.abs(coefficients).max(axis=0, initial=0.0) > 0)
+    return relaxation, SecondMoments(coefficients[:, used], z[used], is_held)
 
 
 class _Rows:
@@ -464,11 +513,14 @@ def quadratic_cost_parts(
 
 
 def needed_variables(
-    B: npt.NDArray[np.bool_], cost_parts: list[QuadraticCostPart]
+    B: npt.NDArray[np.bool_],
+    cost_parts: list[QuadraticCostPart],
+    also_needed: npt.NDArray[np.bool_],
 ) -> npt.NDArray[np.bool_]:
-    """Returns which variables need second moments: those in a pair of B, and, repeatedly, those
-    that share a cost term of cost_parts with a variable that needs second moments."""
-    needed = B.any(axis=0) | B.any(axis=1)
+    """Returns which variables need second moments: those in a pair of B or with also_needed true,
+    and, repeatedly, those that share a cost term of cost_parts with a variable that needs second
+    moments."""
+    needed = B.any(axis=0) | B.any(axis=1) | also_needed
     changed = True
     while changed:
         changed = False

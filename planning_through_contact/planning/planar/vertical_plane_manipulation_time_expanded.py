@@ -63,6 +63,7 @@ from pydrake.symbolic import Variable, Variables
 
 from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
     make_relaxation as make_equality_coordinate_relaxation,
+    make_relaxation_and_second_moments,
 )
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -162,19 +163,52 @@ class PlanResult(NamedTuple):
         return min(succeeded, key=lambda c: c.rounded.cost)
 
 
+class _SecondMoment(NamedTuple):
+    """The second moment of a product of two variables as the linear form
+    coefficients · variables over a relaxation's variables."""
+
+    coefficients: npt.NDArray[np.float64]
+    variables: npt.NDArray[np.object_]
+
+
+class _FirstAndLastSecondMoments(NamedTuple):
+    """The second moments of the products eₐ e_b, a ≤ b, of a program's variables e at the first
+    and at the last knot point of a segment.
+
+    - first holds them at the first knot point, in the order of _products.
+    - last holds them at the last knot point, in the order of _products.
+
+    An element of first or last is None when the relaxation does not hold that product."""
+
+    first: list[_SecondMoment | None]
+    last: list[_SecondMoment | None]
+
+
 class _PairVariables(NamedTuple):
-    """The variables of a pair's program: the object's and the finger's over one segment."""
+    """The variables of a pair's program:
+
+    - the object's and the finger's over one segment
+    - the second moments of the products of the entries of the pose and the finger's position at
+      the first and the last knot point, or None when the program does not hold them
+    """
 
     object_variables: ObjectSegmentVariables
     finger_variables: FingerSegmentVariables
+    first_and_last_second_moments: _FirstAndLastSecondMoments | None = None
 
 
 class _ContactFaceSetVariables(NamedTuple):
-    """The variables of the program of an object state and every finger's contact face: the
-    object's over one segment, and, per finger, its variables if it is in contact or None."""
+    """The variables of the program of an object state and every finger's contact face:
+
+    - the object's over one segment
+    - per finger, its variables if it is in contact, or None
+    - the second moments of the products of the pose's entries at the first and the last knot
+      point, or None when the program does not hold them
+    """
 
     object_variables: ObjectSegmentVariables
     finger_variables: tuple[FingerSegmentVariables | None, ...]
+    first_and_last_second_moments: _FirstAndLastSecondMoments | None = None
 
 
 def plan(
@@ -190,6 +224,7 @@ def plan(
     contact_face_sets: bool,
     num_sampled_paths: int,
     num_mosek_threads: int,
+    tie_second_moments_across_segments: bool = True,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -201,6 +236,11 @@ def plan(
     object's program, the contact fingers' programs and F = Σⱼ fⱼ, τ = Σⱼ τⱼ, where F and τ are
     the object's summed finger force and torque and fⱼ and τⱼ finger j's.
 
+    With tie_second_moments_across_segments, which needs pairwise_coupling, the relaxation also
+    requires, for every two consecutive segments and every product of two entries they share, that
+    the weighted second moments of the product summed over the sets of each segment are equal, as
+    _tie_second_moments_across_segments states. Every plan meets these constraints.
+
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
     If pairwise_coupling, paths_from_pair_weights picks them from the pairs' weights. Otherwise,
     _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
@@ -209,9 +249,14 @@ def plan(
     """
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
+    if tie_second_moments_across_segments and not pairwise_coupling:
+        raise ValueError(
+            "tie_second_moments_across_segments needs pairwise_coupling. Set pairwise_coupling=True "
+            "or tie_second_moments_across_segments=False."
+        )
     graph_start = time.time()
     prog = MathematicalProgram()
-    object_edges, finger_graphs, pairs = _add_graphs(
+    object_edges, finger_graphs, pairs, contact_face_sets_by_segment = _add_graphs(
         prog,
         problem,
         num_segments,
@@ -223,9 +268,19 @@ def plan(
         relaxation_method,
         pairwise_coupling,
         contact_face_sets,
+        tie_second_moments_across_segments,
         num_mosek_threads,
     )
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
+    if tie_second_moments_across_segments:
+        for finger_pairs in pairs:
+            _tie_second_moments_across_segments(
+                prog, [list(segment_pairs.values()) for segment_pairs in finger_pairs]
+            )
+        if contact_face_sets:
+            _tie_second_moments_across_segments(
+                prog, [list(sets.values()) for sets in contact_face_sets_by_segment]
+            )
     build_wall_time = time.time() - graph_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
@@ -282,16 +337,26 @@ def _add_graphs(
     relaxation_method: RelaxationMethod,
     pairwise_coupling: bool,
     contact_face_sets: bool,
+    with_first_and_last_second_moments: bool,
     num_mosek_threads: int,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
     list[list[dict[tuple[ObjectState, FingerState], VertexCopy]]],
+    list[dict[tuple[ObjectState, tuple[int | None, ...]], VertexCopy]],
 ]:
     """Adds the object's and each finger's graph to prog. With pairwise_coupling, it adds the
     pairs, and also the contact face sets if contact_face_sets. Without it, it adds the constraints
-    of _exclude_fingers_beyond_the_face_on_the_table. Returns the object's edges, each finger's
-    edges, and each finger's pairs per segment, which are empty lists without pairs.
+    of _exclude_fingers_beyond_the_face_on_the_table. With with_first_and_last_second_moments, the
+    variables of the pairs and of the contact face sets hold the second moments of the products of
+    their shared entries at the first and the last knot point.
+
+    Returns:
+
+    - the object's edges
+    - each finger's edges
+    - each finger's pairs per segment, which are empty lists without pairs
+    - the contact face sets per segment, an empty list without them
     """
     object_states = all_object_states(problem, allow_sliding)
     object_initial_states = _object_states_holding_pose(
@@ -350,6 +415,7 @@ def _add_graphs(
                 all_fingers_free=all_fingers_free,
                 initial_values=(initial_pose_values, initial_finger_positions[j]),
                 final_pose_values=target_pose_values,
+                with_first_and_last_second_moments=with_first_and_last_second_moments,
                 num_mosek_threads=num_mosek_threads,
             )
             for j in range(problem.num_fingers)
@@ -367,6 +433,7 @@ def _add_graphs(
                 n,
                 initial_pose_values,
                 target_pose_values,
+                with_first_and_last_second_moments,
                 num_mosek_threads,
             )
     else:
@@ -415,11 +482,14 @@ def _add_graphs(
     pairs: list[list[dict[tuple[ObjectState, FingerState], VertexCopy]]] = [
         [] for _ in finger_graphs
     ]
+    contact_face_sets_by_segment = []
     transition_verdicts: dict[tuple, bool] = {}
     for segment in range(num_segments):
         if contact_face_sets:
-            _add_contact_face_sets(
-                prog, segment, object_edges, finger_graphs, contact_face_programs[segment]
+            contact_face_sets_by_segment.append(
+                _add_contact_face_sets(
+                    prog, segment, object_edges, finger_graphs, contact_face_programs[segment]
+                )
             )
         for j, finger_edges in enumerate(finger_graphs):
             if pair_programs is not None:
@@ -445,7 +515,7 @@ def _add_graphs(
                 _exclude_fingers_beyond_the_face_on_the_table(
                     prog, segment, object_edges, finger_edges
                 )
-    return object_edges, finger_graphs, pairs
+    return object_edges, finger_graphs, pairs, contact_face_sets_by_segment
 
 
 def _add_force_and_torque_coupling(
@@ -747,10 +817,13 @@ def _pair_programs_by_segment(
     all_fingers_free: list[bool],
     initial_values: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     final_pose_values: npt.NDArray[np.float64],
+    with_first_and_last_second_moments: bool,
     num_mosek_threads: int,
 ) -> list[dict[tuple[ObjectState, FingerState], StateProgram]]:
     """Returns, per segment, the program of each pair of an object state and a finger state that
-    can occur together, as _pair_programs builds them.
+    can occur together, as _pair_programs builds them. With with_first_and_last_second_moments,
+    the programs hold the second moments of the products of the entries of the pose and the finger's
+    position at the first and the last knot point.
 
     - In the first segment, initial_values fixes the object's pose and the finger's position at
       the first knot point.
@@ -782,6 +855,7 @@ def _pair_programs_by_segment(
                 first_pose,
                 first_finger_position,
                 last_pose,
+                with_first_and_last_second_moments,
                 num_mosek_threads,
             )
         pair_programs = cache[key]
@@ -823,6 +897,7 @@ def _pair_programs(
     first_pose: npt.NDArray[np.float64] | None,
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
+    with_first_and_last_second_moments: bool,
     num_mosek_threads: int,
 ) -> dict[tuple[ObjectState, FingerState], StateProgram]:
     """Returns the program of each pair of an object state and a finger state that can occur
@@ -842,6 +917,7 @@ def _pair_programs(
             first_pose,
             first_finger_position,
             last_pose,
+            with_first_and_last_second_moments=with_first_and_last_second_moments,
         )
         for o in object_states
         for f in finger_states
@@ -867,6 +943,7 @@ def _pair_program(
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
     previous_object_state: ObjectState | None = None,
+    with_first_and_last_second_moments: bool = False,
 ) -> StateProgram:
     """Returns the equality coordinates relaxation of the joint program of an object state and a
     finger state over a segment, with its costs removed and returned.
@@ -886,7 +963,9 @@ def _pair_program(
     - If the object is flat or overhanging on face i, every pose meets
       add_orientation_of_face_on_table for face i.
 
-    Its costs are the finger's, and the object's if with_object_cost.
+    Its costs are the finger's, and the object's if with_object_cost. With
+    with_first_and_last_second_moments, its variables hold the second moments of the products of the
+    entries of the pose and x at the first and the last knot point.
 
     NOTE: The equality coordinates relaxation eliminates the coordinates that the linear
     equalities fix, so its moment matrices can be positive definite.
@@ -934,6 +1013,11 @@ def _pair_program(
             lambda k: _object_entries(obj, k) + _finger_entries(finger, k), n
         ),
         RelaxationMethod.EQUALITY_COORDINATES,
+        (
+            [np.concatenate([obj.poses[k], finger.xs[k]]) for k in (0, n - 1)]
+            if with_first_and_last_second_moments
+            else None
+        ),
     )
 
 
@@ -973,6 +1057,7 @@ def _contact_face_programs_by_segment(
     n: int,
     initial_pose_values: npt.NDArray[np.float64],
     final_pose_values: npt.NDArray[np.float64],
+    with_first_and_last_second_moments: bool,
     num_mosek_threads: int,
 ) -> list[dict[tuple[ObjectState, tuple[int | None, ...]], StateProgram]]:
     """Returns, per segment, the program of _contact_face_program of each combination (o, c) of an
@@ -987,6 +1072,9 @@ def _contact_face_programs_by_segment(
     - When the linear equalities of every pair program of finger 0 in a segment fix the object's
       pose at the last knot point to one value, the next segment's programs fix it at their first
       knot point to that value.
+
+    With with_first_and_last_second_moments, the programs hold the second moments of the products
+    of the pose's entries at the first and the last knot point.
 
     Segments with the same fixed values and the same pair programs share one dict.
     """
@@ -1017,7 +1105,9 @@ def _contact_face_programs_by_segment(
                 )
             ]
             programs = {
-                (o, faces): _contact_face_program(problem, o, faces, n, first_pose, last_pose)
+                (o, faces): _contact_face_program(
+                    problem, o, faces, n, first_pose, last_pose, with_first_and_last_second_moments
+                )
                 for o, faces in combinations
             }
             cache[key] = {
@@ -1039,6 +1129,7 @@ def _contact_face_program(
     n: int,
     first_pose: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
+    with_first_and_last_second_moments: bool,
 ) -> StateProgram:
     """Returns the equality coordinates relaxation of the joint program of an object state and, per
     finger j, contact with face contact_faces[j], or free when it is None, over a segment, with its
@@ -1058,7 +1149,9 @@ def _contact_face_program(
       the one rotation that puts face i down
 
     It does not hold the finger-table constraints. The relaxation has one moment matrix per pair of
-    consecutive knot points, over the object's entries and those of every finger in contact.
+    consecutive knot points, over the object's entries and those of every finger in contact. With
+    with_first_and_last_second_moments, its variables hold the second moments of the products of the
+    pose's entries at the first and the last knot point.
 
     Argument. Take a plan with object state o and finger states σⱼ in the segment, and let cⱼ be the
     contact face of σⱼ. The plan meets the object's constraints and each contact finger's
@@ -1101,6 +1194,7 @@ def _contact_face_program(
             n,
         ),
         RelaxationMethod.EQUALITY_COORDINATES,
+        [obj.poses[k] for k in (0, n - 1)] if with_first_and_last_second_moments else None,
     )
 
 
@@ -1110,9 +1204,10 @@ def _add_contact_face_sets(
     object_edges: list[GraphEdge],
     finger_graphs: list[list[GraphEdge]],
     contact_face_programs: dict[tuple[ObjectState, tuple[int | None, ...]], StateProgram],
-) -> None:
+) -> dict[tuple[ObjectState, tuple[int | None, ...]], VertexCopy]:
     """Couples the object's and every finger's vertices of a segment through a set per
-    combination of an object state and every finger's contact face.
+    combination of an object state and every finger's contact face, and returns, for each
+    combination, the copy that holds the set's weight and scaled point.
 
     Let c = (c₀, …, c_{J−1}) give, per finger j, the face it touches, or None when it is free. Let
     P_oc be the set of (o, c) in contact_face_programs. A set is added only when the segment has a
@@ -1170,6 +1265,7 @@ def _add_contact_face_sets(
                 copies,
                 lambda copy: [] if face is None else _finger_entries(copy.variables),
             )
+    return sets
 
 
 def _add_transition_constraints(
@@ -1287,6 +1383,7 @@ def _allows_transition(
             None,
             last_pose,
             previous_object_state=o,
+            with_first_and_last_second_moments=False,
         )
         verdicts[key] = not is_infeasible(program.convex_program, options)
     return verdicts[key]
@@ -1307,13 +1404,39 @@ def _consecutive_knot_point_variables(
 
 def _relaxed_state_program(
     prog: MathematicalProgram,
-    variables: ObjectSegmentVariables | _PairVariables,
+    variables: ObjectSegmentVariables | _PairVariables | _ContactFaceSetVariables,
     variable_groups: list[Variables],
     relaxation_method: RelaxationMethod,
+    first_and_last_entries: list[npt.NDArray[np.object_]] | None = None,
 ) -> StateProgram:
     """Returns the variables and the semidefinite relaxation of prog made with relaxation_method,
-    with one moment matrix per group of variable_groups, with its costs removed and returned."""
-    if relaxation_method == RelaxationMethod.EQUALITY_COORDINATES:
+    with one moment matrix per group of variable_groups, with its costs removed and returned.
+
+    first_and_last_entries = [e_first, e_last], two arrays of variables of prog, needs the
+    equality coordinates relaxation and variables with a first_and_last_second_moments field. When
+    it is given, the relaxation holds the second moments of e_first and e_last, and the returned
+    variables hold the second moments of the products eₐ e_b, a ≤ b, of e_first and of e_last."""
+    if first_and_last_entries is not None:
+        if relaxation_method != RelaxationMethod.EQUALITY_COORDINATES:
+            raise ValueError("first_and_last_entries needs RelaxationMethod.EQUALITY_COORDINATES.")
+        first_pairs, last_pairs = [_products(entries) for entries in first_and_last_entries]
+        relaxation, second_moments = make_relaxation_and_second_moments(
+            prog, variable_groups, "pivot", first_pairs + last_pairs
+        )
+        forms = [
+            (
+                None
+                if second_moments is None or not second_moments.is_held[t]
+                else _SecondMoment(second_moments.coefficients[t], second_moments.variables)
+            )
+            for t in range(len(first_pairs) + len(last_pairs))
+        ]
+        variables = variables._replace(
+            first_and_last_second_moments=_FirstAndLastSecondMoments(
+                forms[: len(first_pairs)], forms[len(first_pairs) :]
+            )
+        )
+    elif relaxation_method == RelaxationMethod.EQUALITY_COORDINATES:
         relaxation = make_equality_coordinate_relaxation(prog, variable_groups, "pivot")
     else:
         options = SemidefiniteRelaxationOptions()
@@ -1324,6 +1447,51 @@ def _relaxed_state_program(
     for cost in costs:
         relaxation.RemoveCost(cost)
     return StateProgram(variables, relaxation, costs)
+
+
+def _products(entries: npt.NDArray[np.object_]) -> list[tuple[Variable, Variable]]:
+    """Returns the pairs (eₐ, e_b), a ≤ b, where e = entries."""
+    return [(entries[a], entries[b]) for a in range(len(entries)) for b in range(a, len(entries))]
+
+
+def _tie_second_moments_across_segments(
+    prog: MathematicalProgram, sets_by_segment: list[list[VertexCopy]]
+) -> None:
+    """Adds, for each segment s and each product eₐ e_b of the entries that s shares with s + 1,
+    that the scaled second moments of eₐ e_b at the last knot point, summed over the sets of s,
+    equal the scaled second moments at the first knot point summed over the sets of s + 1.
+
+    sets_by_segment holds, per segment, sets whose variables hold the second moments of the products
+    of the shared entries at the first and the last knot point. Let a second moment be cᵀw, where
+    c = coefficients and w = variables. A set's scaled second moment is cᵀw̃, where w̃ is the set's
+    scaled w.
+
+    A product is tied only when every set of s holds it at the last knot point and every set of
+    s + 1 at the first. Two consecutive segments are skipped when either has no sets.
+
+    Argument. Take a plan. In each segment, one set has weight 1 and holds the lift of the plan's
+    point, whose second moments are the products of the plan's entries, and every other set has
+    weight 0 and point 0. So the sum over the sets of s is the product of the plan's entries at
+    the last knot point of s, and the sum over the sets of s + 1 is the product at the first knot
+    point of s + 1. Consecutive segments share these entries, so the two products are equal.
+    """
+
+    def scaled(copy: VertexCopy, form: _SecondMoment) -> object:
+        return sum(c * copy.scaled(v) for c, v in zip(form.coefficients, form.variables))
+
+    for sets, next_sets in zip(sets_by_segment[:-1], sets_by_segment[1:]):
+        if not sets or not next_sets:
+            continue
+        lasts = [copy.variables.first_and_last_second_moments.last for copy in sets]
+        firsts = [copy.variables.first_and_last_second_moments.first for copy in next_sets]
+        for t in range(len(lasts[0])):
+            if any(last[t] is None for last in lasts) or any(first[t] is None for first in firsts):
+                continue
+            prog.AddLinearEqualityConstraint(
+                sum(scaled(copy, last[t]) for copy, last in zip(sets, lasts))
+                - sum(scaled(copy, first[t]) for copy, first in zip(next_sets, firsts))
+                == 0
+            )
 
 
 def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> list[object]:
