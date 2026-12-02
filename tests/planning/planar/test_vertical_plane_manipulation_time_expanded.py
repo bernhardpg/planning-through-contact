@@ -9,16 +9,18 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RelaxationMethod,
     TableContact,
     VerticalPlaneProblem,
+    add_orientation_of_face_on_table,
     all_object_states,
     object_next_states,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
-    _add_orientation_of_face_on_table,
     _allows_transition,
     _contact_face_program,
     _is_infeasible,
+    _object_sequences_one_segment_apart,
     plan,
 )
+from planning_through_contact.planning.planar.time_expanded_graph import GraphEdge, VertexCopy
 
 FLAT = ObjectState(TableContact.FLAT, 3, 0)
 PIVOT = ObjectState(TableContact.PIVOT, 0, 0)
@@ -54,7 +56,7 @@ def test_orientation_of_face_on_table_turns_the_face_down(face: int) -> None:
     problem = _box()
     prog = MathematicalProgram()
     pose = prog.NewContinuousVariables(4, "pose")
-    _add_orientation_of_face_on_table(prog, problem, face, pose)
+    add_orientation_of_face_on_table(prog, problem, face, pose)
     cos_th, sin_th = MosekSolver().Solve(prog).GetSolution(pose)[2:]
     R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
     _, _, normal = problem.face(face)
@@ -154,3 +156,23 @@ def test_contact_face_sets_keep_a_lower_bound_at_least_as_high() -> None:
         return result.relaxed_cost
 
     assert relaxed_cost(True) >= relaxed_cost(False) - 1e-6
+
+
+def test_sequences_one_segment_apart_follow_the_graph_edges() -> None:
+    """In a graph of two segments where segment 0 has only FLAT and segment 1 has FLAT and PIVOT,
+    with edges FLAT → FLAT and FLAT → PIVOT and target edges from both, the one sequence one
+    segment apart from (FLAT, FLAT) is (FLAT, PIVOT). Changing segment 0 is not possible, since
+    PIVOT has no vertex there."""
+
+    def vertex(segment: int, state: ObjectState) -> VertexCopy:
+        # The function reads only a copy's segment and state, so the copy holds no program.
+        return VertexCopy(segment, state, None, None, None)  # pyright: ignore[reportArgumentType]
+
+    edges = [
+        GraphEdge(None, None, vertex(0, FLAT)),
+        GraphEdge(None, vertex(0, FLAT), vertex(1, FLAT)),
+        GraphEdge(None, vertex(0, FLAT), vertex(1, PIVOT)),
+        GraphEdge(None, vertex(1, FLAT), None),
+        GraphEdge(None, vertex(1, PIVOT), None),
+    ]
+    assert _object_sequences_one_segment_apart(edges, [FLAT, FLAT]) == [(FLAT, PIVOT)]

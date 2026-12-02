@@ -5,7 +5,8 @@ fingers' states, also past the table's edge when the table has one, over as many
 case's hand-picked sequence. Each case is planned with the settings of PAIRWISE_COUPLING_SETTINGS
 for the set per pair of states. With pairs and several fingers, each segment also has a set per
 combination of an object state and every finger's contact face. Rounding tries the sequence of
-largest weight and up to NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best.
+largest weight, up to NUM_SAMPLED_PATHS sequences sampled from the weights, and the sequences of
+plan's further solves with the object's states fixed, and keeps the best.
 The script prints the graph's bound and every tried sequence, saves a GIF of the best rounded
 plan, and writes run.json, with one entry per case and pairs setting.
 
@@ -98,12 +99,13 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
     print(
         f"{case.name}, {pairs}: graph success={result.relaxed_success} "
         f"L={result.relaxed_cost:.4g} mosek_time={result.relaxed_mosek_time:.2f}s "
-        f"build_wall_time={result.graph_build_wall_time:.1f}s",
+        f"build_wall_time={result.graph_build_wall_time:.1f}s "
+        f"rounding_wall_time={result.rounding_wall_time:.1f}s",
         flush=True,
     )
     for candidate in result.candidates:
         print(
-            f"  {_source(candidate.is_largest_flow)}: "
+            f"  {candidate.source.value}: "
             f"restriction success={candidate.restriction.success} "
             f"L={candidate.restriction.cost:.4g} | SNOPT success={candidate.rounded.success} "
             f"U={candidate.rounded.cost:.4g} | object {[s.name() for s in candidate.object_states]}"
@@ -159,9 +161,10 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
             "success": result.relaxed_success,
             "mosek_reported_solve_time": result.relaxed_mosek_time,
             "build_wall_time": result.graph_build_wall_time,
+            "rounding_wall_time": result.rounding_wall_time,
             "candidates": [
                 {
-                    "source": _source(c.is_largest_flow),
+                    "source": c.source.value,
                     "object_states": [s.name() for s in c.object_states],
                     "finger_states": [[f.name() for f in s] for s in c.finger_states],
                     "restriction_cost": _finite_or_none(c.restriction.cost),
@@ -228,10 +231,6 @@ def _segments_data(
         }
         for object_state, fingers in zip(object_states, finger_states)
     ]
-
-
-def _source(is_largest_flow: bool) -> str:
-    return "largest flow" if is_largest_flow else "sampled"
 
 
 def _finite_or_none(value: float) -> float | None:

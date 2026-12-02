@@ -47,6 +47,7 @@ contact, and the pairs carry only the costs of free fingers.
 
 import itertools
 import time
+from enum import Enum
 from typing import Any, Callable, Iterable, NamedTuple
 
 import numpy as np
@@ -103,6 +104,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
+    add_orientation_of_face_on_table,
     all_object_states,
     knot_point_values,
     object_next_states,
@@ -111,17 +113,26 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 )
 
 
+class CandidateSource(Enum):
+    """How rounding picked a sequence of states: by the largest flow or pair weight, by sampling
+    from them, or by the largest pair weight of the relaxation solved again with the object's
+    states fixed."""
+
+    LARGEST_FLOW = "largest flow"
+    SAMPLED = "sampled"
+    OBJECT_STATES_FIXED = "object states fixed"
+
+
 class RoundingCandidate(NamedTuple):
     """One sequence of states tried in rounding, and the outcome of rounding it.
 
-    is_largest_flow says whether the sequence follows the largest flow in each graph, or was
-    sampled from the flows. relaxed_knot_points are the first moments of the graph's relaxation on
+    relaxed_knot_points are the first moments of the relaxation the sequence was picked from, on
     the sequence's vertices. restriction is the convex restriction to the sequence, and rounded is
     SNOPT from the restriction's first moments. The knot points list one entry per segment and
     knot point, ordered as knot_point_values.
     """
 
-    is_largest_flow: bool
+    source: CandidateSource
     object_states: list[ObjectState]
     finger_states: list[tuple[FingerState, ...]]
     relaxed_knot_points: list[npt.NDArray[np.float64]]
@@ -136,12 +147,14 @@ class PlanResult(NamedTuple):
     relaxed_cost is a lower bound on the cost of every plan through the graphs' states. Without
     pairs, the relaxation leaves out the finger-table constraints. graph_build_wall_time includes
     the solves that check which pair sets are infeasible. candidates[0] follows the largest flow.
+    rounding_wall_time includes the solves of the relaxation with the object's states fixed.
     """
 
     relaxed_cost: float
     relaxed_success: bool
     relaxed_mosek_time: float
     graph_build_wall_time: float
+    rounding_wall_time: float
     candidates: list[RoundingCandidate]
 
     @property
@@ -194,10 +207,12 @@ def plan(
     the object's summed finger force and torque and fⱼ and τⱼ finger j's.
 
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
-    If pairwise_coupling, _paths_from_pair_weights picks them from the pairs' weights. Otherwise,
-    _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
-    restriction to its states with the equality coordinates relaxation, which holds the finger-table
-    constraints. Rounding then runs SNOPT from the restriction's first moments.
+    If pairwise_coupling, _paths_from_pair_weights picks them from the pairs' weights, and
+    _round_with_fixed_object_states adds the sequences of further solves of the relaxation, each
+    with the object's states fixed. Otherwise, _paths_to_round picks them from each graph's flows.
+    Rounding a sequence solves the convex restriction to its states with the equality coordinates
+    relaxation, which holds the finger-table constraints. Rounding then runs SNOPT from the
+    restriction's first moments.
     """
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
@@ -222,6 +237,7 @@ def plan(
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
     result = MosekSolver().Solve(prog, solver_options=options)
+    rounding_start = time.time()
     if pairwise_coupling:
         paths = _paths_from_pair_weights(
             object_edges, finger_graphs, pairs, result, num_sampled_paths
@@ -234,7 +250,7 @@ def plan(
             result,
             object_path,
             finger_paths,
-            i == 0,
+            CandidateSource.LARGEST_FLOW if i == 0 else CandidateSource.SAMPLED,
             n,
             initial_pose,
             initial_finger_positions,
@@ -243,11 +259,27 @@ def plan(
         )
         for i, (object_path, finger_paths) in enumerate(paths)
     ]
+    if pairwise_coupling:
+        candidates += _round_with_fixed_object_states(
+            prog,
+            options,
+            problem,
+            object_edges,
+            finger_graphs,
+            pairs,
+            candidates,
+            n,
+            initial_pose,
+            initial_finger_positions,
+            target_pose,
+            num_mosek_threads,
+        )
     return PlanResult(
         relaxed_cost=result.get_optimal_cost(),
         relaxed_success=result.is_success(),
         relaxed_mosek_time=result.get_solver_details().optimizer_time,
         graph_build_wall_time=build_wall_time,
+        rounding_wall_time=time.time() - rounding_start,
         candidates=candidates,
     )
 
@@ -484,12 +516,153 @@ def _paths_to_round(
     return paths
 
 
+def _round_with_fixed_object_states(
+    prog: MathematicalProgram,
+    options: SolverOptions,
+    problem: VerticalPlaneProblem,
+    object_edges: list[GraphEdge],
+    finger_graphs: list[list[GraphEdge]],
+    pairs: list[list[dict[tuple[ObjectState, FingerState], VertexCopy]]],
+    candidates: list[RoundingCandidate],
+    n: int,
+    initial_pose: PlanarPose,
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: PlanarPose,
+    num_mosek_threads: int,
+) -> list[RoundingCandidate]:
+    """Returns the candidates of solving prog again with the object's states fixed to one sequence
+    at a time.
+
+    The sequences are the distinct object sequences of candidates, in order. If no candidate rounds,
+    they also include every sequence through the object graph's edges that differs from that of
+    candidates[0] in one segment. For each sequence, the flow of every object edge off the sequence
+    is fixed to 0, and MOSEK solves prog with options. Unless MOSEK reports infeasible, the
+    sequence of largest pair weight of that solution is rounded by _round_path. The added
+    constraints are removed again, so prog is unchanged.
+
+    NOTE: In the relaxation, a small flow through a sliding state can carry a long slide, and the
+    sums of the copies at the next vertex mix it into the flow of other states. The relaxation can
+    then move the object's x without a segment spent sliding, at a small cost. With the object's
+    states fixed, every flow is 0 or 1, so the finger states are picked for the fixed sequence.
+    """
+
+    def round_fixed(sequence: tuple[ObjectState, ...]) -> RoundingCandidate | None:
+        return _round_fixed_object_states(
+            prog,
+            options,
+            problem,
+            object_edges,
+            finger_graphs,
+            pairs,
+            sequence,
+            n,
+            initial_pose,
+            initial_finger_positions,
+            target_pose,
+            num_mosek_threads,
+        )
+
+    object_sequences = list(dict.fromkeys(tuple(c.object_states) for c in candidates))
+    found = [c for c in map(round_fixed, object_sequences) if c is not None]
+    if candidates and not any(c.rounded.success for c in candidates + found):
+        neighbors = _object_sequences_one_segment_apart(object_edges, candidates[0].object_states)
+        found += [
+            c
+            for c in map(round_fixed, [s for s in neighbors if s not in object_sequences])
+            if c is not None
+        ]
+    return found
+
+
+def _round_fixed_object_states(
+    prog: MathematicalProgram,
+    options: SolverOptions,
+    problem: VerticalPlaneProblem,
+    object_edges: list[GraphEdge],
+    finger_graphs: list[list[GraphEdge]],
+    pairs: list[list[dict[tuple[ObjectState, FingerState], VertexCopy]]],
+    object_states: tuple[ObjectState, ...],
+    n: int,
+    initial_pose: PlanarPose,
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: PlanarPose,
+    num_mosek_threads: int,
+) -> RoundingCandidate | None:
+    """Returns the rounded sequence of largest pair weight of prog solved with the object's states
+    fixed to object_states, or None if MOSEK reports that program infeasible or no sequence
+    follows the weights. prog is unchanged afterwards."""
+
+    def is_on_sequence(copy: VertexCopy | None) -> bool:
+        return copy is None or copy.state == object_states[copy.segment]
+
+    fixed_flows = [
+        prog.AddBoundingBoxConstraint(0, 0, edge.phi)
+        for edge in object_edges
+        if not (is_on_sequence(edge.u) and is_on_sequence(edge.v))
+    ]
+    result = MosekSolver().Solve(prog, solver_options=options)
+    for binding in fixed_flows:
+        prog.RemoveConstraint(binding)
+    if result.get_solution_result() in (
+        SolutionResult.kInfeasibleConstraints,
+        SolutionResult.kInfeasibleOrUnbounded,
+    ):
+        return None
+    paths = _paths_from_pair_weights(object_edges, finger_graphs, pairs, result, 0)
+    if not paths:
+        return None
+    object_path, finger_paths = paths[0]
+    return _round_path(
+        problem,
+        result,
+        object_path,
+        finger_paths,
+        CandidateSource.OBJECT_STATES_FIXED,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        num_mosek_threads,
+    )
+
+
+def _object_sequences_one_segment_apart(
+    object_edges: list[GraphEdge], object_states: list[ObjectState]
+) -> list[tuple[ObjectState, ...]]:
+    """Returns the sequences of object states, from a source edge to a target edge along the object
+    graph's edges, that differ from object_states in exactly one segment."""
+    edges = {
+        (
+            None if edge.u is None else (edge.u.segment, edge.u.state),
+            None if edge.v is None else (edge.v.segment, edge.v.state),
+        )
+        for edge in object_edges
+    }
+    num_segments = len(object_states)
+
+    def follows_edges(sequence: tuple[ObjectState, ...]) -> bool:
+        vertices = [None] + list(enumerate(sequence)) + [None]
+        return all((u, v) in edges for u, v in zip(vertices[:-1], vertices[1:]))
+
+    states_by_segment = [
+        list(dict.fromkeys(e.v.state for e in object_edges if e.v is not None and e.v.segment == s))
+        for s in range(num_segments)
+    ]
+    sequences = [
+        tuple(object_states[:s]) + (state,) + tuple(object_states[s + 1 :])
+        for s in range(num_segments)
+        for state in states_by_segment[s]
+        if state != object_states[s]
+    ]
+    return [sequence for sequence in sequences if follows_edges(sequence)]
+
+
 def _round_path(
     problem: VerticalPlaneProblem,
     result: MathematicalProgramResult,
     object_path: list[VertexCopy],
     finger_paths: list[list[VertexCopy]],
-    is_largest_flow: bool,
+    source: CandidateSource,
     n: int,
     initial_pose: PlanarPose,
     initial_finger_positions: npt.NDArray[np.float64],
@@ -521,7 +694,7 @@ def _round_path(
         restriction.knot_points,
     )
     return RoundingCandidate(
-        is_largest_flow,
+        source,
         object_states,
         finger_states,
         _relaxed_knot_points(result, object_path, finger_paths, n),
@@ -946,10 +1119,10 @@ def _pair_program(
     - If given, first_pose fixes the object's pose and first_finger_position fixes x at the first
       knot point, and last_pose fixes the object's pose at the last knot point.
     - If given, the object's pose at the first knot point also meets the constraints of
-      add_object_pose_constraints for previous_object_state, and _add_orientation_of_face_on_table
+      add_object_pose_constraints for previous_object_state, and add_orientation_of_face_on_table
       when previous_object_state is flat or overhanging.
     - If the object is flat or overhanging on face i, every pose meets
-      _add_orientation_of_face_on_table for face i.
+      add_orientation_of_face_on_table for face i.
 
     Its costs are the finger's, and the object's if with_object_cost.
 
@@ -987,12 +1160,12 @@ def _pair_program(
     if previous_object_state is not None:
         add_object_pose_constraints(pair_prog, problem, previous_object_state, obj.poses[0])
         if previous_object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-            _add_orientation_of_face_on_table(
+            add_orientation_of_face_on_table(
                 pair_prog, problem, previous_object_state.index, obj.poses[0]
             )
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
         for pose in obj.poses:
-            _add_orientation_of_face_on_table(pair_prog, problem, object_state.index, pose)
+            add_orientation_of_face_on_table(pair_prog, problem, object_state.index, pose)
     return _relaxed_state_program(
         pair_prog,
         _PairVariables(obj, finger),
@@ -1130,7 +1303,7 @@ def _contact_face_program(
     contact face of σⱼ. The plan meets the object's constraints and each contact finger's
     constraints. The coupling of the graphs gives F = Σⱼ fⱼ and τ = Σⱼ τⱼ over all fingers, and a
     free finger has fⱼ = 0 and τⱼ = 0, so the sums over the fingers in contact hold. The plan meets
-    the orientation, as the argument of _add_orientation_of_face_on_table shows, and the fixed
+    the orientation, as the argument of add_orientation_of_face_on_table shows, and the fixed
     poses, since every plan does. So the plan's point is feasible for the joint program of o and c,
     and its lift, the moment matrices of the point, is in the relaxation.
     """
@@ -1154,7 +1327,7 @@ def _contact_face_program(
         prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
         for pose in obj.poses:
-            _add_orientation_of_face_on_table(prog, problem, object_state.index, pose)
+            add_orientation_of_face_on_table(prog, problem, object_state.index, pose)
     contact_fingers = iter(fingers)
     variables = _ContactFaceSetVariables(
         obj, tuple(None if face is None else next(contact_fingers) for face in contact_faces)
@@ -1258,12 +1431,12 @@ def _add_transition_constraints(
     A(o, o′) is the set of finger states σ that allow the transition from o to o′. σ allows it when
     MOSEK does not report infeasible the set of _pair_program for (o′, σ), without costs, with the
     pose at the first knot point also meeting o's pose constraints and, when o is flat or
-    overhanging on face i, the orientation of _add_orientation_of_face_on_table for face i.
+    overhanging on face i, the orientation of add_orientation_of_face_on_table for face i.
     transition_verdicts holds MOSEK's earlier answers for this problem, and gets each new answer.
 
     Argument. Take a plan with object state o in segment − 1, o′ in the segment, and finger state σ
     in the segment. Consecutive segments share the boundary pose. So the first pose of the segment
-    meets o's pose constraints and, by the argument of _add_orientation_of_face_on_table, the
+    meets o's pose constraints and, by the argument of add_orientation_of_face_on_table, the
     orientation of o's face. The forces of o′ act at that pose. So the plan's point in the segment
     is feasible for the program of the check, its lift is in that program's relaxation, and
     σ ∈ A(o, o′). The plan uses one edge into o′, the one from o, with flow 1, and its pair (o′, σ)
@@ -1314,28 +1487,6 @@ def _add_transition_constraints(
             - sum(segment_pairs[(next_o, f)].flow for f in allowed)
             <= 0
         )
-
-
-def _add_orientation_of_face_on_table(
-    prog: MathematicalProgram,
-    problem: VerticalPlaneProblem,
-    face: int,
-    pose: npt.NDArray[np.object_],
-) -> None:
-    """Adds cos θ = −n_z and sin θ = −n_x for the pose (x, z, cos θ, sin θ), where θ is the
-    object's angle and n = (n_x, n_z) the outward normal of the face in the object's frame B.
-
-    This is the one rotation R(θ) from B to the world frame W with R n = (0, −1). Every pose of a
-    convex object with both corners of the face at height 0 and the other corners at or above
-    height 0 has this rotation. The two corners fix the face's direction in W up to its sign. The
-    object lies on the inner side of the face, which is above it, and that fixes the sign.
-
-    NOTE: The relaxation does not imply this constraint. The corners' heights only put
-    (cos θ, sin θ) on the ray through that rotation, and the relaxation keeps cos² θ + sin² θ = 1
-    only on the second moments, so the first moments can lie inside the unit disk.
-    """
-    _, _, normal = problem.face(face)
-    prog.AddLinearEqualityConstraint(np.eye(2), -np.array([normal[1], normal[0]]), pose[2:])
 
 
 def _allows_transition(
