@@ -7,7 +7,8 @@ for the set per pair of states. With pairs and several fingers, each segment als
 combination of an object state and every finger's contact face. Rounding tries the sequence of
 largest weight and up to NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best.
 The script prints the graph's bound, every tried sequence and the rounding's wall time, saves a
-GIF of the best rounded plan, and writes run.json, with one entry per case and pairs setting.
+GIF of the best rounded plan, and writes run.json, with one entry per case and pairs setting. Each
+entry holds the relaxation's vertex and edge flows in the object's graph and each finger's graph.
 
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
@@ -37,6 +38,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     TableContact,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
+    GraphFlows,
     plan,
 )
 from planning_through_contact.visualize.vertical_plane_manipulation import animate_trajectories
@@ -190,6 +192,8 @@ def _plan_and_save(
                 }
                 for c in result.candidates
             ],
+            "object_flows": _flows_data(result.object_flows),
+            "finger_flows": [_flows_data(flows) for flows in result.finger_flows],
         },
         "results": {
             SETTING: {
@@ -247,6 +251,14 @@ def _segments_data(
         }
         for object_state, fingers in zip(object_states, finger_states)
     ]
+
+
+def _flows_data(flows: GraphFlows) -> dict:
+    """Returns the flows as lists [segment, state, flow] and [segment, state, next state, flow]."""
+    return {
+        "vertex_flows": [[*vertex, flow] for vertex, flow in flows.vertex_flows.items()],
+        "edge_flows": [[*edge, flow] for edge, flow in flows.edge_flows.items()],
+    }
 
 
 def _source(is_largest_flow: bool) -> str:

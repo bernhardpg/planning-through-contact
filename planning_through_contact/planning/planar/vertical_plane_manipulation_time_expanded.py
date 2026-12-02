@@ -135,6 +135,18 @@ class RoundingCandidate(NamedTuple):
     rounded: SnoptSolution
 
 
+class GraphFlows(NamedTuple):
+    """The relaxation's flows in one time-expanded graph, with states named by their name().
+
+    vertex_flows maps (segment, state) to the flow into the vertex, for every vertex of the graph.
+    edge_flows maps (segment, state, next state) to the flow of the edge from the vertex in the
+    segment to the vertex in the next segment.
+    """
+
+    vertex_flows: dict[tuple[int, str], float]
+    edge_flows: dict[tuple[int, str, str], float]
+
+
 class PlanResult(NamedTuple):
     """The outcome of the graph's relaxation, with MOSEK's own verdict and time, and of rounding
     each candidate sequence of states.
@@ -143,7 +155,8 @@ class PlanResult(NamedTuple):
     pairs, the relaxation leaves out the finger-table constraints. graph_build_wall_time includes
     the solves that check which pair sets are infeasible. rounding_wall_time is the wall time in
     seconds to pick the sequences, then to solve the restriction and run SNOPT on each. candidates[0] follows the
-    largest flow.
+    largest flow. object_flows and finger_flows are the relaxation's flows in the object's graph and
+    in each finger's graph.
     """
 
     relaxed_cost: float
@@ -152,6 +165,8 @@ class PlanResult(NamedTuple):
     graph_build_wall_time: float
     rounding_wall_time: float
     candidates: list[RoundingCandidate]
+    object_flows: GraphFlows
+    finger_flows: list[GraphFlows]
 
     @property
     def best(self) -> RoundingCandidate:
@@ -322,7 +337,23 @@ def plan(
         graph_build_wall_time=build_wall_time,
         rounding_wall_time=time.time() - rounding_start,
         candidates=candidates,
+        object_flows=_graph_flows(object_edges, result),
+        finger_flows=[_graph_flows(edges, result) for edges in finger_graphs],
     )
+
+
+def _graph_flows(edges: list[GraphEdge], result: MathematicalProgramResult) -> GraphFlows:
+    """Returns the flows of result in the graph of edges."""
+    vertex_flows: dict[tuple[int, str], float] = {}
+    edge_flows: dict[tuple[int, str, str], float] = {}
+    for edge in edges:
+        flow = float(result.GetSolution(edge.phi))
+        if edge.v is not None:
+            vertex = (edge.v.segment, edge.v.state.name())
+            vertex_flows[vertex] = vertex_flows.get(vertex, 0.0) + flow
+        if edge.u is not None and edge.v is not None:
+            edge_flows[(edge.u.segment, edge.u.state.name(), edge.v.state.name())] = flow
+    return GraphFlows(vertex_flows, edge_flows)
 
 
 def _add_graphs(
