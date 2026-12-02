@@ -65,7 +65,9 @@ from pydrake.solvers import (
 from pydrake.symbolic import Variable, Variables
 
 from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
+    SecondMoments,
     make_relaxation as make_equality_coordinate_relaxation,
+    make_relaxation_and_second_moments,
 )
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -161,6 +163,25 @@ class _PairVariables(NamedTuple):
     finger_variables: FingerSegmentVariables
 
 
+class _FixedValues(NamedTuple):
+    """The values that the pair programs of a segment fix: the object's pose and the finger's
+    position at the first knot point and the object's pose at the last, each None when free."""
+
+    first_pose: npt.NDArray[np.float64] | None
+    first_finger_position: npt.NDArray[np.float64] | None
+    last_pose: npt.NDArray[np.float64] | None
+
+
+class _ConsecutiveSegmentVariables(NamedTuple):
+    """The variables of the program of two consecutive segments: each segment's pair variables,
+    and the second moments of _tied_pairs of each segment in the program's relaxation."""
+
+    first: _PairVariables
+    second: _PairVariables
+    first_moments: SecondMoments
+    second_moments: SecondMoments
+
+
 class _ContactFaceSetVariables(NamedTuple):
     """The variables of the program of an object state and every finger's contact face: the
     object's over one segment, and, per finger, its variables if it is in contact or None."""
@@ -182,6 +203,7 @@ def plan(
     contact_face_sets: bool,
     num_sampled_paths: int,
     num_mosek_threads: int,
+    consecutive_segment_sets: bool = False,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -193,6 +215,22 @@ def plan(
     object's program, the contact fingers' programs and F = Σⱼ fⱼ, τ = Σⱼ τⱼ, where F and τ are
     the object's summed finger force and torque and fⱼ and τⱼ finger j's.
 
+    With consecutive_segment_sets, which needs pairwise_coupling and one finger, each boundary
+    between segments s and s + 1 also has a set per object edge o → o′ and finger edge σ → σ′
+    across it, holding both segments' pair programs with one moment matrix over both and the
+    products of the quadratic inequalities that are affine on the set's affine set, such as the
+    finger-table constraint at a fixed pose, with the linear inequalities on the finger's position
+    and force, see _add_consecutive_segment_sets. These sets
+    carry the costs, each segment's split ½ and ½ between the sets of its two boundaries, or
+    whole in its one boundary for the first and the last segment, and the pairs carry none. For
+    each segment and pair, the second moments of the finger's position with the segment's
+    variables, summed over the sets on the boundary before the segment, equal those summed over
+    the sets on the boundary after it, see _add_second_moment_ties. Every plan meets these constraints:
+    each plan gives weight 1 to the one set per boundary of its states and the lift of its point,
+    which the set holds since the plan meets both segments' constraints and is continuous at the
+    boundary, and weight 0 to the others. The products hold at every point of the set's program,
+    so at the lift.
+
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
     If pairwise_coupling, _paths_from_pair_weights picks them from the pairs' weights. Otherwise,
     _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
@@ -201,6 +239,13 @@ def plan(
     """
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
+    if consecutive_segment_sets and not (
+        pairwise_coupling and problem.num_fingers == 1 and num_segments >= 2
+    ):
+        raise ValueError(
+            "consecutive_segment_sets needs pairwise_coupling, one finger and at least two "
+            "segments. Set pairwise_coupling=True, or consecutive_segment_sets=False."
+        )
     graph_start = time.time()
     prog = MathematicalProgram()
     object_edges, finger_graphs, pairs = _add_graphs(
@@ -215,12 +260,17 @@ def plan(
         relaxation_method,
         pairwise_coupling,
         contact_face_sets,
+        consecutive_segment_sets,
         num_mosek_threads,
     )
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
     build_wall_time = time.time() - graph_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    if consecutive_segment_sets:
+        # NOTE: With presolve, MOSEK stops with status unknown after 7 iterations on slide_box
+        # with these sets. Without it, it reports optimal.
+        options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_USE", 0)
     result = MosekSolver().Solve(prog, solver_options=options)
     if pairwise_coupling:
         paths = _paths_from_pair_weights(
@@ -264,6 +314,7 @@ def _add_graphs(
     relaxation_method: RelaxationMethod,
     pairwise_coupling: bool,
     contact_face_sets: bool,
+    consecutive_segment_sets: bool,
     num_mosek_threads: int,
 ) -> tuple[
     list[GraphEdge],
@@ -321,7 +372,7 @@ def _add_graphs(
             )
             for segment in range(num_segments)
         ]
-        pair_programs = [
+        pair_programs_and_fixed_values = [
             _pair_programs_by_segment(
                 problem,
                 object_states,
@@ -336,9 +387,13 @@ def _add_graphs(
             )
             for j in range(problem.num_fingers)
         ]
+        pair_programs = [programs for programs, _ in pair_programs_and_fixed_values]
+        fixed_values = [values for _, values in pair_programs_and_fixed_values]
         object_vertices, finger_vertices = _vertices_with_pairs(
             object_vertices_on_paths, finger_vertices_on_paths, pair_programs
         )
+        if consecutive_segment_sets:
+            pair_programs = _without_costs(pair_programs)
         if contact_face_sets:
             pair_programs = _without_costs_of_contact_fingers(pair_programs)
             contact_face_programs = _contact_face_programs_by_segment(
@@ -398,6 +453,8 @@ def _add_graphs(
         [] for _ in finger_graphs
     ]
     transition_verdicts: dict[tuple, bool] = {}
+    consecutive_segment_programs: dict[tuple, StateProgram | None] = {}
+    boundary_sets: list[list[VertexCopy]] = []
     for segment in range(num_segments):
         if contact_face_sets:
             _add_contact_face_sets(
@@ -410,6 +467,26 @@ def _add_graphs(
                         prog, segment, object_edges, finger_edges, pair_programs[j][segment]
                     )
                 )
+                if consecutive_segment_sets and segment > 0:
+                    boundary_sets.append(_add_consecutive_segment_sets(
+                        prog,
+                        problem,
+                        segment - 1,
+                        n,
+                        object_edges,
+                        finger_edges,
+                        pairs[j][segment - 1],
+                        pairs[j][segment],
+                        fixed_values[j],
+                        all_fingers_free,
+                        num_segments,
+                        num_mosek_threads,
+                        consecutive_segment_programs,
+                    ))
+                    if len(boundary_sets) >= 2:
+                        _add_second_moment_ties(
+                            prog, boundary_sets[-2], boundary_sets[-1], pairs[j][segment - 1]
+                        )
                 if segment > 0:
                     _add_transition_constraints(
                         prog,
@@ -733,6 +810,309 @@ def _add_pairwise_coupling(
     return pairs
 
 
+def _without_costs(
+    pair_programs: list[list[dict[tuple[ObjectState, FingerState], StateProgram]]],
+) -> list[list[dict[tuple[ObjectState, FingerState], StateProgram]]]:
+    """Returns pair_programs with every pair's costs removed. Segments that share one dict of pair
+    programs share one dict in the result."""
+    without_costs: dict[int, dict[tuple[ObjectState, FingerState], StateProgram]] = {}
+    for finger_pair_programs in pair_programs:
+        for programs in finger_pair_programs:
+            without_costs.setdefault(
+                id(programs), {pair: p._replace(costs=[]) for pair, p in programs.items()}
+            )
+    return [
+        [without_costs[id(programs)] for programs in finger_pair_programs]
+        for finger_pair_programs in pair_programs
+    ]
+
+
+def _add_consecutive_segment_sets(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    segment: int,
+    n: int,
+    object_edges: list[GraphEdge],
+    finger_edges: list[GraphEdge],
+    first_pairs: dict[tuple[ObjectState, FingerState], VertexCopy],
+    second_pairs: dict[tuple[ObjectState, FingerState], VertexCopy],
+    fixed_values: list[_FixedValues],
+    all_fingers_free: list[bool],
+    num_segments: int,
+    num_mosek_threads: int,
+    programs: dict[tuple, StateProgram | None],
+) -> list[VertexCopy]:
+    """Couples the segment and the next one through a set per object edge o → o′ and finger edge
+    σ → σ′ between them, for one finger.
+
+    Let Q be the set of _consecutive_segment_program for (o, σ, o′, σ′). A set is added when (o, σ)
+    is a pair of the segment, (o′, σ′) a pair of the next segment, and MOSEK does not report Q
+    infeasible. programs holds the programs built so far, None for an infeasible one, and gets
+    each new one.
+
+    - The set has a weight y ≥ 0 and a point z ∈ y Q.
+    - For each object edge o → o′, the weights of its sets sum to the edge's flow, the object
+      variables of the segment in their points sum to the edge's copy of (segment, o), and those
+      of the next segment to its copy of (segment + 1, o′). The same holds for each finger edge.
+    - For each pair (o, σ) of the segment, the weights of the sets with first states (o, σ) sum to
+      the pair's weight, and their variables of the segment to the pair's point. The same holds
+      for each pair (o′, σ′) of the next segment.
+    It returns the sets.
+
+    - Each set carries the costs of its program, in perspective form. The segment's cost has
+      weight ½ in these sets and ½ in the sets of the boundary before it, or 1 when the segment
+      is the first, and the next segment's cost weight ½, or 1 when it is the last.
+
+    Argument. Take a plan with states (o, σ) in the segment and (o′, σ′) in the next one. Its two
+    segments meet the constraints of both pair programs, as in the argument of the pairs, and share
+    the boundary pose and finger position. So Q holds the lift of the plan's point and is feasible,
+    and the plan's edges and pairs are in the graphs, so the set is added. It gets weight 1 and the
+    lift, every other set of the boundary weight 0 and point 0. The plan's edges and pairs have flow
+    and weight 1 and its copies and pair points hold its point, so each sum holds. The perspective
+    cost at weight 1 is the program's cost at the plan's point. Each segment's cost has weights
+    summing to 1 over the boundaries next to it, so the costs of the plan's sets sum to its cost.
+    """
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    boundary_object_edges = [
+        e for e in object_edges if e.u is not None and e.v is not None and e.u.segment == segment
+    ]
+    boundary_finger_edges = [
+        e for e in finger_edges if e.u is not None and e.v is not None and e.u.segment == segment
+    ]
+    cost_weights = (
+        1.0 if segment == 0 else 0.5,
+        1.0 if segment + 1 == num_segments - 1 else 0.5,
+    )
+    sets: list[tuple[GraphEdge, GraphEdge, VertexCopy]] = []
+    for object_edge in boundary_object_edges:
+        for finger_edge in boundary_finger_edges:
+            first = (object_edge.u.state, finger_edge.u.state)
+            second = (object_edge.v.state, finger_edge.v.state)
+            if first not in first_pairs or second not in second_pairs:
+                continue
+            key = (
+                first,
+                second,
+                _rounded(fixed_values[segment]),
+                _rounded(fixed_values[segment + 1]),
+                all_fingers_free[segment],
+                all_fingers_free[segment + 1],
+                cost_weights,
+            )
+            if key not in programs:
+                program = _consecutive_segment_program(
+                    problem,
+                    first,
+                    second,
+                    n,
+                    fixed_values[segment],
+                    fixed_values[segment + 1],
+                    all_fingers_free[segment],
+                    all_fingers_free[segment + 1],
+                    cost_weights,
+                )
+                programs[key] = (
+                    None if _is_infeasible(program.convex_program, options) else program
+                )
+            if programs[key] is None:
+                continue
+            set_copy = _add_pair(prog, segment, (first, second), programs[key])
+            sets.append((object_edge, finger_edge, set_copy))
+
+    def object_entries(v: _PairVariables) -> list[object]:
+        return _object_entries(v.object_variables)
+
+    def finger_entries(v: _PairVariables) -> list[object]:
+        return _finger_entries(v.finger_variables)
+
+    def pair_entries(v: _PairVariables) -> list[object]:
+        return object_entries(v) + finger_entries(v)
+
+    for object_edge in boundary_object_edges:
+        edge_sets = [c for e, _, c in sets if e is object_edge]
+        _add_weighted_sums(prog, edge_sets, object_edge.phi, [
+            (lambda c: object_entries(c.variables.first), object_edge.u, lambda c: _object_entries(c.variables)),
+            (lambda c: object_entries(c.variables.second), object_edge.v, lambda c: _object_entries(c.variables)),
+        ])
+    for finger_edge in boundary_finger_edges:
+        edge_sets = [c for _, e, c in sets if e is finger_edge]
+        _add_weighted_sums(prog, edge_sets, finger_edge.phi, [
+            (lambda c: finger_entries(c.variables.first), finger_edge.u, lambda c: _finger_entries(c.variables)),
+            (lambda c: finger_entries(c.variables.second), finger_edge.v, lambda c: _finger_entries(c.variables)),
+        ])
+    for pair_key, pair in first_pairs.items():
+        pair_sets = [c for _, _, c in sets if c.state[0] == pair_key]
+        _add_weighted_sums(prog, pair_sets, pair.flow, [
+            (lambda c: pair_entries(c.variables.first), pair, lambda c: pair_entries(c.variables)),
+        ])
+    for pair_key, pair in second_pairs.items():
+        pair_sets = [c for _, _, c in sets if c.state[1] == pair_key]
+        _add_weighted_sums(prog, pair_sets, pair.flow, [
+            (lambda c: pair_entries(c.variables.second), pair, lambda c: pair_entries(c.variables)),
+        ])
+    return [c for _, _, c in sets]
+
+
+def _add_weighted_sums(
+    prog: MathematicalProgram,
+    sets: list[VertexCopy],
+    flow: object,
+    entry_sums: list[tuple[Callable[[VertexCopy], list[object]], VertexCopy, Callable[[VertexCopy], list[object]]]],
+) -> None:
+    """Adds Σᵢ yᵢ = flow, and, for each (set_entries, copy, copy_entries) of entry_sums,
+    Σᵢ zᵢ = z for each entry of copy that is a decision variable, where yᵢ and zᵢ are the weight
+    and the scaled entry of set i, and z the scaled entry of copy. set_entries and copy_entries
+    list the entries in the same order."""
+    prog.AddLinearEqualityConstraint(sum(s.flow for s in sets) - flow == 0)
+    for set_entries, copy, copy_entries in entry_sums:
+        for i, entry in enumerate(copy_entries(copy)):
+            if not isinstance(entry, Variable):
+                continue
+            set_sum = sum(s.scaled(set_entries(s)[i]) for s in sets)
+            prog.AddLinearEqualityConstraint(set_sum - copy.scaled(entry) == 0)
+
+
+def _rounded(values: _FixedValues) -> tuple:
+    """Returns the fixed values rounded to 9 decimals, as a key, with None for a free value."""
+    return tuple(None if v is None else tuple(np.round(v, 9)) for v in values)
+
+
+def _consecutive_segment_program(
+    problem: VerticalPlaneProblem,
+    first: tuple[ObjectState, FingerState],
+    second: tuple[ObjectState, FingerState],
+    n: int,
+    first_fixed_values: _FixedValues,
+    second_fixed_values: _FixedValues,
+    first_fingers_free: bool,
+    second_fingers_free: bool,
+    cost_weights: tuple[float, float],
+) -> StateProgram:
+    """Returns the equality coordinates relaxation of the joint program of two consecutive
+    segments, for one finger, with one moment matrix over all its variables and the products of the
+    affine quadratic inequalities with the linear inequalities on the finger's variables, with its
+    costs removed and returned.
+
+    The joint program holds _add_pair_program of the states first in the first segment and of
+    second in the second, each with the segment's fixed values and fingers_free, and the object's
+    pose and the finger's position at the first segment's last knot point equal to those at the
+    second segment's first knot point. Its cost is cost_weights[0] times the first segment's cost
+    plus cost_weights[1] times the second's.
+    """
+    prog = MathematicalProgram()
+    first_variables = _add_pair_program(
+        prog, problem, *first, n, True, first_fingers_free, *first_fixed_values
+    )
+    num_first_variables = prog.num_vars()
+    second_variables = _add_pair_program(
+        prog, problem, *second, n, True, second_fingers_free, *second_fixed_values
+    )
+    second_ids = {v.get_id() for v in prog.decision_variables()[num_first_variables:]}
+    for cost in prog.quadratic_costs():
+        is_second = all(v.get_id() in second_ids for v in cost.variables())
+        weight = cost_weights[1] if is_second else cost_weights[0]
+        e = cost.evaluator()
+        prog.RemoveCost(cost)
+        prog.AddQuadraticCost(
+            weight * e.Q(), weight * e.b(), weight * e.c(), cost.variables(), is_convex=True
+        )
+    if len(prog.quadratic_costs()) != len(prog.GetAllCosts()):
+        raise ValueError("_consecutive_segment_program weighs only quadratic costs.")
+    for a, b in zip(
+        first_variables.object_variables.poses[-1], second_variables.object_variables.poses[0]
+    ):
+        prog.AddLinearEqualityConstraint(b - a == 0)
+    for a, b in zip(first_variables.finger_variables.xs[-1], second_variables.finger_variables.xs[0]):
+        prog.AddLinearEqualityConstraint(b - a == 0)
+    finger_variables = [
+        e
+        for variables in (first_variables, second_variables)
+        for e in _finger_entries(variables.finger_variables)
+        if isinstance(e, Variable)
+    ]
+    first_pairs = _tied_pairs(first_variables)
+    relaxation, moments = make_relaxation_and_second_moments(
+        prog,
+        [Variables(prog.decision_variables())],
+        "pivot",
+        Variables(finger_variables),
+        first_pairs + _tied_pairs(second_variables),
+    )
+    costs = relaxation.GetAllCosts()
+    for cost in costs:
+        relaxation.RemoveCost(cost)
+    if moments is None:
+        empty = SecondMoments(np.zeros((0, 0)), np.zeros(0, dtype=object), np.zeros(0, dtype=bool))
+        first_moments, second_moments = empty, empty
+    else:
+        k = len(first_pairs)
+        first_moments = moments._replace(
+            coefficients=moments.coefficients[:k], is_held=moments.is_held[:k]
+        )
+        second_moments = moments._replace(
+            coefficients=moments.coefficients[k:], is_held=moments.is_held[k:]
+        )
+    return StateProgram(
+        _ConsecutiveSegmentVariables(
+            first_variables, second_variables, first_moments, second_moments
+        ),
+        relaxation,
+        costs,
+    )
+
+
+def _tied_pairs(variables: _PairVariables) -> list[tuple[Variable, Variable]]:
+    """Returns the pairs of a segment's variables whose second moments the sets of the segment's
+    two boundaries share: each entry of the finger's position with each variable of the segment,
+    in the order of _object_entries and _finger_entries."""
+    entries = [
+        e
+        for e in _object_entries(variables.object_variables)
+        + _finger_entries(variables.finger_variables)
+        if isinstance(e, Variable)
+    ]
+    unique = list({e.get_id(): e for e in entries}.values())
+    positions = list(
+        {e.get_id(): e for e in variables.finger_variables.xs.flatten() if isinstance(e, Variable)}.values()
+    )
+    return [(x, e) for x in positions for e in unique]
+
+
+def _add_second_moment_ties(
+    prog: MathematicalProgram,
+    earlier_sets: list[VertexCopy],
+    later_sets: list[VertexCopy],
+    segment_pairs: dict[tuple[ObjectState, FingerState], VertexCopy],
+) -> None:
+    """Adds, for each pair (o, σ) of a segment, that the second moments of _tied_pairs of the
+    segment, summed over the sets of the boundary before the segment whose second states are
+    (o, σ), equal those summed over the sets of the boundary after it whose first states are
+    (o, σ). Each set's second moments are scaled by its weight. Only the pairs that every one of
+    these sets holds are tied.
+
+    Argument. In a plan, the sets of the plan's states on the two boundaries have weight 1 and hold
+    the lift of the plan's point, which has the same second moments of the segment on both sides,
+    and every other set has weight 0 and point 0.
+    """
+    for pair_key in segment_pairs:
+        left = [c for c in earlier_sets if c.state[1] == pair_key]
+        right = [c for c in later_sets if c.state[0] == pair_key]
+        if not left or not right:
+            continue
+        sides = [(c, c.variables.second_moments, 1.0) for c in left] + [
+            (c, c.variables.first_moments, -1.0) for c in right
+        ]
+        is_held = np.all([m.is_held for _, m, _ in sides], axis=0)
+        if not is_held.any():
+            continue
+        A = np.hstack([sign * m.coefficients[is_held] for _, m, sign in sides])
+        scaled = np.concatenate(
+            [np.array([c.scaled(v) for v in m.variables], dtype=object) for c, m, _ in sides]
+        )
+        prog.AddLinearEqualityConstraint(A, np.zeros(A.shape[0]), scaled)
+
+
 def _pair_programs_by_segment(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
@@ -744,9 +1124,9 @@ def _pair_programs_by_segment(
     initial_values: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     final_pose_values: npt.NDArray[np.float64],
     num_mosek_threads: int,
-) -> list[dict[tuple[ObjectState, FingerState], StateProgram]]:
+) -> tuple[list[dict[tuple[ObjectState, FingerState], StateProgram]], list[_FixedValues]]:
     """Returns, per segment, the program of each pair of an object state and a finger state that
-    can occur together, as _pair_programs builds them.
+    can occur together, as _pair_programs builds them, and the values the programs fix.
 
     - In the first segment, initial_values fixes the object's pose and the finger's position at
       the first knot point.
@@ -761,6 +1141,7 @@ def _pair_programs_by_segment(
     first_pose, first_finger_position = initial_values
     cache: dict[tuple, dict[tuple[ObjectState, FingerState], StateProgram]] = {}
     by_segment = []
+    fixed_values: list[_FixedValues] = []
     for segment in range(num_segments):
         last_pose = final_pose_values if segment == num_segments - 1 else None
         key = tuple(
@@ -782,13 +1163,14 @@ def _pair_programs_by_segment(
             )
         pair_programs = cache[key]
         by_segment.append(pair_programs)
+        fixed_values.append(_FixedValues(first_pose, first_finger_position, last_pose))
         first_pose = _value_fixed_in_all(
             pair_programs.values(), lambda variables: variables.object_variables.poses[-1]
         )
         first_finger_position = _value_fixed_in_all(
             pair_programs.values(), lambda variables: variables.finger_variables.xs[-1]
         )
-    return by_segment
+    return by_segment, fixed_values
 
 
 def _value_fixed_in_all(
@@ -957,11 +1339,51 @@ def _pair_program(
     equalities fix, so its moment matrices can be positive definite.
     """
     pair_prog = MathematicalProgram()
+    obj, finger = _add_pair_program(
+        pair_prog,
+        problem,
+        object_state,
+        finger_state,
+        n,
+        with_object_cost,
+        fingers_free,
+        first_pose,
+        first_finger_position,
+        last_pose,
+        previous_object_state,
+    )
+    return _relaxed_state_program(
+        pair_prog,
+        _PairVariables(obj, finger),
+        _consecutive_knot_point_variables(
+            lambda k: _object_entries(obj, k) + _finger_entries(finger, k), n
+        ),
+        RelaxationMethod.EQUALITY_COORDINATES,
+    )
+
+
+def _add_pair_program(
+    pair_prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    object_state: ObjectState,
+    finger_state: FingerState,
+    n: int,
+    with_object_cost: bool,
+    fingers_free: bool,
+    first_pose: npt.NDArray[np.float64] | None,
+    first_finger_position: npt.NDArray[np.float64] | None,
+    last_pose: npt.NDArray[np.float64] | None,
+    previous_object_state: ObjectState | None = None,
+) -> _PairVariables:
+    """Adds the joint program of _pair_program to pair_prog, unrelaxed, and returns its variables.
+    Without with_object_cost, it removes the costs of pair_prog over only the object's variables."""
     obj = add_object_segment_variables(pair_prog, problem, object_state, n)
     add_object_segment_constraints(pair_prog, problem, object_state, obj)
     if not with_object_cost:
+        object_ids = {e.get_id() for e in _object_entries(obj) if isinstance(e, Variable)}
         for cost in pair_prog.GetAllCosts():
-            pair_prog.RemoveCost(cost)
+            if all(v.get_id() in object_ids for v in cost.variables()):
+                pair_prog.RemoveCost(cost)
     finger = add_finger_segment_constraints(pair_prog, problem, finger_state, n)
     for pose, x in zip(obj.poses, finger.xs):
         add_finger_table_constraint(pair_prog, problem, pose, x, finger_state.beyond_table_edge)
@@ -993,14 +1415,7 @@ def _pair_program(
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
         for pose in obj.poses:
             _add_orientation_of_face_on_table(pair_prog, problem, object_state.index, pose)
-    return _relaxed_state_program(
-        pair_prog,
-        _PairVariables(obj, finger),
-        _consecutive_knot_point_variables(
-            lambda k: _object_entries(obj, k) + _finger_entries(finger, k), n
-        ),
-        RelaxationMethod.EQUALITY_COORDINATES,
-    )
+    return _PairVariables(obj, finger)
 
 
 def _without_costs_of_contact_fingers(

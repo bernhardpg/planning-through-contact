@@ -88,9 +88,35 @@ class QuadraticCostPart(NamedTuple):
     c: float
 
 
+class SecondMoments(NamedTuple):
+    """The second moments of pairs of variables, as linear functions of a relaxation's variables:
+    the second moment of pair k is coefficients[k] · variables, and is_held[k] says whether the
+    relaxation holds it (both variables need second moments and share a group)."""
+
+    coefficients: npt.NDArray[np.float64]
+    variables: npt.NDArray[np.object_]
+    is_held: npt.NDArray[np.bool_]
+
+
 def make_relaxation(
-    prog: MathematicalProgram, variable_groups: list[Variables], model: str
+    prog: MathematicalProgram,
+    variable_groups: list[Variables],
+    model: str,
+    affine_quadratic_products_with: Variables | None = None,
 ) -> MathematicalProgram:
+    """Returns the relaxation of make_relaxation_and_second_moments, without the second moments."""
+    return make_relaxation_and_second_moments(
+        prog, variable_groups, model, affine_quadratic_products_with, []
+    )[0]
+
+
+def make_relaxation_and_second_moments(
+    prog: MathematicalProgram,
+    variable_groups: list[Variables],
+    model: str,
+    affine_quadratic_products_with: Variables | None,
+    pairs: list[tuple[Variable, Variable]],
+) -> tuple[MathematicalProgram, SecondMoments | None]:
     """Returns the moment relaxation of prog, with one moment matrix for every group of
     variable_groups. model is not used.
 
@@ -100,6 +126,11 @@ def make_relaxation(
     moments must be convex. If the linear equalities of prog have no solution, the relaxation is a
     program over the variables of prog with one constraint that no point satisfies, so that a solver
     reports it infeasible.
+
+    If affine_quadratic_products_with is given, the relaxation also holds the products of
+    _add_affine_quadratic_products, with the linear inequalities over those variables. It also
+    returns the second moments of pairs, read from the first group that holds each pair, or None
+    when the linear equalities have no solution.
     """
     x = prog.decision_variables()
     n = len(x)
@@ -130,7 +161,7 @@ def make_relaxation(
         prog, index, [sorted(index[v.get_id()] for v in g) for g in variable_groups], cost_parts
     )
     if not _equalities_have_a_solution(H):
-        return _infeasible_program(x)
+        return _infeasible_program(x), None
     xstar, N_all, D = affine_set(prog, index, H, n)
     groups = [Group(g, H, xstar, N_all, D, needed) for g in group_lists]
 
@@ -158,6 +189,8 @@ def make_relaxation(
     rows.add(G[:, 1:], -G[:, 0], np.arange(n), equality=False)
 
     _add_products_of_inequalities(rows, prog, index, groups, G, B)
+    if affine_quadratic_products_with is not None:
+        _add_affine_quadratic_products(rows, prog, index, groups, G, affine_quadratic_products_with)
     _add_quadratic_constraints(rows, prog, index, groups, owner)
     _add_bounds_on_second_moments(rows, prog, index, groups, owner)
 
@@ -193,7 +226,20 @@ def make_relaxation(
     relaxation.AddLinearCost(cost[nonzero], constant, z[nonzero])
     for part in convex_parts:
         _add_convex_quadratic_cost(relaxation, part, x)
-    return relaxation
+    coefficients = np.zeros((len(pairs), num_z))
+    is_held = np.zeros(len(pairs), dtype=bool)
+    for k, (vi, vj) in enumerate(pairs):
+        i, j = sorted((index[vi.get_id()], index[vj.get_id()]))
+        if (i, j) not in owner:
+            continue
+        group = groups[owner[(i, j)]]
+        C = np.zeros((1 + group.m, 1 + group.m))
+        C[1 + group.pos[i], 1 + group.pos[j]] += 0.5
+        C[1 + group.pos[j], 1 + group.pos[i]] += 0.5
+        coefficients[k, group.s_cols()] = group.reduce(C)
+        is_held[k] = True
+    used = np.flatnonzero(np.abs(coefficients).max(axis=0, initial=0.0) > 0)
+    return relaxation, SecondMoments(coefficients[:, used], z[used], is_held)
 
 
 class _Rows:
@@ -823,3 +869,79 @@ def _add_products_of_inequalities(
         products = np.einsum("ka,kb->kab", forms[p], forms[q])
         coefficients = _upper_triangle_coefficients(0.5 * products, group.iu)
         rows.add(coefficients, np.zeros(len(p)), group.s_cols(), equality=False)
+
+
+def _add_affine_quadratic_products(
+    rows: _Rows,
+    prog: MathematicalProgram,
+    index: dict[int, int],
+    groups: list[Group],
+    G: npt.NDArray[np.float64],
+    multiplied_variables: Variables,
+) -> None:
+    """Adds, in each group, the product of each quadratic inequality q(x) ≥ 0 that is affine on the
+    group's affine set with each linear inequality c + aᵀx ≥ 0 of the group whose variables all
+    need second moments and are in multiplied_variables.
+
+    Both factors are nonnegative at every feasible x, so q(x)(c + aᵀx) ≥ 0 holds there. On the
+    group's affine set, x_g = T[1:] (1, u), q is an affine form q̂ᵀ(1, u) and the linear inequality
+    a form ĝᵀ(1, u), and the product is the row q̂ᵀ S_g ĝ ≥ 0 on the moment matrix S_g of (1, u).
+    """
+    n = len(prog.decision_variables())
+    multiplied = np.zeros(n, dtype=bool)
+    for v in multiplied_variables:
+        multiplied[index[v.get_id()]] = True
+    for group in groups:
+        if group.d == 0:
+            continue
+        g_set = set(group.g.tolist())
+        affine_forms = []
+        for binding in prog.quadratic_constraints():
+            cols = _columns(binding, index)
+            if not set(cols.tolist()) <= g_set:
+                continue
+            positions = [group.pos[int(i)] for i in cols]
+            if group.num_v and np.abs(group.V[positions]).max() > RANK_TOL:
+                continue
+            e = binding.evaluator()
+            lo, hi = e.lower_bound()[0], e.upper_bound()[0]
+            if lo == hi:
+                continue
+            C = np.zeros((1 + group.m, 1 + group.m))
+            pos = np.array([1 + group.pos[int(i)] for i in cols])
+            np.add.at(C, (pos[:, None], pos[None, :]), 0.5 * np.asarray(e.Q()))
+            np.add.at(C[0], pos, 0.5 * e.b())
+            np.add.at(C[:, 0], pos, 0.5 * e.b())
+            M = group.T.T @ C @ group.T
+            if np.abs(M[1:, 1:]).max(initial=0.0) > 1e-9:
+                continue
+            form = 2 * M[0]
+            form[0] = M[0, 0]
+            if np.isfinite(lo):
+                affine_forms.append(form - lo * np.eye(1, len(form))[0])
+            if np.isfinite(hi):
+                affine_forms.append(hi * np.eye(1, len(form))[0] - form)
+        affine_forms = [f for f in affine_forms if np.abs(f[1:]).max() > RANK_TOL]
+        if not affine_forms:
+            continue
+        outside = np.ones(n, dtype=bool)
+        outside[group.g] = False
+        inside = ~np.any(G[:, 1:][:, outside] != 0, axis=1)
+        support = G[inside][:, 1 + group.g] != 0
+        determined = np.abs(group.V).max(axis=1, initial=0.0) <= RANK_TOL
+        allowed = determined & multiplied[group.g]
+        ok = ~np.any(support & ~allowed[None, :], axis=1)
+        linear_forms = G[inside][ok][:, np.concatenate([[0], 1 + group.g])] @ group.T
+        linear_forms = linear_forms[np.abs(linear_forms[:, 1:]).max(axis=1) > RANK_TOL]
+        if len(linear_forms) == 0:
+            continue
+        # Each form is scaled to a largest coefficient of 1, which leaves its inequality unchanged.
+        affine_forms = np.array(affine_forms)
+        affine_forms = affine_forms / np.abs(affine_forms).max(axis=1)[:, None]
+        linear_forms = linear_forms / np.abs(linear_forms).max(axis=1)[:, None]
+        products = np.einsum("ka,lb->klab", affine_forms, linear_forms).reshape(
+            -1, 1 + group.d, 1 + group.d
+        )
+        products = 0.5 * (products + products.transpose(0, 2, 1))
+        coefficients = _upper_triangle_coefficients(0.5 * products, group.iu)
+        rows.add(coefficients, np.zeros(len(products)), group.s_cols(), equality=False)
