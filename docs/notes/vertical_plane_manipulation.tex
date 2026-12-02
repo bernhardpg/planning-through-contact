@@ -583,6 +583,116 @@ check fails, since it is not added there. The remaining gap of about 2.5 comes a
 mixing, now between sequences that all slide: in segment 4, flows of 0.355 and 0.038 slide in
 opposite directions.
 
+\section{Branch-and-bound on the box's states}
+\label{sec:branch_and_bound}
+
+Section~\ref{sec:slide_gap} found that on variants 4 to 7 the relaxation of one sequence of the
+box's states is tight, and that the graph's gap comes from flows that mix several sequences. If
+we forbid the mixing by deciding which state the box takes in some segments, the bound should rise
+to the value of the cheapest sequence. Branch-and-bound does this one decision at a time, and only
+where the flows mix. The script is \path{scripts/gap_study/branch_and_bound.py}, with Mosek on 2
+threads and the cut of Section~\ref{sec:slide_gap} where its check holds.
+
+\paragraph{A node.} Write $v = (s, \sigma)$ for the vertex of the box's graph at segment $s$ and
+state $\sigma$, and $\varphi_v = \sum_{e \to v} \varphi_e$ for the flow into it, summed over the
+edges that enter $v$. A node is a set of restrictions, each of the form $\varphi_v = 1$ (the box
+takes state $\sigma$ in segment $s$) or $\varphi_v = 0$ (it does not). The node's program is the
+graph's program with these linear equalities, and its value is $L_{\mathrm{node}}$. The root has
+no restrictions, so its value is the graph's $L$.
+
+\paragraph{Why $L_{\mathrm{node}}$ bounds every plan in the node.} A plan takes one state per
+segment, so it is a path through the box's graph. Its lift into the relaxation gives flow 1 to the
+edges of the path and 0 to the others, and it meets every constraint of the graph (the cut
+included, as argued in Section~\ref{sec:slide_gap}). In the lift, $\varphi_v = 1$ if the plan
+takes state $\sigma$ in segment $s$, and 0 otherwise. A plan in the node meets all the node's
+restrictions, so its lift is a point of the node's program with the plan's cost. Hence
+$L_{\mathrm{node}}$ is at most the cost of every plan in the node.
+
+\paragraph{Branching.} A node whose $L_{\mathrm{node}}$ is below the best plan's cost $U$ is split
+on one vertex $v$ into two children, one with $\varphi_v = 1$ and one with $\varphi_v = 0$. Each
+plan of the node takes state $\sigma$ in segment $s$ or does not, so it is in exactly one child.
+Starting from the root, which holds every plan, every plan therefore stays in one open node or in
+one node that was dropped for one of the reasons below. We branch on the vertex whose flow is
+closest to $0.5$. That vertex carries the largest share of flow that disagrees with the other
+sequences, so both children change the solution the most.
+
+If every $\varphi_v$ of the box is 0 or 1, exactly one vertex per segment has flow 1, so the box's
+flow follows one sequence and nothing mixes. The node then branches on the fingers' vertices in
+the same way. If those flows are also all 0 or 1, the node is a leaf: it stands for one sequence of
+states of the box and the fingers, and its remaining gap is the gap of the relaxation of that one
+sequence, which no branching on states can remove.
+
+\paragraph{Pruning and the global bound.} A node with $L_{\mathrm{node}} \ge U$ is dropped, since
+no plan in it is cheaper than the best plan found. A node whose program Mosek reports infeasible
+holds no plan and is dropped too. The global lower bound is the minimum, over the open nodes, of
+their parent's $L_{\mathrm{node}}$, and over the leaves, of their $L_{\mathrm{node}}$. Every plan
+lies in one of these nodes, so it costs at least the global bound. The open node of lowest
+parent's value is solved next. The loop stops when $(U - L)/U < 1\,\%$, with $L$ the global bound,
+or when no open node is left, or at a limit on nodes or time.
+
+\paragraph{The best plan $U$.} Every node rounds its sequence of largest pair weight and up to 5
+sampled sequences, as the graph does, and skips sequences rounded at earlier nodes. A plan whose
+SNOPT solve succeeds updates $U$. The restriction used in rounding has the constraint that a box
+flat or overhanging on face $i$ has the rotation that puts face $i$ on the table. Every feasible
+pose meets it, so the restriction stays valid. The rounding of Section~\ref{sec:slide_gap}, without it, found no plan
+on variants 4 and 7.
+
+\paragraph{One program for all nodes.} The program is built once, with a linear constraint
+$0 \le \varphi_v \le 1$ per vertex of every graph, which holds at every plan's lift. A node sets
+the bounds of these constraints to $[1, 1]$, $[0, 0]$ or $[0, 1]$ and Mosek solves the same
+program again. Nodes therefore cost only Mosek's time and the rounding, not the 70 to 80\,s of
+building.
+
+\paragraph{Results.} The table lists the root's bounds, the final bounds, the nodes solved, and
+the total Mosek time and wall time (building included). Figure~\ref{fig:branch_and_bound} shows
+the global $L$ and $U$ against the nodes solved.
+
+\begin{center}
+\begin{tabular}{lrrrrrrrr}
+  case & root $L$ & root $U$ & nodes & final $L$ & final $U$ & gap & Mosek & wall \\
+  \hline
+  variant 4 & 41.02 & -- & 3 & 43.38 & 43.49 & 0.2\,\% & 51\,s & 127\,s \\
+  variant 5 & 40.99 & 44.69 & 3 & 43.35 & 43.60 & 0.6\,\% & 52\,s & 136\,s \\
+  variant 6 & 43.68 & 65.81 & 3 & 43.89 & 44.53 & 1.4\,\% & 40\,s & 115\,s \\
+  variant 7 & 41.00 & -- & 3 & 43.38 & 43.47 & 0.2\,\% & 51\,s & 139\,s \\
+  pivot, one finger & 55.34 & 65.71 & 3 & 55.48 & 65.71 & 15.6\,\% & 2\,s & 12\,s \\
+  CARDROW
+\end{tabular}
+\end{center}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{figures/branch_and_bound_bounds.png}
+  \caption{The global lower bound $L$ and the best plan's cost $U$ after each node solved. The
+  dashed line is the best $U$ known for the variants.}
+  \label{fig:branch_and_bound}
+\end{figure}
+
+\paragraph{Variants 4 to 7: three nodes each.} On variant 4, the root's flow into pivoting on
+corner 0 in segment 1 is 0.603, and the rest slides in segment 1. The child where the box slides
+in segment 1 ($\varphi_v = 0$ for the pivot) has all flows 0 or 1 and $L_{\mathrm{node}} = 43.47$,
+the value of the restriction to the best sequence (Section~\ref{sec:slide_gap}), and its rounding
+gives $U = 43.49$. The child where the box pivots in segment 1 has $L_{\mathrm{node}} = 43.38$,
+with a flow of 0.168 left that slides in segment 4. The gap is then $0.2\,\%$ and the loop stops
+with that node still open. Variant 7 is the mirror image and gives the same numbers. On variant
+5 the cheapest plan slides in segment 4 instead, and the child without the pivot in segment 1 is
+pruned at 44.12. On variant 6 the root already puts 0.979 on sliding in segment 1. The child
+without it is pruned at 51.62, and the child with it is a leaf at 43.89 against $U = 44.53$. Its
+1.4\,\% is the gap of the relaxation of one sequence, so branching on states stops there. In
+all four variants $U$ matches the best plan known from the rounding that fixes the box's states,
+and the gap of 5.7 to 6.0\,\% at the root falls to 0.2 to 1.4\,\% in three nodes, in about
+2 minutes, of which 70 to 80\,s are building.
+
+\paragraph{One-finger pivot: the gap is inside one sequence.} At the root the box's flow is 0.969
+on pivoting in segment 2. The child that pivots there is a leaf: every flow of the box and the
+finger is 0 or 1, and $L_{\mathrm{node}} = 55.48$, the restriction's value on the sequence of the
+best plan. The other child is pruned at 72.54. The remaining gap of 15.6\,\% is the gap of the
+relaxation of that one sequence, against $U = 65.71$, and branching on states cannot close it. The
+relaxation of the sequence itself must get tighter, as for the hand-picked pivot in
+Section~\ref{sec:gaps}.
+
+CARDPARAGRAPH
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions

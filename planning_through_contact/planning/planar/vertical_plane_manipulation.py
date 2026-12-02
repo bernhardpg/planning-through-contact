@@ -354,6 +354,29 @@ def add_object_pose_constraints(
         prog.AddLinearConstraint(far_corner[0] >= problem.table_edge_x)
 
 
+def add_orientation_of_face_on_table(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    face: int,
+    pose: npt.NDArray[np.object_],
+) -> None:
+    """Adds cos θ = −n_z and sin θ = −n_x for the pose (x, z, cos θ, sin θ), where θ is the
+    object's angle and n = (n_x, n_z) the outward normal of the face in the object's frame B.
+
+    This is the one rotation R(θ) from B to the world frame W with R n = (0, −1). Every pose of a
+    convex object with both corners of the face at height 0 and the other corners at or above
+    height 0 has this rotation. The two corners fix the face's direction in W up to its sign. The
+    object lies on the inner side of the face, which is above it, and that fixes the sign.
+
+    NOTE: A semidefinite relaxation of the corners' heights and cos² θ + sin² θ = 1 does not
+    imply this constraint. The corners' heights only put (cos θ, sin θ) on the ray through that
+    rotation, and the relaxation keeps cos² θ + sin² θ = 1 only on the second moments, so the first
+    moments can lie inside the unit disk.
+    """
+    _, _, normal = problem.face(face)
+    prog.AddLinearEqualityConstraint(np.eye(2), -np.array([normal[1], normal[0]]), pose[2:])
+
+
 class SnoptSolution(NamedTuple):
     """SNOPT's verdict, cost and wall time, and the knot points ordered as in knot_point_values."""
 
@@ -546,7 +569,12 @@ def _add_segment(
     n: int,
 ) -> tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]:
     """Adds one segment of the nonconvex program and returns the object's variables and the
-    fingers' positions and forces, indexed [finger, knot point]."""
+    fingers' positions and forces, indexed [finger, knot point].
+
+    When the object is flat or overhanging on face i, every pose also meets
+    add_orientation_of_face_on_table for face i. Every feasible pose of the state meets it, so the
+    nonconvex program does not change, and its relaxation gets tighter.
+    """
     obj = add_object_segment_variables(prog, problem, object_state, n)
     xs = np.zeros((problem.num_fingers, n, 2), dtype=object)
     fs = np.zeros((problem.num_fingers, n, 2), dtype=object)
@@ -583,6 +611,9 @@ def _add_segment(
             prog.AddConstraint(obj.finger_forces[k][row] - total[row] == 0)
         prog.AddConstraint(obj.finger_torques[k] - torque[k] == 0)
     add_object_segment_constraints(prog, problem, object_state, obj)
+    if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
+        for pose in obj.poses:
+            add_orientation_of_face_on_table(prog, problem, object_state.index, pose)
     return obj, xs, fs
 
 
