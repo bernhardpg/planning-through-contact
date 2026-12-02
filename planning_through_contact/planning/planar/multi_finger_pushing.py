@@ -231,20 +231,20 @@ class SnoptSolution(NamedTuple):
     knot_points: list[npt.NDArray[np.float64]]
 
 
-def solve_mode_sequence_with_snopt(
+def build_mode_sequence_program(
     problem: MultiFingerPushingProblem,
     modes: list[Mode],
     num_knot_points_per_mode: int,
     initial_pose_and_fingers: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
-    initial_guess: list[npt.NDArray[np.float64]],
-) -> SnoptSolution:
-    """Solves the nonconvex program of a sequence of modes with SNOPT, started from initial_guess.
+    target_finger_positions: npt.NDArray[np.float64] | None,
+) -> tuple[MathematicalProgram, list[list[KnotPoint]]]:
+    """Returns the nonconvex program of a sequence of modes and its knot points, per mode.
 
     The last knot point of each mode and the first of the next have the same object pose and
     finger positions. The first knot point has the values (p, cos θ, sin θ, x₀, …) of
-    initial_pose_and_fingers, and the last has the object pose (p, cos θ, sin θ) of target_pose.
-    initial_guess has one entry per knot point, ordered as KnotPoint.full().
+    initial_pose_and_fingers, and the last has the object pose (p, cos θ, sin θ) of target_pose
+    and, if given, the finger positions (x₀, …) of target_finger_positions.
     """
     prog = MathematicalProgram()
     knots_per_mode = [
@@ -260,7 +260,34 @@ def solve_mode_sequence_with_snopt(
         knots_per_mode[0][0].object_pose_and_fingers(), initial_pose_and_fingers
     )
     prog.AddLinearEqualityConstraint(knots_per_mode[-1][-1].object_pose(), target_pose)
+    if target_finger_positions is not None:
+        prog.AddLinearEqualityConstraint(
+            knots_per_mode[-1][-1].xs.flatten(), target_finger_positions.flatten()
+        )
+    return prog, knots_per_mode
 
+
+def solve_mode_sequence_with_snopt(
+    problem: MultiFingerPushingProblem,
+    modes: list[Mode],
+    num_knot_points_per_mode: int,
+    initial_pose_and_fingers: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    target_finger_positions: npt.NDArray[np.float64] | None,
+    initial_guess: list[npt.NDArray[np.float64]],
+) -> SnoptSolution:
+    """Solves the program of build_mode_sequence_program with SNOPT, started from initial_guess.
+
+    initial_guess has one entry per knot point, ordered as KnotPoint.full().
+    """
+    prog, knots_per_mode = build_mode_sequence_program(
+        problem,
+        modes,
+        num_knot_points_per_mode,
+        initial_pose_and_fingers,
+        target_pose,
+        target_finger_positions,
+    )
     all_knots = [knot for knots in knots_per_mode for knot in knots]
     guess = np.zeros(prog.num_vars())
     for knot, values in zip(all_knots, initial_guess):
@@ -310,12 +337,15 @@ def add_contact_position_constraints(
     x: npt.NDArray[np.object_],
     face_idx: int,
 ) -> None:
-    """Adds x on face i, offset by r along nᵢ."""
+    """Adds x on face i, offset by r along nᵢ, and beyond each face that meets face i at a reflex
+    vertex, as add_free_constraints describes."""
     start, end, normal = finger_model.face(face_idx)
     tangent = np.array([-normal[1], normal[0]])
     prog.AddLinearEqualityConstraint(normal @ x, normal @ start + finger_model.finger_radius)
     prog.AddLinearConstraint(tangent @ x >= tangent @ start)
     prog.AddLinearConstraint(tangent @ x <= tangent @ end)
+    for other_face_idx in faces_across_reflex_vertices(finger_model, face_idx):
+        _add_beyond_face_constraint(prog, finger_model, x, other_face_idx)
 
 
 def add_contact_force_constraints(
@@ -341,11 +371,46 @@ def add_free_constraints(
     x: npt.NDArray[np.object_],
     face_idx: int,
 ) -> None:
-    """Adds nᵢᵀx ≥ nᵢᵀvᵢ + r and the workspace bounds on x."""
-    start, _, normal = finger_model.face(face_idx)
+    """Adds nⱼᵀx ≥ nⱼᵀvⱼ + r for face j = i and each face j that meets face i at a reflex vertex,
+    and the workspace bounds on x.
+
+    For a convex polygon, the half-plane of face i excludes the object. For a polygon whose
+    reflex vertices each join two faces whose half-planes together exclude it, such as a T, the
+    intersection with the half-planes across the reflex vertices does.
+    """
     bound = finger_model.workspace_half_width
-    prog.AddLinearConstraint(normal @ x >= normal @ start + finger_model.finger_radius)
+    for other_face_idx in [face_idx, *faces_across_reflex_vertices(finger_model, face_idx)]:
+        _add_beyond_face_constraint(prog, finger_model, x, other_face_idx)
     prog.AddBoundingBoxConstraint(-bound, bound, x)
+
+
+def faces_across_reflex_vertices(finger_model: FingerModel, face_idx: int) -> list[int]:
+    """Returns the neighbouring faces of face i that meet it at a reflex vertex, one where the
+    counterclockwise boundary turns clockwise."""
+    num_faces = finger_model.num_faces
+    previous_idx, next_idx = (face_idx - 1) % num_faces, (face_idx + 1) % num_faces
+
+    def turns_clockwise(first_idx: int, second_idx: int) -> bool:
+        first_start, first_end, _ = finger_model.face(first_idx)
+        second_start, second_end, _ = finger_model.face(second_idx)
+        a, b = first_end - first_start, second_end - second_start
+        return a[0] * b[1] - a[1] * b[0] < 0
+
+    return [
+        other_idx
+        for other_idx, is_reflex in (
+            (previous_idx, turns_clockwise(previous_idx, face_idx)),
+            (next_idx, turns_clockwise(face_idx, next_idx)),
+        )
+        if is_reflex
+    ]
+
+
+def _add_beyond_face_constraint(
+    prog: MathematicalProgram, finger_model: FingerModel, x: npt.NDArray[np.object_], face_idx: int
+) -> None:
+    start, _, normal = finger_model.face(face_idx)
+    prog.AddLinearConstraint(normal @ x >= normal @ start + finger_model.finger_radius)
 
 
 def _add_quasi_static_dynamics(

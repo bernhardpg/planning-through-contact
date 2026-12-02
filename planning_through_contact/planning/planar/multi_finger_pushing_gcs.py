@@ -166,7 +166,8 @@ def plan(
         pushing_gcs.num_knot_points_per_vertex,
         pushing_gcs.source.set().x(),
         pushing_gcs.target.set().x(),
-        restricted_knot_points,
+        target_finger_positions=None,
+        initial_guess=restricted_knot_points,
     )
     n = pushing_gcs.num_knot_points_per_vertex
 

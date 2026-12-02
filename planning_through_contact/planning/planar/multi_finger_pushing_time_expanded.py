@@ -135,7 +135,8 @@ def plan(
         n,
         np.concatenate([_pose_values(initial_pose), initial_finger_positions.flatten()]),
         _pose_values(target_pose),
-        relaxed_knot_points,
+        target_finger_positions=None,
+        initial_guess=relaxed_knot_points,
     )
     return PlanResult(
         relaxed_cost=result.get_optimal_cost(),
