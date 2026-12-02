@@ -141,6 +141,7 @@ class PlanResult(NamedTuple):
     relaxed_mosek_rescode and relaxed_mosek_solution_status are MOSEK's response code and solution
     status.
     graph_build_wall_time includes the solves that check which pair sets are infeasible.
+    rounding_wall_time is the wall time of the restrictions and SNOPT solves of all candidates.
     num_pairs_per_segment counts the pairs of each segment, summed over the fingers, and
     num_contact_face_sets_per_segment the sets of _add_contact_face_coupling, or is empty without
     them.
@@ -157,6 +158,7 @@ class PlanResult(NamedTuple):
     num_pairs_per_segment: list[int]
     num_contact_face_sets_per_segment: list[int]
     candidates: list[RoundingCandidate]
+    rounding_wall_time: float
 
     @property
     def best(self) -> RoundingCandidate:
@@ -333,11 +335,13 @@ def plan(
         )
         for object_path, finger_paths in paths
     ]
+    rounding_start = time.time()
     restrictions_and_roundings = (
         list(rounding_executor.map(_restriction_and_rounding, *zip(*rounding_arguments)))
         if rounding_executor is not None and rounding_arguments
         else [_restriction_and_rounding(*arguments) for arguments in rounding_arguments]
     )
+    rounding_wall_time = time.time() - rounding_start
     candidates = [
         RoundingCandidate(
             i == 0,
@@ -362,6 +366,7 @@ def plan(
         num_pairs_per_segment=[sum(len(finger_pairs[s]) for finger_pairs in pairs) for s in range(num_segments)],
         num_contact_face_sets_per_segment=[len(sets) for sets in contact_face_sets],
         candidates=candidates,
+        rounding_wall_time=rounding_wall_time,
     )
 
 

@@ -224,6 +224,7 @@ def _plan_case(
         }
         for t in result.tried
     ]
+    finger_plans = [t.finger_plan for t in result.tried if t.finger_plan is not None]
     numbers = {
         "box_graph": {
             "cost": L,
@@ -243,6 +244,9 @@ def _plan_case(
         "coarse_wall_time": result.coarse_wall_time,
         "fine_wall_time": result.fine_wall_time,
         "total_wall_time": total_wall_time,
+        "num_fine_solves": len(finger_plans),
+        "num_rounding_steps": sum(len(plan.candidates) for plan in finger_plans),
+        "rounding_wall_time": sum(plan.rounding_wall_time for plan in finger_plans),
         "tried": tried,
     }
     best = result.best

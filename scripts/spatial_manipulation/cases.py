@@ -61,6 +61,10 @@ def all_cases() -> list[Case]:
         _flip_about_y(),
         _pivot_onto_x_then_y(),
         _rotate_about_corner_onto_face_0(),
+        _pivot_three_times_toward_x(),
+        _pivot_by_45_degrees_onto_edge(),
+        _pivot_onto_x_then_y_then_x(),
+        _pivot_onto_x_then_rotate_about_corner(),
     ]
 
 
@@ -218,6 +222,165 @@ def _rotate_about_corner_onto_face_0() -> Case:
         ],
         initial_finger_positions=np.array([[0.0, 0.0, 0.15], [0.0, -0.15, 0.0]]),
         target_pose=pose_values(np.array([HALF_EDGE, HALF_EDGE, 0.0]) - R @ corner, R),
+    )
+
+
+def _pivot_three_times_toward_x() -> Case:
+    """Pivots the cube by 90° toward +x three times, so that it ends at (0.3, 0, 0.05) on its −x
+    face.
+
+    The first two pivots are those of _flip_about_y. In the third, the original −z face is on top
+    and finger 0 presses it, while finger 1 stays on the −x face, which faces +x after two pivots.
+    """
+    quarter = _rotation_taking(_normal(TOP), _normal(0))
+    return Case(
+        name="pivot_three_times_toward_x",
+        description="Pivots the cube by 90 degrees toward +x three times, so that it ends 0.3 m along "
+        "x on its -x face, with finger 0 on the top face in the first and third pivots and finger 1 "
+        "on the -x face in the second.",
+        object_states=[
+            ObjectState((BOTTOM,)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0,)),
+            ObjectState((0, TOP)),
+            ObjectState((0, TOP)),
+            ObjectState((TOP,)),
+            ObjectState((1, TOP)),
+            ObjectState((1, TOP)),
+            ObjectState((1,)),
+        ],
+        finger_states=[
+            (_free(TOP), _free(1)),
+            (_contact(TOP), _free(1)),
+            (_contact(TOP), _free(1)),
+            (_free(TOP), _contact(1)),
+            (_free(2), _contact(1)),
+            (_free(2), _contact(1)),
+            (_free(BOTTOM), _contact(1)),
+            (_contact(BOTTOM), _contact(1)),
+            (_contact(BOTTOM), _contact(1)),
+            (_contact(BOTTOM), _contact(1)),
+        ],
+        initial_finger_positions=np.array([[0.0, 0.0, 0.15], [-0.15, 0.0, 0.0]]),
+        target_pose=pose_values(np.array([6 * HALF_EDGE, 0.0, HALF_EDGE]), quarter @ quarter @ quarter),
+    )
+
+
+def _pivot_by_45_degrees_onto_edge() -> Case:
+    """Pivots the cube by 45° toward +x about its bottom edge on face 0 and holds it there, on the
+    edge, with its center above the edge.
+
+    Finger 0 presses the top face and finger 1 the −x face.
+    """
+    R = RotationMatrix.MakeYRotation(np.deg2rad(45.0)).matrix()
+    edge = np.array([HALF_EDGE, 0.0, -HALF_EDGE])
+    on_edge = ObjectState((0, BOTTOM))
+    return Case(
+        name="pivot_by_45_degrees_onto_edge",
+        description="Pivots the cube by 45 degrees toward +x and holds it on its bottom edge on face 0, "
+        "with finger 0 on the top face and finger 1 on the -x face.",
+        object_states=[ObjectState((BOTTOM,)), on_edge, on_edge, on_edge],
+        finger_states=[
+            (_free(TOP), _free(1)),
+            (_contact(TOP), _contact(1)),
+            (_contact(TOP), _contact(1)),
+            (_contact(TOP), _contact(1)),
+        ],
+        initial_finger_positions=np.array([[0.0, 0.0, 0.15], [-0.15, 0.0, 0.0]]),
+        target_pose=pose_values(np.array([HALF_EDGE, 0.0, 0.0]) - R @ edge, R),
+    )
+
+
+def _pivot_onto_x_then_y_then_x() -> Case:
+    """Pivots the cube by 90° toward +x, then toward +y, then toward +x again, so that it ends at
+    (0.2, 0.1, 0.05).
+
+    The first two pivots are those of _pivot_onto_x_then_y. In the third, the cube rests on face 2
+    and pivots about its edge with face 4, which faces +x, while finger 0 presses face 3, which is on
+    top.
+    """
+    to_x = _rotation_taking(_normal(TOP), _normal(0))
+    to_y = _rotation_taking(_normal(TOP), _normal(2))
+    return Case(
+        name="pivot_onto_x_then_y_then_x",
+        description="Pivots the cube toward +x, then toward +y, then toward +x again, so that it ends "
+        "translated by (0.2, 0.1), with finger 0 on the top face in the first and third pivots and "
+        "finger 1 on the -x face in the second.",
+        object_states=[
+            ObjectState((BOTTOM,)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0,)),
+            ObjectState((0, 2)),
+            ObjectState((0, 2)),
+            ObjectState((2,)),
+            ObjectState((2, 4)),
+            ObjectState((2, 4)),
+            ObjectState((4,)),
+        ],
+        finger_states=[
+            (_free(TOP), _free(1)),
+            (_contact(TOP), _free(1)),
+            (_contact(TOP), _free(1)),
+            (_free(TOP), _contact(1)),
+            (_free(TOP), _contact(1)),
+            (_free(TOP), _contact(1)),
+            (_free(3), _contact(1)),
+            (_contact(3), _free(1)),
+            (_contact(3), _free(1)),
+            (_contact(3), _free(1)),
+        ],
+        initial_finger_positions=np.array([[0.0, 0.0, 0.15], [-0.15, 0.0, 0.0]]),
+        target_pose=pose_values(np.array([4 * HALF_EDGE, 2 * HALF_EDGE, HALF_EDGE]), to_x @ to_y @ to_x),
+    )
+
+
+def _pivot_onto_x_then_rotate_about_corner() -> Case:
+    """Pivots the cube by 90° toward +x onto face 0, then does the motion of
+    _rotate_about_corner_onto_face_0 from there: it tips toward +x onto the corner shared by faces
+    0, 2 and 4, rotates about it, and sets the cube down on face 4, turned by 30° about z.
+
+    The corner stays at (0.15, 0.05, 0) in the second motion. The target rotation is
+    R = R_z(30°) R_y(90°) R_y(90°). Finger 0 presses the top face in the first pivot and face 1,
+    which the first pivot turns to the top, in the second motion. Finger 1 presses face 3, which
+    faces −y, in the second motion.
+    """
+    to_x = _rotation_taking(_normal(TOP), _normal(0))
+    turn = RotationMatrix.MakeZRotation(np.deg2rad(30.0)).matrix() @ to_x
+    corner = np.array([3 * HALF_EDGE, HALF_EDGE, 0.0])
+    on_corner = ObjectState((0, 2, 4))
+    return Case(
+        name="pivot_onto_x_then_rotate_about_corner",
+        description="Pivots the cube toward +x onto face 0, then pivots it toward +x again, rotates it "
+        "about a bottom corner and sets it down on face 4, turned by 30 degrees about z, with finger 0 "
+        "on the top face and finger 1 on the -y face.",
+        object_states=[
+            ObjectState((BOTTOM,)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0,)),
+            ObjectState((0, 4)),
+            on_corner,
+            on_corner,
+            ObjectState((2, 4)),
+            ObjectState((4,)),
+        ],
+        finger_states=[
+            (_free(TOP), _free(3)),
+            (_contact(TOP), _free(3)),
+            (_contact(TOP), _free(3)),
+            (_free(1), _free(3)),
+            (_contact(1), _contact(3)),
+            (_contact(1), _contact(3)),
+            (_contact(1), _contact(3)),
+            (_contact(1), _contact(3)),
+            (_contact(1), _contact(3)),
+        ],
+        initial_finger_positions=np.array([[0.0, 0.0, 0.15], [0.0, -0.15, 0.0]]),
+        target_pose=pose_values(
+            corner + turn @ np.array([-HALF_EDGE, -HALF_EDGE, HALF_EDGE]), turn @ to_x
+        ),
     )
 
 

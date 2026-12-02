@@ -63,7 +63,7 @@ class GraphCase(NamedTuple):
 
 def graph_cases(num_fingers: int) -> list[GraphCase]:
     """Returns the cases with one finger, which starts above the cube, or with the two fingers of
-    cases.py."""
+    cases.py. The two-finger cases also include the cases of cases.py that need both fingers."""
     one_finger = _one_finger_cases()
     if num_fingers == 1:
         return one_finger
@@ -73,7 +73,7 @@ def graph_cases(num_fingers: int) -> list[GraphCase]:
         "flip_onto_top_face": "flip_about_y",
         "rotate_about_corner_onto_face_0": "rotate_about_corner_onto_face_0",
     }
-    return [
+    mapped = [
         case._replace(
             num_segments=len(cases[source[case.name]].object_states),
             initial_finger_positions=cases[source[case.name]].initial_finger_positions,
@@ -81,6 +81,26 @@ def graph_cases(num_fingers: int) -> list[GraphCase]:
             hand_picked_finger_states=cases[source[case.name]].finger_states,
         )
         for case in one_finger
+    ]
+    two_finger_only = [
+        "pivot_onto_x_then_y",
+        "pivot_three_times_toward_x",
+        "pivot_by_45_degrees_onto_edge",
+        "pivot_onto_x_then_y_then_x",
+        "pivot_onto_x_then_rotate_about_corner",
+    ]
+    return mapped + [
+        GraphCase(
+            case.name,
+            case.description,
+            len(case.object_states),
+            any(len(state.faces) == 3 for state in case.object_states),
+            case.initial_finger_positions,
+            case.target_pose,
+            case.object_states,
+            case.finger_states,
+        )
+        for case in (cases[name] for name in two_finger_only)
     ]
 
 
