@@ -105,6 +105,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     SnoptSolution,
     TableContact,
     VerticalPlaneProblem,
+    add_distance_to_object_cost,
     add_finger_table_constraint,
     add_object_pose_constraints,
     add_object_segment_constraints,
@@ -1195,6 +1196,8 @@ def _pair_program(
         n,
         contact_margin_from_face_ends=problem.contact_margin_from_face_ends,
     )
+    if not finger_state.is_contact:
+        add_distance_to_object_cost(pair_prog, problem, finger.xs, finger_state.face_idx)
     for pose, x in zip(obj.poses, finger.xs):
         add_finger_table_constraint(pair_prog, problem, pose, x, finger_state.beyond_table_edge)
     if problem.num_fingers == 1:

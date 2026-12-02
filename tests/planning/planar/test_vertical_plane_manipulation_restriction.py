@@ -152,3 +152,20 @@ def test_restriction_rejects_two_fingers_on_the_same_face() -> None:
             RelaxationMethod.EQUALITY_COORDINATES,
             1,  # MOSEK threads
         )
+
+
+def test_distance_to_object_cost_moves_the_free_finger_away_from_the_face() -> None:
+    """Checks that, in the restriction of _solve_restriction_of_pivot_with_one_finger, the finger
+    at the middle knot point of segment 2, free beside face 1, is farther from face 1 with
+    distance_to_object = 0.1 than without it."""
+
+    def clearance(problem: VerticalPlaneProblem) -> float:
+        restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+        assert restriction.success
+        # Knot point 1 of segment 2 is entry 4. Its finger position x follows the pose's 4 entries.
+        x = restriction.knot_points[4][4:6]
+        return x[1] - 0.05 - problem.finger_radius
+
+    without_cost = clearance(_box())
+    with_cost = clearance(dataclasses.replace(_box(), distance_to_object=0.1))
+    assert with_cost > without_cost + 0.01

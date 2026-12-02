@@ -83,6 +83,11 @@ class VerticalPlaneProblem:
     A finger's contact point stays at least contact_margin_from_face_ends from both ends of its
     face. Set to finger_radius, it keeps the whole finger between the two ends of the face. Unless
     allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
+
+    If distance_to_object is not None, every knot point of a free finger has the cost of
+    add_distance_to_object_cost, which is distance_to_object_weight when the finger touches the
+    face it is free beyond and falls as the finger moves away from it, to half that at
+    distance_to_object from the face.
     """
 
     object_vertices: npt.NDArray[np.float64]
@@ -102,6 +107,8 @@ class VerticalPlaneProblem:
     table_force_weight: float
     force_scale: float = 1.0
     allow_fingers_on_same_face: bool = False
+    distance_to_object: float | None = None
+    distance_to_object_weight: float = 0.1
 
     @property
     def num_faces(self) -> int:
@@ -634,6 +641,7 @@ def _add_segment(
             for k in range(n):
                 xs[j, k] = prog.NewContinuousVariables(2, f"x{j}_{k}")
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
+            add_distance_to_object_cost(prog, problem, xs[j], state.face_idx)
         for k in range(n):
             add_finger_table_constraint(prog, problem, obj.poses[k], xs[j, k], state.beyond_table_edge)
         for k in range(n - 1):
@@ -652,6 +660,33 @@ def _add_segment(
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
         add_orientation_of_face_on_table(prog, problem, object_state.index, obj.poses)
     return obj, xs, fs
+
+
+def add_distance_to_object_cost(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    xs: npt.NDArray[np.object_],
+    face_idx: int,
+) -> None:
+    """Adds, at each position x in xs of a finger free beyond face i = face_idx, a slack s with the
+    linear cost s and the constraint [s; 1/c₁ + (c₂/c₁) φ; 1] ∈ RotatedLorentzCone, as the
+    avoid_object cost of the planar pushing planner. Does nothing if problem.distance_to_object is
+    None.
+
+    Here φ = nᵢᵀx − nᵢᵀcᵢ − r is the distance from the finger to the plane of face i, which is the
+    only plane that bounds the free region, c₁ = distance_to_object_weight and
+    c₂ = 1 / distance_to_object. The constraint is s ≥ c₁ / (1 + c₂ φ).
+    """
+    if problem.distance_to_object is None:
+        return
+    start, _, normal = problem.face(face_idx)
+    c_1 = problem.distance_to_object_weight
+    c_2 = 1 / problem.distance_to_object
+    for x in xs:
+        s = prog.NewContinuousVariables(1, "s")[0]
+        prog.AddLinearCost(s)
+        dist = normal @ x - normal @ start - problem.finger_radius
+        prog.AddRotatedLorentzConeConstraint(np.array([s, 1 / c_1 + (c_2 / c_1) * dist, 1]))
 
 
 def add_finger_table_constraint(

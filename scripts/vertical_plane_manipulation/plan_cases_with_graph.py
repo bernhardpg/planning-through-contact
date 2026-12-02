@@ -12,15 +12,17 @@ GIF of the best rounded plan, and writes run.json, with one entry per case and p
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_cases_with_graph.py [--no-tie-second-moments] \
-        [--no-cut-paths-without-sliding-or-lifting] [case ...]
+        [--no-cut-paths-without-sliding-or-lifting] [--distance-to-object D] [case ...]
 
 Pairs tie the second moments across segments, as plan's tie_second_moments_across_segments, unless
 --no-tie-second-moments is given. The relaxation has plan's cut on paths that never slide or lift
 the object, as cut_paths_without_sliding_or_lifting, unless
---no-cut-paths-without-sliding-or-lifting is given.
+--no-cut-paths-without-sliding-or-lifting is given. With --distance-to-object D, every case's problem
+has distance_to_object = D, which adds the cost of add_distance_to_object_cost to free fingers.
 """
 
 import argparse
+import dataclasses
 import json
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +74,12 @@ def main() -> None:
         action="store_true",
         help="Plan with cut_paths_without_sliding_or_lifting=False.",
     )
+    parser.add_argument(
+        "--distance-to-object",
+        type=float,
+        default=None,
+        help="Plan with the problem's distance_to_object set to this value. Default: None.",
+    )
     arguments = parser.parse_args()
     tie_second_moments = not arguments.no_tie_second_moments
     cut_paths = not arguments.no_cut_paths_without_sliding_or_lifting
@@ -79,6 +87,14 @@ def main() -> None:
     cases = [case for case in all_cases() if case.name in names]
     if len(cases) != len(names):
         raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
+    cases = [
+        case._replace(
+            problem=dataclasses.replace(
+                case.problem, distance_to_object=arguments.distance_to_object
+            )
+        )
+        for case in cases
+    ]
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
@@ -92,6 +108,7 @@ def main() -> None:
         "num_mosek_threads": NUM_MOSEK_THREADS,
         "tie_second_moments_across_segments": tie_second_moments,
         "cut_paths_without_sliding_or_lifting": cut_paths,
+        "distance_to_object": arguments.distance_to_object,
         "settings": [SETTING],
         "cases": entries,
     }
