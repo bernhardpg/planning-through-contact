@@ -25,11 +25,17 @@ Knot point k is shown at time k Δt, for a fixed time step Δt. Between knot poi
 A force acts at its contact point at the interpolated pose: a finger's at xⱼ − r nᵢ, with r the
 finger's radius and nᵢ the outward normal of the face of the finger's state, a corner force at
 the corner, and the edge force at the edge point (x_e, 0).
+
+Each frame also holds the friction cone of every contact that its segment's states say is
+active, at the force's contact point. The normal of a finger's cone is −nᵢ in W, of a table or
+edge cone the z axis, and of a wall cone the −x axis. The friction coefficient is the
+finger-object one for a finger, the table's for the table and the edge, and the wall's for the
+wall, as in the constraints of vertical_plane_manipulation.
 """
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Self
 
@@ -49,11 +55,22 @@ class Force:
 
 
 @dataclass(frozen=True)
+class FrictionCone:
+    """The friction cone of a contact: the forces in W at the point whose angle to the unit normal
+    is at most atan(μ), with μ the friction coefficient. The normal points into the object."""
+
+    point: tuple[float, float]
+    normal: tuple[float, float]
+    friction_coeff: float
+
+
+@dataclass(frozen=True)
 class Frame:
     """The object's pose (x, z, θ), the finger centers in W, and the forces at one instant.
 
     table_forces has one entry per corner of the object, and wall_forces one per corner or none
-    when there is no wall. A force that does not act has the zero vector.
+    when there is no wall. A force that does not act has the zero vector. friction_cones has one
+    entry per contact that is active in the frame's segment.
     """
 
     time: float
@@ -63,6 +80,7 @@ class Frame:
     table_forces: list[Force]
     edge_force: Force
     wall_forces: list[Force]
+    friction_cones: list[FrictionCone] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -177,9 +195,7 @@ def make_scene_from_run_case(
             [finger_at(t) for finger_at in fingers_in_B_at],
             _segment_forces(knot_points, knot_times, segments, s, intervals_per_segment, t, layout),
             segments[s],
-            vertices,
-            problem["finger_radius"],
-            problem["table_edge_x"],
+            problem,
             layout,
         )
         for i, (t, s) in enumerate(zip(times, segment_indices))
@@ -267,19 +283,26 @@ def _make_frame(
     fingers_in_B: list[npt.NDArray[np.float64]],
     z: npt.NDArray[np.float64],
     segment: dict,
-    vertices: npt.NDArray[np.float64],
-    finger_radius: float,
-    table_edge_x: float | None,
+    problem: dict,
     layout: _KnotPointLayout,
 ) -> Frame:
     R = _rotation(theta)
+    vertices = np.array(problem["object_vertices"])
     corners_W = [p + R @ c for c in vertices]
+    finger_radius = problem["finger_radius"]
+    table_edge_x = problem["table_edge_x"]
+    finger_normals_W = [R @ polygon_face(vertices, finger["face"])[2] for finger in segment["fingers"]]
     finger_forces = [
         Force(
-            _pair(p + R @ (x - finger_radius * polygon_face(vertices, finger["face"])[2])),
+            _pair(p + R @ x - finger_radius * normal),
             _pair(R @ layout.finger_force(z, j)),
         )
-        for j, (x, finger) in enumerate(zip(fingers_in_B, segment["fingers"]))
+        for j, (x, normal) in enumerate(zip(fingers_in_B, finger_normals_W))
+    ]
+    finger_cones = [
+        FrictionCone(force.point, _pair(-normal), problem["finger_object_friction_coeff"])
+        for force, normal, finger in zip(finger_forces, finger_normals_W, segment["fingers"])
+        if finger["is_contact"]
     ]
     edge_point = (table_edge_x, 0.0) if table_edge_x is not None else (0.0, 0.0)
     return Frame(
@@ -292,7 +315,30 @@ def _make_frame(
         wall_forces=[Force(_pair(c), _pair(layout.wall_force(z, i))) for i, c in enumerate(corners_W)]
         if layout.has_wall
         else [],
+        friction_cones=finger_cones + table_and_wall_friction_cones(problem, segment, corners_W),
     )
+
+
+def table_and_wall_friction_cones(
+    problem: dict, segment: dict, corners_W: list[npt.NDArray[np.float64]]
+) -> list[FrictionCone]:
+    """Returns the friction cones of the segment's corners on the table, its edge contact and its
+    corners against the wall, for the object's corners at corners_W."""
+    table = [
+        FrictionCone(_pair(corners_W[c]), (0.0, 1.0), problem["table_friction_coeff"])
+        for c in segment["corners_on_table"]
+    ]
+    if segment["edge_contact"]:
+        table.append(FrictionCone((problem["table_edge_x"], 0.0), (0.0, 1.0), problem["table_friction_coeff"]))
+    wall = (
+        [
+            FrictionCone(_pair(corners_W[c]), (-1.0, 0.0), problem["wall"]["friction_coeff"])
+            for c in _corners_against_wall(segment["object_state"], len(corners_W))
+        ]
+        if problem.get("wall")
+        else []
+    )
+    return table + wall
 
 
 def _frame_from_dict(data: dict) -> Frame:
@@ -307,6 +353,10 @@ def _frame_from_dict(data: dict) -> Frame:
         table_forces=[force(f) for f in data["table_forces"]],
         edge_force=force(data["edge_force"]),
         wall_forces=[force(f) for f in data["wall_forces"]],
+        friction_cones=[
+            FrictionCone(tuple(cone["point"]), tuple(cone["normal"]), cone["friction_coeff"])
+            for cone in data.get("friction_cones", [])
+        ],
     )
 
 

@@ -4,7 +4,9 @@ The view is the x-z plane, orthographic, with no axes or text. The object and th
 filled shapes with a darker outline over a soft drop shadow, the table is a filled band below
 z = 0 that ends at the table's edge, and the wall is a filled band at x ≥ x_w. Each finger's path
 is a thin translucent line in the finger's color. A force is an arrow from its contact point along
-the force, in the color of the body that applies it: a finger, the table or the wall.
+the force, in the color of the body that applies it: a finger, the table or the wall. Behind the
+forces, each active contact's friction cone is a translucent wedge of fixed length at the contact
+point, around the contact normal, with half-angle atan(μ).
 """
 
 from dataclasses import dataclass
@@ -18,9 +20,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 from matplotlib.animation import FFMpegWriter, FuncAnimation
-from matplotlib.patches import Circle, FancyArrow, Polygon, Rectangle
+from matplotlib.patches import Circle, FancyArrow, Polygon, Rectangle, Wedge
 
-from planning_through_contact.visualize.vertical_plane_scene import Force, Frame, Scene
+from planning_through_contact.visualize.vertical_plane_scene import Force, Frame, FrictionCone, Scene
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,11 @@ class FlatStyle:
     force_arrow_head_length: float = 0.012
     # Forces below this norm in newtons are not drawn.
     smallest_drawn_force: float = 1e-3
+    # Friction cones are drawn with the forces when this is True.
+    show_friction_cones: bool = True
+    friction_cone_color: tuple[float, float, float] = (0.98, 0.84, 0.42)
+    friction_cone_alpha: float = 0.45
+    friction_cone_length: float = 0.06
     num_ghost_copies: int = 3
     ghost_alpha: float = 0.25
     image_size_px: tuple[int, int] = (1280, 720)
@@ -186,7 +193,10 @@ def _draw_finger_paths(ax: plt.Axes, scene: Scene, style: FlatStyle, last_frame:
 
 
 def _draw_forces(ax: plt.Axes, frame: Frame, style: FlatStyle) -> None:
-    """Draws every force of the frame in the color of the body that applies it."""
+    """Draws every force of the frame in the color of the body that applies it, over the friction
+    cones of the frame when style.show_friction_cones is True."""
+    if style.show_friction_cones:
+        _draw_friction_cones(ax, frame.friction_cones, style)
     colored = [
         *zip(frame.finger_forces, style.finger_colors),
         *[(force, style.table_color) for force in (*frame.table_forces, frame.edge_force)],
@@ -194,6 +204,26 @@ def _draw_forces(ax: plt.Axes, frame: Frame, style: FlatStyle) -> None:
     ]
     for force, color in colored:
         _draw_force(ax, force, _darker(color, style), style)
+
+
+def _draw_friction_cones(ax: plt.Axes, cones: list[FrictionCone], style: FlatStyle) -> None:
+    for cone in cones:
+        normal_angle = np.degrees(np.arctan2(cone.normal[1], cone.normal[0]))
+        half_angle = np.degrees(np.arctan(cone.friction_coeff))
+        _add(
+            ax,
+            Wedge(
+                cone.point,
+                style.friction_cone_length,
+                normal_angle - half_angle,
+                normal_angle + half_angle,
+                facecolor=style.friction_cone_color,
+                edgecolor=_darker(style.friction_cone_color, style),
+                lw=0.8,
+                alpha=style.friction_cone_alpha,
+                zorder=4,
+            ),
+        )
 
 
 def _draw_force(ax: plt.Axes, force: Force, color: tuple[float, float, float], style: FlatStyle) -> None:
