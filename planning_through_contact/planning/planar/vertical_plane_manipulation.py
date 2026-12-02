@@ -455,6 +455,9 @@ def solve_state_sequence_restriction(
     build_wall_time = time.time() - build_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    # MOSEK's presolve can return a solution that it reports optimal but that violates linear
+    # constraints by about 1e-2.
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_USE", 0)
     solve_start = time.time()
     result = MosekSolver().Solve(relaxation, solver_options=options)
     solve_wall_time = time.time() - solve_start

@@ -93,18 +93,18 @@ moments:
 \begin{tabular}{llrrrr}
   case & relaxation & $L$ & $U$ & gap $(U - L)/U$ & MOSEK time \\
   \hline
-  place on a fixed box & equality coordinates & 12.149 & 12.151 & 0.01 \% & 0.04 s \\
-  place on a fixed box & all products & 12.149 & 12.151 & 0.01 \% & 25.5 s \\
-  push with a box on top & equality coordinates & 10.055 & 10.128 & 0.73 \% & 0.18 s \\
-  push with a box on top & all products & 10.055 & 10.128 & 0.72 \% & 42.9 s
+  place on a fixed box & equality coordinates & 12.149 & 12.151 & 0.01 \% & 0.05 s \\
+  place on a fixed box & all products & 12.149 & 12.151 & 0.01 \% & 35.2 s \\
+  push with a box on top & equality coordinates & 10.056 & 10.128 & 0.72 \% & 0.22 s \\
+  push with a box on top & all products & 10.055 & 10.128 & 0.72 \% & 63.2 s
 \end{tabular}
 \end{center}
 
 SNOPT succeeded in all four, and its trajectories match the relaxed ones. The relaxation with
-equality coordinates gives the same bound as Drake's relaxation with all products, 240 to 640
+equality coordinates gives the same bound as Drake's relaxation with all products, 290 to 700
 times faster. With A fixed, most constraints are linear, which explains the small MOSEK time of
 the first case. The run is \texttt{SCRIPT\_OUTPUTS/vertical\_plane\_manipulation/stack\_boxes/}
-\texttt{2026-12-01\_15-45-25}, made by \texttt{scripts/vertical\_plane\_manipulation/stack\_boxes.py}.
+\texttt{2026-12-02\_01-03-23}, made by \texttt{scripts/vertical\_plane\_manipulation/stack\_boxes.py}.
 \texttt{make\_eval\_page.py} builds the interactive page of a run, with the fixed box drawn in
 grey.
 

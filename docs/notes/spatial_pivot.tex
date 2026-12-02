@@ -22,9 +22,9 @@ rotation. As in 2D, the relaxation spreads the finger's position on the top face
 segments. The method does not close this gap. Drake's relaxation
 with all products of linear constraints gives the same bound to three digits, in about 1{,}000\,s
 of Mosek time, roughly $10^4$ times longer. With two fingers, the relaxation is tight on four
-$90^\circ$ pivots (gap 0.00\,\%) and has gaps of 2.4\,\% on two cases with two pivots in a row
+$90^\circ$ pivots (gap 0.00\,\%) and has gaps of 2.3\,\% on two cases with two pivots in a row
 (Section~\ref{sec:two_fingers}). A sequence that rests the cube on one corner and turns it
-about that corner has a gap of 0.34\,\% (Section~\ref{sec:corner}).
+about that corner has a gap of 0.44\,\% (Section~\ref{sec:corner}).
 
 \section{Model}
 
@@ -175,26 +175,26 @@ the face that is on top.
   free above the top face after it. In the second pivot, finger 1 presses the $-x$ face, which the
   first pivot turns to the top.
 \end{itemize}
-The relaxation is \texttt{EQUALITY\_COORDINATES}, with Mosek on 4 threads on a shared machine.
+The relaxation is \texttt{EQUALITY\_COORDINATES}, with Mosek on 2 threads on a shared machine.
 
 \begin{center}
 \begin{tabular}{lrrrrc}
   case & $L$ & $U$ & gap & Mosek time & SNOPT \\
   \hline
-  pivot onto $+x$ & 61.790 & 61.790 & 0.00\,\% & 0.32\,s & success \\
-  pivot onto $-x$ & 61.790 & 61.790 & 0.00\,\% & 0.23\,s & success \\
-  pivot onto $+y$ & 61.790 & 61.790 & 0.00\,\% & 0.22\,s & success \\
-  pivot onto $-y$ & 61.790 & 61.790 & 0.00\,\% & 0.35\,s & success \\
-  flip by $180^\circ$ about $y$ & 127.429 & 130.496 & 2.35\,\% & 0.42\,s & success \\
-  pivot toward $+x$, then $+y$ & 127.410 & 130.474 & 2.35\,\% & 0.28\,s & success
+  pivot onto $+x$ & 61.790 & 61.790 & 0.00\,\% & 0.45\,s & success \\
+  pivot onto $-x$ & 61.790 & 61.790 & 0.00\,\% & 0.47\,s & success \\
+  pivot onto $+y$ & 61.790 & 61.790 & 0.00\,\% & 0.42\,s & success \\
+  pivot onto $-y$ & 61.790 & 61.790 & 0.00\,\% & 0.44\,s & success \\
+  flip by $180^\circ$ about $y$ & 127.438 & 130.496 & 2.34\,\% & 0.29\,s & success \\
+  pivot toward $+x$, then $+y$ & 127.421 & 130.474 & 2.34\,\% & 0.31\,s & success
 \end{tabular}
 \end{center}
 
 The four single pivots give the same numbers, as the cube is symmetric. With a second finger on
 the side face, the single pivot is tight (gap 0.00\,\%). In all six cases the relaxed rotations lie
-within $1.2 \times 10^{-7}$ of SO(3). We have not studied where the gaps of
+within $1.6 \times 10^{-6}$ of SO(3). We have not studied where the gaps of
 the two cases with two pivots come from. The run is
-\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/solve\_cases/2026-12-01\_21-39-40}, with a GIF and
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/solve\_cases/2026-12-02\_01-05-08}, with a GIF and
 Meshcat animations per case, and the page \texttt{cases.html}, which shows the relaxed and the
 rounded animation of every case side by side.
 
@@ -227,13 +227,13 @@ corner. Finger 0 presses the top face down and toward $+x$. This tips the cube o
 \begin{tabular}{lrrrrc}
   case & $L$ & $U$ & gap & Mosek time & SNOPT \\
   \hline
-  rotation about a corner onto $+x$ & 48.469 & 48.632 & 0.34\,\% & 0.37\,s & success
+  rotation about a corner onto $+x$ & 48.469 & 48.681 & 0.44\,\% & 0.81\,s & success
 \end{tabular}
 \end{center}
 
 In the relaxed rotations, the largest absolute entry of $R^T R - I$ is at most
-$8.8 \times 10^{-10}$ and $|\det R - 1|$ is at most $1.3 \times 10^{-9}$. The relaxed rotations lie
-within $7.2 \times 10^{-10}$ of SO(3). The case is in the same run as the table above.
+$4.7 \times 10^{-9}$ and $|\det R - 1|$ is at most $2.7 \times 10^{-9}$. The relaxed rotations lie
+within $3.6 \times 10^{-9}$ of SO(3). The case is in the same run as the table above.
 
 \paragraph{Code.} The model is \texttt{planning/spatial/spatial\_manipulation.py}, the figures
 are drawn by \texttt{visualize/spatial\_manipulation.py}, and the script is
