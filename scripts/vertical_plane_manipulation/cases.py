@@ -52,6 +52,11 @@ def all_cases() -> list[Case]:
     ]
 
 
+def three_finger_cases() -> list[Case]:
+    """The cases of pivot_two_fingers and grasp_and_lift_box with a third finger, which stays free."""
+    return [_pivot_three_fingers(), _grasp_and_lift_box_three_fingers()]
+
+
 def box_problem(
     width: float,
     height: float,
@@ -201,4 +206,43 @@ def _pick_up_card() -> Case:
         initial_pose=PlanarPose(0.0, 0.005, 0.0),
         initial_finger_positions=np.array([[-0.05, 0.06], [0.08, 0.06]]),
         target_pose=PlanarPose(0.2, 0.05, 0.0),
+    )
+
+
+def _pivot_three_fingers() -> Case:
+    return Case(
+        name="pivot_three_fingers",
+        description="The pivot of pivot_two_fingers with a third finger, which starts right of the "
+        "box and stays free.",
+        problem=box_problem(0.2, 0.1, 0.1, 3, 0.5, 0.5, np.inf),
+        object_states=[_flat(3), _flat(3), _pivot(0), _pivot(0), _flat(0)],
+        finger_states=[
+            (_free(2), _free(1), _free(0)),
+            (_free(2), _free(1), _free(0)),
+            (_contact(2), _contact(1), _free(0)),
+            (_contact(2), _contact(1), _free(0)),
+            (_contact(2), _contact(1), _free(0)),
+        ],
+        initial_pose=PlanarPose(0.0, 0.05, 0.0),
+        initial_finger_positions=np.array([[-0.2, 0.0], [0.0, 0.15], [0.2, 0.0]]),
+        target_pose=PlanarPose(0.15, 0.1, -np.pi / 2),
+    )
+
+
+def _grasp_and_lift_box_three_fingers() -> Case:
+    return Case(
+        name="grasp_and_lift_box_three_fingers",
+        description="The grasp and lift of grasp_and_lift_box with a third finger, which starts "
+        "above the box and stays free.",
+        problem=box_problem(0.1, 0.1, 0.1, 3, 0.5, 0.5, np.inf),
+        object_states=[_flat(3), _flat(3), NO_TABLE_CONTACT, NO_TABLE_CONTACT],
+        finger_states=[
+            (_free(2), _free(0), _free(1)),
+            (_contact(2), _contact(0), _free(1)),
+            (_contact(2), _contact(0), _free(1)),
+            (_contact(2), _contact(0), _free(1)),
+        ],
+        initial_pose=PlanarPose(0.0, 0.05, 0.0),
+        initial_finger_positions=np.array([[-0.15, 0.0], [0.15, 0.0], [0.0, 0.15]]),
+        target_pose=PlanarPose(0.0, 0.1, 0.0),
     )

@@ -9,6 +9,8 @@ largest weight and up to NUM_SAMPLED_PATHS sequences sampled from the weights, a
 The script prints the graph's bound and every tried sequence, saves a GIF of the best rounded
 plan, and writes run.json, with one entry per case and pairs setting.
 
+The cases of three_finger_cases run when named as arguments.
+
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_cases_with_graph.py [case ...]
@@ -21,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from cases import Case, all_cases
+from cases import Case, all_cases, three_finger_cases
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import (
     FingerState,
@@ -48,16 +50,19 @@ ALLOW_SLIDING = True
 PAIRWISE_COUPLING_SETTINGS = [True]
 NUM_SAMPLED_PATHS = 10
 NUM_KNOT_POINTS_PER_SEGMENT = 3
-NUM_MOSEK_THREADS = 4
+NUM_MOSEK_THREADS = 2
 OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/vertical_plane_manipulation_graph")
 SETTING = "graph"
 
 
 def main() -> None:
     names = sys.argv[1:] or CASES_IN_GRAPH
-    cases = [case for case in all_cases() if case.name in names]
+    cases = [case for case in all_cases() + three_finger_cases() if case.name in names]
     if len(cases) != len(names):
-        raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
+        raise ValueError(
+            f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}, and those of "
+            "three_finger_cases."
+        )
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
