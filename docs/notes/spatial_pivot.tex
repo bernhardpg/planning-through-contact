@@ -355,11 +355,16 @@ solves the relaxation of the cube's graph alone, without the fingers' graphs. Ea
 segment has one set, as each edge has its pairs in Section~\ref{sec:graph}: the cube's program,
 with the previous state's pose constraints at the first knot point for an edge $o \to o'$,
 $o \ne o'$. The fingers enter only through the summed force $F$ and torque $\tau$, in B, at each
-knot point. \texttt{plan\_object\_states\_then\_fingers} then runs \texttt{plan} with the cube's
-states fixed to each of up to 5 sequences: the one of largest flow, those sampled from the flows,
-then the sequences one segment away from the first, in increasing order of the cube graph's bound
-with the cube's states fixed to them. \texttt{plan} with the cube's states fixed has a graph over
-the fingers' states only, and rounds with up to 10 sampled sequences.
+knot point. \texttt{plan\_object\_states\_then\_fingers} then searches as the 2D version does.
+It solves the cube graph, takes the sequence of largest flow, or samples one if the flow is
+fractional, and runs \texttt{plan} with the cube's states fixed to it. \texttt{plan} with the cube's
+states fixed has a graph over the fingers' states only, and rounds with up to 10 sampled sequences
+in a pool of 4 processes. If a sequence rounds, the search stops. Otherwise the cube graph gets
+$\sum_e \phi_e \le T$ over the $T + 1$ edges $e$ of that sequence's path, which removes only that
+sequence, and is solved again. The runs of \texttt{plan} share one cache of their pair, transition
+and contact face programs. The bound is the cube graph's first $L$. The first version of this
+section instead tried up to 5 sequences, the one of largest flow and those one segment away from
+it, ranked by the cube graph's bound with the cube's states fixed to them.
 
 \paragraph{The set of the fingers' wrenches.} In contact with face $i$, a finger's contact point
 $c = x - r n_i$ lies on the face, a square with corners $c_0, \dots, c_3$, its force $f$ lies in
@@ -416,9 +421,36 @@ took 98\,s, ranking the neighbours of the first sequence 649\,s, and the 5 runs 
 was 1.3 above the cube graph's on each sequence, so the mixing of wrenches of opposite faces
 into a pure torque did not change the ranking much here. We did not check its share of that gap.
 
+\paragraph{The search that stops at the first plan.} With Mosek on 4 threads and no other solve
+running (\path{2026-12-02_15-58-09}, \path{2026-12-02_15-59-16} and \path{2026-12-02_16-00-05}
+under \path{SCRIPT_OUTPUTS/spatial_manipulation/plan_object_states_first/}). The gap is
+$(U - L)/U$ with $L$ the cube graph's bound. ``Current'' is the graph of Section~\ref{sec:graph}, run
+\texttt{2026-12-02\_06-56-06} for one finger. In each case the first sequence rounded.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrr}
+  case & $U$ & $L$ & gap & Mosek coarse & Mosek fine & total & $U$ current & total current \\
+  \hline
+  corner, 1 finger, $T = 6$ & 137.23 & 30.91 & 77.5\,\% & 20.7\,s & 1.6\,s & 64\,s & 82.63 & 1957\,s \\
+  flip, 1 finger, $T = 8$ & 125.46 & 84.89 & 32.3\,\% & 14.9\,s & 1.9\,s & 43\,s & 125.46 & 1224\,s \\
+  corner, 2 fingers, $T = 6$ & 31.03 & 28.09 & 9.5\,\% & 21.2\,s & 38.5\,s & 129\,s & -- & $> 6$\,h
+\end{tabular}
+\end{center}
+
+The search is 20 to 30 times faster than the current graph, and with two fingers 12 times faster
+than trying 5 sequences, at $U = 31.03$ against 30.03. On the flip it finds the same plan as the
+current graph's sequence of largest weight. On the corner with one finger, its plan costs
+$137.23$, against 82.63 for the current graph: the first sequence, flat, pivot, then 4 segments
+on a corner, rounds, but poorly. The cube graph's bound is weaker than the current graph's, 30.91
+against 37.86 for the corner and 84.89 against 95.85 for the flip, since the set of wrenches does
+not see that one finger touches one face at a fixed point. Restricted to the sequences that the
+current graph rounded, the cube graph gave $L \le U$ for all 6 of them.
+
 \paragraph{Limitations.} The set of wrenches is per knot point, so it does not see that a finger's
-contact point is fixed within a segment, or the finger-table constraint. Ranking the neighbours
-solves the cube graph once per neighbour, which took 43\,\% of the corner run. A plan two segments
-away from the first sequence is tried only if sampled from the flows.
+contact point is fixed within a segment, or the finger-table constraint. Stopping at the first
+rounded plan leaves a large gap with one finger. Searching longer after the first plan is an
+option of the script that we have not run in 3D.
 
 \end{document}

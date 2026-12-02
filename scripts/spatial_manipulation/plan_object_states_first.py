@@ -1,6 +1,7 @@
-"""Plans cases of plan_with_graph.py in two steps: first the graph over the box's states only, with
-the fingers replaced by their summed force and torque, then plan with the box's states fixed to
-each of the first graph's best sequences.
+"""Plans cases of plan_with_graph.py with plan_object_states_then_fingers: the graph over the box's
+states only, with the fingers replaced by their summed force and torque, gives a sequence of box
+states, plan places the fingers on it, and a sequence that does not round is removed from the box
+graph before the next solve.
 
 With --reference-run, the script first checks the bound: for every box sequence that plan rounded
 in that run of plan_with_graph.py, it solves the box graph restricted to that sequence and prints
@@ -10,15 +11,19 @@ printed, and run.json in the format of plan_with_graph.py, with the best rounded
 Run from the repo root:
     PYTHONPATH=.:scripts/spatial_manipulation .venv/bin/python \
         scripts/spatial_manipulation/plan_object_states_first.py [--two-fingers] [--threads T] \
+        [--rounding-processes P] [--seconds-after-first-plan S] [--max-seconds S] \
         [--reference-run RUN_FOLDER] [--only-check] [case[=T] ...]
 """
 
 import argparse
 import dataclasses
 import json
+import logging
 import time
 from datetime import datetime
 from pathlib import Path
+
+import numpy as np
 
 from cases import INITIAL_POSE, PROBLEM
 from plan_with_graph import NUM_KNOT_POINTS_PER_SEGMENT, GraphCase, _sequence_names, graph_cases
@@ -29,7 +34,6 @@ from planning_through_contact.planning.spatial.spatial_manipulation_time_expande
     plan_object_states_then_fingers,
 )
 
-NUM_OBJECT_STATE_SEQUENCES = 5
 NUM_SAMPLED_PATHS = 10
 OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/spatial_manipulation/plan_object_states_first")
 
@@ -37,11 +41,22 @@ OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/spatial_manipulation/plan_object_states_first
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--two-fingers", action="store_true")
-    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=4, help="MOSEK threads.")
+    parser.add_argument(
+        "--rounding-processes",
+        type=int,
+        default=4,
+        help="Worker processes that round the finger sequences, each with --threads MOSEK threads.",
+    )
+    parser.add_argument(
+        "--seconds-after-first-plan", type=float, default=0.0, help="Seconds to keep searching after the first rounded plan."
+    )
+    parser.add_argument("--max-seconds", type=float, default=1200.0, help="Seconds to stop at.")
     parser.add_argument("--reference-run", type=Path)
     parser.add_argument("--only-check", action="store_true")
     parser.add_argument("cases", nargs="*")
     arguments = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     num_fingers = 2 if arguments.two_fingers else 1
     known = {case.name: case for case in graph_cases(num_fingers)}
     cases = list(known.values())
@@ -60,7 +75,7 @@ def main() -> None:
         if arguments.reference_run is not None:
             numbers["check"] = _check_bound(problem, case, arguments.reference_run, arguments.threads)
         if not arguments.only_check:
-            plan_numbers, page_case = _plan_case(problem, case, arguments.threads)
+            plan_numbers, page_case = _plan_case(problem, case, arguments)
             numbers |= plan_numbers
             if page_case is not None:
                 drawn.append(page_case)
@@ -112,7 +127,6 @@ def _check_bound(
             case.initial_finger_positions,
             case.target_pose,
             case.include_corner_states,
-            1,
             num_threads,
             object_state_sequence=_object_states_from_sequence(sequence),
         )
@@ -125,9 +139,11 @@ def _check_bound(
     return checks
 
 
-def _plan_case(problem: SpatialManipulationProblem, case: GraphCase, num_threads: int) -> tuple[dict, dict | None]:
-    """Plans one case with the box graph first, then the fingers, and returns the numbers and the
-    best rounded plan in the format of plan_with_graph.py, or None if no plan rounded."""
+def _plan_case(
+    problem: SpatialManipulationProblem, case: GraphCase, arguments: argparse.Namespace
+) -> tuple[dict, dict | None]:
+    """Plans one case with plan_object_states_then_fingers, and returns the numbers and the best
+    rounded plan in the format of plan_with_graph.py, or None if no plan rounded."""
     n = NUM_KNOT_POINTS_PER_SEGMENT
     print(f"\n{case.name}: {case.num_segments} segments, corner states {case.include_corner_states}", flush=True)
     start = time.time()
@@ -139,73 +155,65 @@ def _plan_case(problem: SpatialManipulationProblem, case: GraphCase, num_threads
         case.initial_finger_positions,
         case.target_pose,
         case.include_corner_states,
-        NUM_OBJECT_STATE_SEQUENCES,
         NUM_SAMPLED_PATHS,
-        num_threads,
+        arguments.threads,
+        arguments.rounding_processes,
+        arguments.seconds_after_first_plan,
+        arguments.max_seconds,
     )
     total_wall_time = time.time() - start
-    graph = result.object_graph
+    root = result.root
+    L, U = root.relaxed_cost, result.best_cost
+    gap = (U - L) / U if result.best is not None else None
     print(
-        f"  box graph: L={graph.relaxed_cost:.6g} success={graph.relaxed_success} "
-        f"mosek_time={graph.relaxed_mosek_time:.2f}s build={graph.graph_build_wall_time:.1f}s "
-        f"vertices={graph.num_vertices} edges={graph.num_edges} sets={graph.num_sets} "
-        f"sequences={graph.sequence_wall_time:.1f}s",
+        f"  U={U:.6g} L={L:.6g} gap={gap if gap is None else f'{100 * gap:.1f}%'} "
+        f"coarse mosek={result.coarse_mosek_time:.1f}s ({result.num_coarse_solves} solves) "
+        f"fine mosek={result.fine_mosek_time:.1f}s coarse wall={result.coarse_wall_time:.1f}s "
+        f"fine wall={result.fine_wall_time:.1f}s total={total_wall_time:.1f}s stop={result.stop_reason} "
+        f"box graph vertices={root.num_vertices} edges={root.num_edges} sets={root.num_sets}",
         flush=True,
     )
-    sequences = []
-    for sequence, cost, finger_plan in zip(graph.object_state_sequences, graph.sequence_costs, result.finger_plans):
-        names = _sequence_names(sequence, [()] * len(sequence))
-        entry: dict = {"object_states": names, "box_graph_cost": cost}
-        if finger_plan is None:
-            print(f"  {names}: box L={cost:.6g} | no finger path", flush=True)
-        else:
-            best = finger_plan.best
-            entry |= {
-                "L": finger_plan.relaxed_cost,
-                "success": finger_plan.relaxed_success,
-                "mosek_time": finger_plan.relaxed_mosek_time,
-                "build_wall_time": finger_plan.graph_build_wall_time,
-                "best_sequence": _sequence_names(best.object_states, best.finger_states),
-                "snopt_success": best.rounded.success,
-                "U": best.rounded.cost,
-                "num_rounded": sum(c.rounded.success for c in finger_plan.candidates),
-                "num_candidates": len(finger_plan.candidates),
-            }
-            print(
-                f"  {names}: box L={cost:.6g} | L={finger_plan.relaxed_cost:.6g} ({finger_plan.relaxed_solution_result}) "
-                f"mosek={finger_plan.relaxed_mosek_time:.1f}s build={finger_plan.graph_build_wall_time:.1f}s | "
-                f"rounded {entry['num_rounded']} of {entry['num_candidates']}, best SNOPT {best.rounded.success} "
-                f"U={best.rounded.cost:.6g} L<=U {cost <= best.rounded.cost + 1e-6 or not best.rounded.success}",
-                flush=True,
-            )
-        sequences.append(entry)
-    print(f"  total wall time {total_wall_time:.1f}s", flush=True)
+    tried = [
+        {
+            "object_states": _sequence_names(t.object_states, [()] * len(t.object_states)),
+            "box_graph_cost": t.object_graph_cost,
+            "fine_cost": None if t.finger_plan is None else t.finger_plan.relaxed_cost,
+            "fine_mosek_time": None if t.finger_plan is None else t.finger_plan.relaxed_mosek_time,
+            "fine_build_wall_time": None if t.finger_plan is None else t.finger_plan.graph_build_wall_time,
+            "rounded_cost": t.rounded_cost if np.isfinite(t.rounded_cost) else None,
+        }
+        for t in result.tried
+    ]
     numbers = {
         "box_graph": {
-            "cost": graph.relaxed_cost,
-            "success": graph.relaxed_success,
-            "mosek_reported_solve_time": graph.relaxed_mosek_time,
-            "build_wall_time": graph.graph_build_wall_time,
-            "num_vertices": graph.num_vertices,
-            "num_edges": graph.num_edges,
-            "num_sets": graph.num_sets,
-            "sequence_wall_time": graph.sequence_wall_time,
+            "cost": L,
+            "success": root.relaxed_success,
+            "mosek_reported_solve_time": root.relaxed_mosek_time,
+            "build_wall_time": root.graph_build_wall_time,
+            "num_vertices": root.num_vertices,
+            "num_edges": root.num_edges,
+            "num_sets": root.num_sets,
         },
-        "sequences": sequences,
+        "U": U if result.best is not None else None,
+        "gap": gap,
+        "stop_reason": result.stop_reason,
+        "num_coarse_solves": result.num_coarse_solves,
+        "coarse_mosek_time": result.coarse_mosek_time,
+        "fine_mosek_time": result.fine_mosek_time,
+        "coarse_wall_time": result.coarse_wall_time,
+        "fine_wall_time": result.fine_wall_time,
         "total_wall_time": total_wall_time,
+        "tried": tried,
     }
-    rounded = [
-        (finger_plan, finger_plan.best)
-        for finger_plan in result.finger_plans
-        if finger_plan is not None and finger_plan.best.rounded.success
-    ]
-    if not rounded:
+    best = result.best
+    if best is None:
         return numbers, None
-    finger_plan, best = min(rounded, key=lambda pair: pair[1].rounded.cost)
+    numbers["best_sequence"] = _sequence_names(best.object_states, best.finger_states)
+    finger_plan = next(t.finger_plan for t in result.tried if t.finger_plan is not None and any(c is best for c in t.finger_plan.candidates))
     page_case = {
         "name": case.name,
         "description": f"{case.description} Planned with the box graph first: "
-        f"{_sequence_names(best.object_states, best.finger_states)}. Box graph bound L = {graph.relaxed_cost:.4g}. "
+        f"{_sequence_names(best.object_states, best.finger_states)}. Box graph bound L = {L:.4g}. "
         "Relaxed: first moments of the relaxation with the box's states fixed, on the candidate's vertices.",
         "object_states": [state.name() for state in best.object_states],
         "finger_states": [[finger.name() for finger in fingers] for fingers in best.finger_states],

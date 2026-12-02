@@ -40,12 +40,14 @@ The graphs also leave out pairs and add constraints, and each holds in every pla
 """
 
 # TODO: Move the functions that repeat those of vertical_plane_manipulation_time_expanded
-# (RoundingCandidate, PlanResult, _round_path, _add_force_and_torque_coupling,
+# (RoundingCandidate, PlanResult, _restriction_and_rounding, _add_force_and_torque_coupling,
 # _object_states_holding_pose, _finger_segment_bounds_program, _value_fixed_in_all, _contact_face,
 # _finger_states_per_segment) into one module that both use.
 
 import itertools
+import logging
 import time
+from concurrent.futures import Executor, ProcessPoolExecutor
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -108,6 +110,8 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
 )
 
 NUM_FACES = 6
+
+_logger = logging.getLogger(__name__)
 
 
 class RoundingCandidate(NamedTuple):
@@ -238,6 +242,8 @@ def plan(
     num_sampled_paths: int,
     num_mosek_threads: int,
     object_state_sequence: list[ObjectState] | None = None,
+    program_cache: dict | None = None,
+    rounding_executor: Executor | None = None,
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the pairs' weights, and rounds each.
 
@@ -254,6 +260,11 @@ def plan(
     If object_state_sequence is given, the box's graph has only the vertex of that state in each
     segment, so the graphs choose only the fingers' states. It raises NoPathThroughGraphsError when
     no path of the box's graph then has a pair with a path through every finger's graph.
+
+    program_cache, if given, holds the pair, transition and contact face programs, with None for
+    those whose sets MOSEK reports infeasible, keyed by everything they depend on. Calls of plan on
+    the same problem with the same program_cache build each program once. If rounding_executor is
+    given, the sequences are rounded in its worker processes.
     """
     if couple_contact_faces and problem.num_fingers < 2:
         raise ValueError(
@@ -273,6 +284,7 @@ def plan(
         couple_contact_faces,
         num_mosek_threads,
         object_state_sequence,
+        {} if program_cache is None else program_cache,
     )
     if problem.num_fingers > 1:
         _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
@@ -291,20 +303,36 @@ def plan(
         num_sampled_paths,
         follows_object_state=_follows_object_state,
     )
-    candidates = [
-        _round_path(
+    rounding_arguments = [
+        (
             problem,
-            result,
-            object_path,
-            finger_paths,
-            i == 0,
+            [copy.state for copy in object_path],
+            _finger_states_per_segment(finger_paths),
             n,
             initial_pose,
             initial_finger_positions,
             target_pose,
             num_mosek_threads,
         )
-        for i, (object_path, finger_paths) in enumerate(paths)
+        for object_path, finger_paths in paths
+    ]
+    restrictions_and_roundings = (
+        list(rounding_executor.map(_restriction_and_rounding, *zip(*rounding_arguments)))
+        if rounding_executor is not None and rounding_arguments
+        else [_restriction_and_rounding(*arguments) for arguments in rounding_arguments]
+    )
+    candidates = [
+        RoundingCandidate(
+            i == 0,
+            arguments[1],
+            arguments[2],
+            _relaxed_knot_points(result, object_path, finger_paths, n),
+            restriction,
+            rounded,
+        )
+        for i, ((object_path, finger_paths), arguments, (restriction, rounded)) in enumerate(
+            zip(paths, rounding_arguments, restrictions_and_roundings)
+        )
     ]
     return PlanResult(
         relaxed_cost=result.get_optimal_cost(),
@@ -342,13 +370,11 @@ class NoPathThroughGraphsError(ValueError):
 
 class ObjectGraphResult(NamedTuple):
     """The outcome of the relaxation of the graph over the box's states only, with MOSEK's own
-    verdict and time, and the box's sequences of states picked from its flows.
+    verdict and time, and the box's sequence of states of largest flow.
 
-    relaxed_cost is a lower bound on the cost of every plan of plan, as plan_object_states argues.
-    num_vertices and num_edges count the box graph's vertices and edges, and num_sets the sets of
-    _add_object_sets. The first sequence of object_state_sequences follows the largest flow.
-    sequence_costs holds, per sequence, the relaxation's cost with the box's states fixed to it, and
-    sequence_wall_time the wall time to pick the sequences and solve those relaxations.
+    relaxed_cost is a lower bound on the cost of every plan of plan, as _object_graph_relaxation
+    argues. num_vertices and num_edges count the box graph's vertices and edges, and num_sets the
+    sets of _add_object_sets.
     """
 
     relaxed_cost: float
@@ -358,18 +384,52 @@ class ObjectGraphResult(NamedTuple):
     num_vertices: int
     num_edges: int
     num_sets: int
-    object_state_sequences: list[list[ObjectState]]
-    sequence_costs: list[float]
-    sequence_wall_time: float
+    object_state_sequence: list[ObjectState]
+
+
+class TriedObjectSequence(NamedTuple):
+    """A sequence of box states taken from the box graph's flow by plan_object_states_then_fingers:
+    the box graph's relaxed cost of the solve it was taken from, and plan's outcome with the box's
+    states fixed to it, or None when no sequence of finger states fits it."""
+
+    object_states: list[ObjectState]
+    object_graph_cost: float
+    finger_plan: PlanResult | None
+
+    @property
+    def rounded_cost(self) -> float:
+        """The lowest cost of plan's rounded plans, or infinity if none rounded."""
+        if self.finger_plan is None:
+            return np.inf
+        return min((c.rounded.cost for c in self.finger_plan.candidates if c.rounded.success), default=np.inf)
 
 
 class ObjectStatesThenFingersResult(NamedTuple):
-    """The relaxation of the graph over the box's states, and plan's outcome with the box's states
-    fixed to each of its sequences, in the order of object_graph.object_state_sequences, or None when
-    no sequence of finger states fits that sequence of box states."""
+    """The outcome of plan_object_states_then_fingers.
 
-    object_graph: ObjectGraphResult
-    finger_plans: list[PlanResult | None]
+    - root is the box graph's first relaxation. Its relaxed cost is a lower bound on the cost of
+      every plan.
+    - best is the rounded plan of lowest cost, or None if none rounded, and best_cost its cost or
+      infinity.
+    - tried lists the sequences of box states in the order they were tried.
+    - stop_reason is "first plan", "time after first plan", "time limit", "no new sequence" or
+      "object graph infeasible".
+    - num_coarse_solves counts the solves of the box graph. coarse_mosek_time is MOSEK's reported
+      time summed over them, and fine_mosek_time over plan's relaxations and the restrictions of
+      its rounding. coarse_wall_time and fine_wall_time are the wall times spent on the box graph,
+      its build included, and on plan.
+    """
+
+    root: ObjectGraphResult
+    best: RoundingCandidate | None
+    best_cost: float
+    tried: list[TriedObjectSequence]
+    stop_reason: str
+    num_coarse_solves: int
+    coarse_mosek_time: float
+    fine_mosek_time: float
+    coarse_wall_time: float
+    fine_wall_time: float
 
 
 def plan_object_states_then_fingers(
@@ -380,14 +440,36 @@ def plan_object_states_then_fingers(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     include_corner_states: bool,
-    num_object_state_sequences: int,
     num_sampled_paths: int,
     num_mosek_threads: int,
+    num_rounding_processes: int,
+    seconds_after_first_plan: float,
+    max_seconds: float,
 ) -> ObjectStatesThenFingersResult:
-    """Picks up to num_object_state_sequences sequences of the box's states with
-    plan_object_states, then runs plan with the box's states fixed to each of them, with the contact
-    face sets when there are several fingers, and num_sampled_paths sampled sequences."""
-    object_graph = plan_object_states(
+    """Takes sequences of box states from the flow of the box graph's relaxation of
+    _object_graph_relaxation, and places the fingers on each with plan.
+
+    Each step solves the box graph, takes the sequence of its largest flow when every edge's flow
+    is 0 or 1, and otherwise samples one with sample_path, with the random seed 0, skipping
+    sequences already tried. plan then runs with the box's states fixed to the sequence, with the
+    contact face sets when there are several fingers, and num_sampled_paths sampled sequences. The
+    sequences tried share one program cache, so a program that several of them need is built once,
+    and round in a pool of num_rounding_processes processes, each solving its restrictions with
+    num_mosek_threads MOSEK threads. The best rounded plan sets the upper bound.
+
+    After each sequence, the box graph gets the constraint Σₑ φₑ ≤ T, over the T + 1 edges e of the
+    sequence's path from the source to the target. It holds for every plan with other box states,
+    since such a plan leaves the path at some edge, and fails only for plans with exactly these
+    states. So the constraint removes only the tried sequence.
+
+    The search stops at the first rounded plan if seconds_after_first_plan is 0, and otherwise
+    seconds_after_first_plan after it. It also stops after max_seconds, when the box graph becomes
+    infeasible, or when 100 samples give no new sequence. The box graph's first relaxed cost is a
+    lower bound on every plan's cost. The later ones are not, when a removed sequence has plans that
+    rounding missed.
+    """
+    start = time.time()
+    relaxation = _object_graph_relaxation(
         problem,
         num_segments,
         n,
@@ -395,30 +477,119 @@ def plan_object_states_then_fingers(
         initial_finger_positions,
         target_pose,
         include_corner_states,
-        num_object_state_sequences,
         num_mosek_threads,
+        None,
+    )
+    coarse_wall_time = relaxation.build_wall_time
+    coarse_mosek_time = fine_mosek_time = fine_wall_time = 0.0
+    num_coarse_solves = 0
+    edges_by_vertices = {(_vertex_key(edge.u), _vertex_key(edge.v)): edge for edge in relaxation.object_edges}
+    rng = np.random.default_rng(0)
+    tried: list[TriedObjectSequence] = []
+    best: RoundingCandidate | None = None
+    best_cost = np.inf
+    first_plan_time: float | None = None
+    root: ObjectGraphResult | None = None
+    program_cache: dict = {}
+    with ProcessPoolExecutor(num_rounding_processes) as rounding_executor:
+        while True:
+            coarse_start = time.time()
+            result = MosekSolver().Solve(relaxation.prog, solver_options=relaxation.options)
+            coarse_wall_time += time.time() - coarse_start
+            coarse_mosek_time += result.get_solver_details().optimizer_time
+            num_coarse_solves += 1
+            if root is None:
+                root = _object_graph_result(relaxation, result)
+            if not result.is_success():
+                stop_reason = "object graph infeasible"
+                break
+            sequence = _new_object_state_sequence(relaxation.object_edges, result, rng, [t.object_states for t in tried])
+            if sequence is None:
+                stop_reason = "no new sequence"
+                break
+            fine_start = time.time()
+            try:
+                finger_plan: PlanResult | None = plan(
+                    problem,
+                    num_segments,
+                    n,
+                    initial_pose,
+                    initial_finger_positions,
+                    target_pose,
+                    include_corner_states,
+                    couple_contact_faces=problem.num_fingers > 1,
+                    num_sampled_paths=num_sampled_paths,
+                    num_mosek_threads=num_mosek_threads,
+                    object_state_sequence=sequence,
+                    program_cache=program_cache,
+                    rounding_executor=rounding_executor,
+                )
+            except NoPathThroughGraphsError:
+                finger_plan = None
+            fine_wall_time += time.time() - fine_start
+            if finger_plan is not None:
+                fine_mosek_time += finger_plan.relaxed_mosek_time + sum(
+                    c.restriction.mosek_time for c in finger_plan.candidates
+                )
+            sequence_tried = TriedObjectSequence(sequence, result.get_optimal_cost(), finger_plan)
+            tried.append(sequence_tried)
+            _logger.info(
+                f"{time.time() - start:.0f}s: box L {result.get_optimal_cost():.4g}, fine L "
+                f"{finger_plan.relaxed_cost if finger_plan is not None else None}, rounded U "
+                f"{sequence_tried.rounded_cost:.4g} | {[s.name() for s in sequence]}"
+            )
+            if sequence_tried.rounded_cost < best_cost:
+                assert finger_plan is not None
+                best = min((c for c in finger_plan.candidates if c.rounded.success), key=lambda c: c.rounded.cost)
+                best_cost = best.rounded.cost
+                first_plan_time = first_plan_time or time.time()
+            if first_plan_time is not None and time.time() - first_plan_time >= seconds_after_first_plan:
+                stop_reason = "first plan" if seconds_after_first_plan == 0 else "time after first plan"
+                break
+            if time.time() - start >= max_seconds:
+                stop_reason = "time limit"
+                break
+            path = [None, *enumerate(sequence), None]
+            path_edges = [edges_by_vertices[(u, v)] for u, v in zip(path[:-1], path[1:])]
+            relaxation.prog.AddLinearConstraint(sum(edge.phi for edge in path_edges) <= len(path_edges) - 1)
+    assert root is not None
+    return ObjectStatesThenFingersResult(
+        root=root,
+        best=best,
+        best_cost=best_cost,
+        tried=tried,
+        stop_reason=stop_reason,
+        num_coarse_solves=num_coarse_solves,
+        coarse_mosek_time=coarse_mosek_time,
+        fine_mosek_time=fine_mosek_time,
+        coarse_wall_time=coarse_wall_time,
+        fine_wall_time=fine_wall_time,
     )
 
-    def plan_fingers(sequence: list[ObjectState]) -> PlanResult | None:
-        try:
-            return plan(
-                problem,
-                num_segments,
-                n,
-                initial_pose,
-                initial_finger_positions,
-                target_pose,
-                include_corner_states,
-                couple_contact_faces=problem.num_fingers > 1,
-                num_sampled_paths=num_sampled_paths,
-                num_mosek_threads=num_mosek_threads,
-                object_state_sequence=sequence,
-            )
-        except NoPathThroughGraphsError:
-            return None
 
-    finger_plans = [plan_fingers(sequence) for sequence in object_graph.object_state_sequences]
-    return ObjectStatesThenFingersResult(object_graph, finger_plans)
+def _vertex_key(copy: VertexCopy | None) -> tuple[int, ObjectState] | None:
+    return None if copy is None else (copy.segment, copy.state)
+
+
+def _new_object_state_sequence(
+    object_edges: list[GraphEdge],
+    result: MathematicalProgramResult,
+    rng: np.random.Generator,
+    tried: list[list[ObjectState]],
+) -> list[ObjectState] | None:
+    """Returns the sequence of the largest flow if every edge's flow is within 1e-6 of 0 or 1 and
+    the sequence is not in tried. Otherwise returns the first of up to 100 sequences of sample_path
+    that is not in tried, or None."""
+    flows = np.array([result.GetSolution(edge.phi) for edge in object_edges])
+    if np.all(np.minimum(np.abs(flows), np.abs(flows - 1)) < 1e-6):
+        sequence = [copy.state for copy in follow_largest_flow(object_edges, result)]
+        if sequence not in tried:
+            return sequence
+    for _ in range(100):
+        sequence = [copy.state for copy in sample_path(object_edges, result, rng)]
+        if sequence not in tried:
+            return sequence
+    return None
 
 
 def plan_object_states(
@@ -429,23 +600,54 @@ def plan_object_states(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     include_corner_states: bool,
-    num_sequences: int,
     num_mosek_threads: int,
     object_state_sequence: list[ObjectState] | None = None,
 ) -> ObjectGraphResult:
-    """Solves the relaxation of the box's graph alone, in which the fingers are replaced by their
-    summed force F and torque τ, and picks sequences of the box's states from its flows.
+    """Solves the box graph's relaxation of _object_graph_relaxation, with only the vertex of each
+    state of object_state_sequence in its segment if it is given."""
+    relaxation = _object_graph_relaxation(
+        problem,
+        num_segments,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        include_corner_states,
+        num_mosek_threads,
+        object_state_sequence,
+    )
+    return _object_graph_result(relaxation, MosekSolver().Solve(relaxation.prog, solver_options=relaxation.options))
+
+
+class _ObjectGraphRelaxation(NamedTuple):
+    """The box graph's relaxation with its MOSEK options, its edges, and its number of sets."""
+
+    prog: MathematicalProgram
+    options: SolverOptions
+    object_edges: list[GraphEdge]
+    num_sets: int
+    build_wall_time: float
+
+
+def _object_graph_relaxation(
+    problem: SpatialManipulationProblem,
+    num_segments: int,
+    n: int,
+    initial_pose: npt.NDArray[np.float64],
+    initial_finger_positions: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    include_corner_states: bool,
+    num_mosek_threads: int,
+    object_state_sequence: list[ObjectState] | None,
+) -> _ObjectGraphRelaxation:
+    """Builds the relaxation of the box's graph alone, in which the fingers are replaced by their
+    summed force F and torque τ.
 
     The box's graph is that of plan: its vertex sets are the boxes of the bounds. Each segment has a
     set per edge into it, as plan has a pair per edge and finger state, from
     _object_set_programs_by_segment: the box's program with (F, τ) in the set of
     _wrench_sets_by_segment at every knot point, coupled to the edges as _add_object_sets states.
     If object_state_sequence is given, the graph has only the vertex of that state in each segment.
-
-    It returns up to num_sequences sequences: the one of largest flow, then those of
-    _object_state_sequences, sampled from the flows, then the sequences one segment apart from the
-    first that follow the graph's edges, in increasing order of the relaxation's cost with the
-    box's states fixed to each.
 
     Argument for the bound. Take a plan of plan. Its box states form a path of the box's graph. In
     each segment s, each finger j is free or touches a face of a contact state of its graph's
@@ -502,44 +704,26 @@ def plan_object_states(
     num_sets = sum(
         len(_add_object_sets(prog, segment, object_edges, set_programs[segment])) for segment in range(num_segments)
     )
-    build_wall_time = time.time() - graph_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
     # As in plan, MOSEK's presolve eliminator can break linear equalities.
     options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
-    result = MosekSolver().Solve(prog, solver_options=options)
-    sequence_start = time.time()
-    sequences: list[list[ObjectState]] = []
-    sequence_costs: list[float] = []
-    if result.is_success():
-        sequences = _object_state_sequences(object_edges, result, num_sequences - 1)
-        sequence_costs = [
-            _cost_with_object_states_fixed(prog, options, object_edges, sequence) for sequence in sequences
-        ]
-        neighbors = [
-            sequence
-            for sequence in _object_sequences_one_segment_apart(object_edges, sequences[0])
-            if sequence not in sequences
-        ]
-        neighbor_costs = [
-            _cost_with_object_states_fixed(prog, options, object_edges, sequence) for sequence in neighbors
-        ]
-        for cost, sequence in sorted(zip(neighbor_costs, neighbors), key=lambda pair: pair[0]):
-            if len(sequences) >= num_sequences or not np.isfinite(cost):
-                break
-            sequences.append(sequence)
-            sequence_costs.append(cost)
+    return _ObjectGraphRelaxation(prog, options, object_edges, num_sets, time.time() - graph_start)
+
+
+def _object_graph_result(relaxation: _ObjectGraphRelaxation, result: MathematicalProgramResult) -> ObjectGraphResult:
+    edges = relaxation.object_edges
     return ObjectGraphResult(
         relaxed_cost=result.get_optimal_cost(),
         relaxed_success=result.is_success(),
         relaxed_mosek_time=result.get_solver_details().optimizer_time,
-        graph_build_wall_time=build_wall_time,
-        num_vertices=len({(e.v.segment, e.v.state) for e in object_edges if e.v is not None}),
-        num_edges=len(object_edges),
-        num_sets=num_sets,
-        object_state_sequences=sequences,
-        sequence_costs=sequence_costs,
-        sequence_wall_time=time.time() - sequence_start,
+        graph_build_wall_time=relaxation.build_wall_time,
+        num_vertices=len({(e.v.segment, e.v.state) for e in edges if e.v is not None}),
+        num_edges=len(edges),
+        num_sets=relaxation.num_sets,
+        object_state_sequence=(
+            [copy.state for copy in follow_largest_flow(edges, result)] if result.is_success() else []
+        ),
     )
 
 
@@ -789,76 +973,6 @@ def _object_entries_of_copy(copy: VertexCopy) -> list[object]:
     return _object_entries(copy.variables)
 
 
-def _cost_with_object_states_fixed(
-    prog: MathematicalProgram,
-    options: SolverOptions,
-    object_edges: list[GraphEdge],
-    object_states: list[ObjectState],
-) -> float:
-    """Returns the cost of prog solved with the flow of every box edge off object_states fixed to 0,
-    or infinity if MOSEK does not succeed. prog is unchanged afterwards."""
-
-    def is_on_sequence(copy: VertexCopy | None) -> bool:
-        return copy is None or copy.state == object_states[copy.segment]
-
-    fixed_flows = [
-        prog.AddBoundingBoxConstraint(0, 0, edge.phi)
-        for edge in object_edges
-        if not (is_on_sequence(edge.u) and is_on_sequence(edge.v))
-    ]
-    result = MosekSolver().Solve(prog, solver_options=options)
-    for binding in fixed_flows:
-        prog.RemoveConstraint(binding)
-    return result.get_optimal_cost() if result.is_success() else np.inf
-
-
-def _object_sequences_one_segment_apart(
-    object_edges: list[GraphEdge], object_states: list[ObjectState]
-) -> list[list[ObjectState]]:
-    """Returns the sequences of box states that differ from object_states in exactly one segment
-    and follow the graph's edges from a source edge to a target edge."""
-    edges = {
-        (
-            None if edge.u is None else (edge.u.segment, edge.u.state),
-            None if edge.v is None else (edge.v.segment, edge.v.state),
-        )
-        for edge in object_edges
-    }
-
-    def follows_edges(sequence: list[ObjectState]) -> bool:
-        vertices = [None] + list(enumerate(sequence)) + [None]
-        return all((u, v) in edges for u, v in zip(vertices[:-1], vertices[1:]))
-
-    states_by_segment = [
-        list(dict.fromkeys(e.v.state for e in object_edges if e.v is not None and e.v.segment == segment))
-        for segment in range(len(object_states))
-    ]
-    sequences = [
-        object_states[:s] + [state] + object_states[s + 1 :]
-        for s in range(len(object_states))
-        for state in states_by_segment[s]
-        if state != object_states[s]
-    ]
-    return [sequence for sequence in sequences if follows_edges(sequence)]
-
-
-def _object_state_sequences(
-    object_edges: list[GraphEdge], result: MathematicalProgramResult, num_sampled_paths: int
-) -> list[list[ObjectState]]:
-    """Returns the sequence of box states of largest flow, and up to num_sampled_paths more from
-    sample_path, with the random seed 0, skipping repeated sequences. Sampling stops after
-    10 · num_sampled_paths walks."""
-    rng = np.random.default_rng(0)
-    sequences = [[copy.state for copy in follow_largest_flow(object_edges, result)]]
-    for _ in range(10 * num_sampled_paths):
-        if len(sequences) > num_sampled_paths:
-            break
-        sequence = [copy.state for copy in sample_path(object_edges, result, rng)]
-        if sequence not in sequences:
-            sequences.append(sequence)
-    return sequences
-
-
 def _add_graphs(
     prog: MathematicalProgram,
     problem: SpatialManipulationProblem,
@@ -871,6 +985,7 @@ def _add_graphs(
     couple_contact_faces: bool,
     num_mosek_threads: int,
     object_state_sequence: list[ObjectState] | None,
+    program_cache: dict,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
@@ -880,7 +995,8 @@ def _add_graphs(
     """Adds the box's graph, each finger's graph, the pairs and, if couple_contact_faces, the sets
     of _add_contact_face_coupling to prog, and returns the box's edges, each finger's edges, each
     finger's pairs per segment and the contact face sets per segment. If object_state_sequence is
-    given, the box's graph has only the vertex of that state in each segment."""
+    given, the box's graph has only the vertex of that state in each segment. program_cache holds
+    the programs, as plan states."""
     object_states = all_object_states(include_corner_states)
     object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
     object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
@@ -932,6 +1048,7 @@ def _add_graphs(
             initial_values=(initial_pose, initial_finger_positions[j]),
             final_pose=target_pose,
             num_mosek_threads=num_mosek_threads,
+            pair_cache=program_cache.setdefault("pairs", {}),
         )
         for j in range(problem.num_fingers)
     ]
@@ -973,7 +1090,7 @@ def _add_graphs(
         )
         for j in range(problem.num_fingers)
     ]
-    transition_cache: dict[tuple, StateProgram | None] = {}
+    transition_cache: dict[tuple, StateProgram | None] = program_cache.setdefault("transitions", {})
     pairs = [
         [
             _add_pairwise_coupling(
@@ -1016,6 +1133,7 @@ def _add_graphs(
             initial_pose,
             target_pose,
             num_mosek_threads,
+            program_cache.setdefault("contact faces", {}),
         )
         contact_face_sets = [
             _add_contact_face_coupling(prog, segment, object_edges, finger_graphs, contact_face_programs[segment])
@@ -1047,42 +1165,22 @@ def _add_force_and_torque_coupling(
                 prog.AddLinearEqualityConstraint(object_torque - finger_torque == 0)
 
 
-def _round_path(
+def _restriction_and_rounding(
     problem: SpatialManipulationProblem,
-    result: MathematicalProgramResult,
-    object_path: list[VertexCopy],
-    finger_paths: list[list[VertexCopy]],
-    is_largest_weight: bool,
+    object_states: list[ObjectState],
+    finger_states: list[tuple[FingerState, ...]],
     n: int,
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     num_mosek_threads: int,
-) -> RoundingCandidate:
-    """Solves the restriction to the paths' states, then SNOPT from its first moments."""
-    object_states = [copy.state for copy in object_path]
-    finger_states_per_segment = _finger_states_per_segment(finger_paths)
-    arguments = (
-        problem,
-        object_states,
-        finger_states_per_segment,
-        n,
-        initial_pose,
-        initial_finger_positions,
-        target_pose,
-    )
+) -> tuple[RestrictionSolution, SnoptSolution]:
+    """Solves the restriction to the states, then SNOPT from its first moments."""
+    arguments = (problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose)
     restriction, _, _ = solve_state_sequence_restriction(
         *arguments, RelaxationMethod.EQUALITY_COORDINATES, num_mosek_threads
     )
-    rounded = solve_state_sequence_with_snopt(*arguments, restriction.knot_points)
-    return RoundingCandidate(
-        is_largest_weight,
-        object_states,
-        finger_states_per_segment,
-        _relaxed_knot_points(result, object_path, finger_paths, n),
-        restriction,
-        rounded,
-    )
+    return restriction, solve_state_sequence_with_snopt(*arguments, restriction.knot_points)
 
 
 def _finger_states_per_segment(finger_paths: list[list[VertexCopy]]) -> list[tuple[FingerState, ...]]:
@@ -1224,6 +1322,7 @@ def _pair_programs_by_segment(
     initial_values: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     final_pose: npt.NDArray[np.float64],
     num_mosek_threads: int,
+    pair_cache: dict[tuple, tuple | None],
 ) -> list[_PairPrograms]:
     """Returns, per segment s, the pair programs of _pair_programs of the box states
     object_states[s] and the finger states states_of_finger[s].
@@ -1237,6 +1336,7 @@ def _pair_programs_by_segment(
     - In a segment where all_fingers_free is true, the pair programs fix F = 0 and τ = 0.
 
     Segments with the same fixed values, states and entry of all_fingers_free share one result.
+    pair_cache holds the pairs' programs, as _pair_programs states.
     """
     first_pose, first_finger_position = initial_values
     cache: dict[tuple, _PairPrograms] = {}
@@ -1260,6 +1360,7 @@ def _pair_programs_by_segment(
                 first_finger_position,
                 last_pose,
                 num_mosek_threads,
+                pair_cache,
             )
         pair_programs = cache[key]
         by_segment.append(pair_programs)
@@ -1279,40 +1380,50 @@ def _pair_programs(
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
     num_mosek_threads: int,
+    cache: dict[tuple, tuple | None],
 ) -> _PairPrograms:
     """Returns the relaxed program of each pair of a box state and a finger state that can occur
     together in a segment, as _pair_program builds it, and the values that the linear equalities of
     every pair's nonconvex program fix at the last knot point.
 
     A pair cannot occur when the box is flat on face i and the finger is on or beyond face i, where
-    the table is, or when MOSEK reports the pair's relaxed set infeasible.
+    the table is, or when MOSEK reports the pair's relaxed set infeasible. cache holds, per pair and
+    every argument the pair's program depends on, its nonconvex program, variables and relaxed
+    program, or None when the relaxed set is infeasible. A pair found in cache is not built again.
     """
-    nonconvex = {
-        (o, f): _pair_nonconvex_program(
-            problem,
-            o,
-            f,
-            n,
-            with_object_cost,
-            with_contact_force_cost,
-            fingers_free,
-            first_pose,
-            first_finger_position,
-            last_pose,
-            previous_object_state=None,
-        )
-        for o in object_states
-        for f in states_of_finger
-        if not (len(o.faces) == 1 and f.face_idx == o.faces[0])
-    }
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    values_key = tuple(
+        None if values is None else tuple(np.round(values, 9))
+        for values in (first_pose, first_finger_position, last_pose)
+    )
     programs = {}
-    for pair, (pair_prog, variables) in nonconvex.items():
-        relaxed = _relaxed_pair_program(pair_prog, variables, n)
-        if not is_infeasible(relaxed.convex_program, options):
-            programs[pair] = relaxed
-    kept = [nonconvex[pair] for pair in programs]
+    kept = []
+    for o in object_states:
+        for f in states_of_finger:
+            if len(o.faces) == 1 and f.face_idx == o.faces[0]:
+                continue
+            key = (o, f, n, with_object_cost, with_contact_force_cost, fingers_free) + values_key
+            if key not in cache:
+                pair_prog, variables = _pair_nonconvex_program(
+                    problem,
+                    o,
+                    f,
+                    n,
+                    with_object_cost,
+                    with_contact_force_cost,
+                    fingers_free,
+                    first_pose,
+                    first_finger_position,
+                    last_pose,
+                    previous_object_state=None,
+                )
+                relaxed = _relaxed_pair_program(pair_prog, variables, n)
+                cache[key] = None if is_infeasible(relaxed.convex_program, options) else (pair_prog, variables, relaxed)
+            if cache[key] is not None:
+                pair_prog, variables, relaxed = cache[key]
+                programs[(o, f)] = relaxed
+                kept.append((pair_prog, variables))
     return _PairPrograms(
         programs,
         _value_fixed_in_all([(p, v.object_variables.poses[-1]) for p, v in kept]),
@@ -1563,6 +1674,7 @@ def _contact_face_programs_by_segment(
     initial_pose: npt.NDArray[np.float64],
     final_pose: npt.NDArray[np.float64],
     num_mosek_threads: int,
+    program_cache: dict[tuple, StateProgram | None],
 ) -> list[dict[tuple, StateProgram]]:
     """Returns, per segment, the program of _contact_face_program of each tuple (o, c₀, …, c_{J−1})
     of a box state o of object_states[segment] and, per finger j, the face cⱼ it touches or None
@@ -1572,7 +1684,9 @@ def _contact_face_programs_by_segment(
     with contact face cⱼ, and MOSEK does not report its set infeasible. The box's pose is fixed at
     the first knot point of a segment to the value that the linear equalities of every pair
     program of finger 0 fix at the last knot point of the previous segment, to initial_pose in the
-    first segment, and to final_pose at the last knot point of the last segment.
+    first segment, and to final_pose at the last knot point of the last segment. program_cache
+    holds each tuple's program, or None when its set is infeasible, keyed by the tuple, n and the
+    fixed poses. A tuple found in program_cache is not built again.
     """
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
@@ -1599,14 +1713,16 @@ def _contact_face_programs_by_segment(
                     ]
                 )
             ]
-            programs = {
-                states: _contact_face_program(problem, states[0], states[1:], n, first_pose, last_pose)
-                for states in candidates
-            }
+            values_key = key[:2]
+            for states in candidates:
+                program_key = (states, n) + values_key
+                if program_key not in program_cache:
+                    program = _contact_face_program(problem, states[0], states[1:], n, first_pose, last_pose)
+                    program_cache[program_key] = None if is_infeasible(program.convex_program, options) else program
             cache[key] = {
-                states: program
-                for states, program in programs.items()
-                if not is_infeasible(program.convex_program, options)
+                states: program_cache[(states, n) + values_key]
+                for states in candidates
+                if program_cache[(states, n) + values_key] is not None
             }
         by_segment.append(cache[key])
         first_pose = pair_programs[0][segment].last_pose
