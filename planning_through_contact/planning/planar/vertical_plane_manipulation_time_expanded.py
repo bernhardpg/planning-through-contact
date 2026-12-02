@@ -222,6 +222,9 @@ def plan(
     build_wall_time = time.time() - graph_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    # MOSEK's presolve eliminator can return a solution of prog that MOSEK reports optimal but
+    # that violates linear equality constraints by up to 1.2e-3.
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
     result = MosekSolver().Solve(prog, solver_options=options)
     if pairwise_coupling:
         paths = _paths_from_pair_weights(

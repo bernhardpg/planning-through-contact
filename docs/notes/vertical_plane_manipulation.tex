@@ -357,6 +357,14 @@ $L = 54.955$, below the graph's $L = 55.34$. Its solution violates a linear cons
 $9.1 \times 10^{-3}$. Without presolve, the restriction gives $L = 55.477$, with no constraint
 violated by more than $5.5 \times 10^{-8}$. Both solves take 0.02\,s.
 
+The graph runs Mosek with its presolve eliminator turned off. On 14 graph programs, Mosek with its
+default presolve reported 9 optimal while violating a linear equality constraint by $10^{-4}$ to
+$1.2 \times 10^{-3}$. Without presolve, it did not reach an optimal status on 7. With the
+eliminator turned off, all 14 are optimal, no constraint is violated by more than
+$1.1 \times 10^{-4}$, $L$ is within 0.006 of $L$ with the default presolve, and the solve takes 0.56
+to 1.9 times as long. The five cases keep the $L$ and $U$ of the table above, except the
+card's $U = 0.898$ (\path{G/2026-12-02_05-29-12}).
+
 \paragraph{The orientation of a face on the table.} With sliding, the one-finger pivot had
 $L = 43.85$ and no sampled sequence rounded (0 of 3). The largest flow pressed the left face with
 the finger, which slides the box rather than tipping it, and its restriction is infeasible. In a
