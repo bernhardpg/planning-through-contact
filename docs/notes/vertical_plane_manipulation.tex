@@ -472,6 +472,17 @@ its first-moment rows, instead of all rows $S_g[0, 0] = 1$ first, gives the same
 best $U$ with the cap (\path{V/rows_of_each_group_together/2026-12-01_23-36-09},
 \path{V/rows_of_each_group_together/2026-12-01_23-40-26}).
 
+\paragraph{Rows left out of the relaxation.} The relaxation leaves out every inequality row that
+is constant on the affine set of its equality rows and holds there, such as $\cos\theta \le 1$ when
+an equality fixes $\cos\theta = 1$, and every bound $l \le x_i \le u$ that the row
+$X_{ii} \le (l + u) x_i - l u$ and the moment matrix $\succeq 0$ imply. Neither changes the set of
+$x$ that the relaxation allows. On the five cases, with Mosek on 2 threads and two runs each, $L$,
+$U$ and the number of rounded sequences are the same, and Mosek's time falls from 11.3 and 11.3\,s
+to 6.6 and 7.3\,s on the two-finger pivot and from 46.2 and 43.8\,s to 32.7 and 35.7\,s on the
+card. On the other three cases it stays between 0.45 and 2.8\,s
+(\path{V/without_dropped_rows/2026-12-02_08-40-29}, \path{V/without_dropped_rows/2026-12-02_08-51-55},
+\path{G/2026-12-02_08-45-04}, \path{G/2026-12-02_08-56-34}).
+
 \paragraph{What did not help.} The runs on the one-finger pivot from before the orientation fix
 also predate the transition check, and some tied second moments across segments, so their $L$
 differs between 43.85 and 44.26.

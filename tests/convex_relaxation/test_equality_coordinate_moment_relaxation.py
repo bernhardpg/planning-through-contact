@@ -86,6 +86,44 @@ def test_capping_D_leaves_the_optimal_cost_unchanged(monkeypatch: pytest.MonkeyP
     assert capped.get_optimal_cost() == pytest.approx(uncapped.get_optimal_cost(), abs=1e-6)
 
 
+def _num_inequality_rows(relaxation: MathematicalProgram) -> int:
+    """Returns the number of rows of the linear inequality constraints of relaxation."""
+    return sum(b.evaluator().num_constraints() for b in relaxation.linear_constraints())
+
+
+@pytest.mark.parametrize("fix_d", [False, True])
+def test_dropped_rows_leave_the_optimal_cost_unchanged(
+    monkeypatch: pytest.MonkeyPatch, fix_d: bool
+):
+    """The relaxation's optimal cost is the same with and without the rows it leaves out. These are
+    the bounds on a, c and d that the rows X_ii ≤ (l + u) x_i − l u imply, and, when fix_d adds
+    d = 1, inequality rows that are constant on the affine set of the equality rows and hold there
+    with equality, such as the product (1 − d)(d + 1) ≥ 0. The rows left out are implied by the
+    others, so they cannot change the optimal cost."""
+    prog, groups = _bilinear_program()
+    if fix_d:
+        prog.AddLinearEqualityConstraint(prog.decision_variables()[3] == 1.0)
+    with_drops = make_relaxation(prog, groups, "pivot")
+    monkeypatch.setattr(
+        equality_coordinate_moment_relaxation,
+        "_find_bounds_implied_by_second_moments",
+        lambda lower, upper, bounded, G: np.zeros(len(G), dtype=bool),
+    )
+    monkeypatch.setattr(
+        equality_coordinate_moment_relaxation._Rows,
+        "_find_constant_rows_that_hold",
+        lambda self, M, b: np.zeros(len(b), dtype=bool),
+    )
+    without_drops = make_relaxation(prog, groups, "pivot")
+    assert _num_inequality_rows(with_drops) < _num_inequality_rows(without_drops)
+    result_with_drops = MosekSolver().Solve(with_drops)
+    result_without_drops = MosekSolver().Solve(without_drops)
+    assert result_with_drops.is_success() and result_without_drops.is_success()
+    assert result_with_drops.get_optimal_cost() == pytest.approx(
+        result_without_drops.get_optimal_cost(), abs=1e-6
+    )
+
+
 def test_unsupported_constraint_raises():
     """A constraint that is not linear, a bounding box or quadratic raises."""
     prog, groups = _bilinear_program()

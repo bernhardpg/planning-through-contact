@@ -40,7 +40,8 @@ The relaxation's variables are x, the upper triangle of each S_g, and each v. It
 - x_g = x*_g S_g[0, 0] + N_g S_g[1:, 0] + V_g v for every group
 - the second moment of x_i x_j equal in every group that holds x_i and x_j, for every pair of
   variables that need second moments
-- the linear inequalities on x, and the linear equalities whose variables are not all in one group
+- the linear inequalities on x, except the bounds that the rows X_ii ≤ (l + u) x_i − l u below
+  imply, and the linear equalities whose variables are not all in one group
 - the quadratic constraints, with each monomial x_i x_j read from the first group that holds x_i and
   x_j
 - the products of selected pairs of linear inequalities whose variables are all in one group
@@ -48,6 +49,18 @@ The relaxation's variables are x, the upper triangle of each S_g, and each v. It
   every variable x_i that needs second moments and has finite bounds l < u, with X_ii the second
   moment of x_i in the group owner[(i, i)]. With S_g ⪰ 0, every X_ij whose x_i and x_j both have
   such bounds is then bounded.
+
+Two kinds of rows are left out, and the set of x that the relaxation allows stays the same:
+
+- A row x_i ≥ l′ with l′ ≤ l, or x_i ≤ u′ with u′ ≥ u, for a variable x_i with a row
+  X_ii ≤ (l + u) x_i − l u. S_g ⪰ 0 gives X_ii ≥ x_i², so that row gives (x_i − l)(x_i − u) ≤ 0,
+  which is l ≤ x_i ≤ u.
+- An inequality row over the relaxation's variables that is constant on the affine set of the
+  relaxation's equality rows and holds there, up to RANK_TOL.
+
+NOTE: A row that holds with equality at every point of that affine set, as 1 − z_k ≥ 0 does when
+an equality row fixes z_k = 1, leaves no point that satisfies every inequality strictly, and MOSEK
+can then stall near the optimum.
 
 The cost terms that hold a variable that needs second moments are written in the moments in the
 same way. The other cost terms stay convex quadratic costs on x.
@@ -155,11 +168,14 @@ def make_relaxation(
         is_within_group |= group.inside_eq
     if (~is_within_group).any():
         rows.add(H[~is_within_group, 1:], -H[~is_within_group, 0], np.arange(n), equality=True)
-    rows.add(G[:, 1:], -G[:, 0], np.arange(n), equality=False)
+    lower, upper = _intersect_bounding_boxes(prog, index)
+    bounded = _find_variables_with_bounds_on_second_moments(lower, upper, owner)
+    implied = _find_bounds_implied_by_second_moments(lower, upper, bounded, G)
+    rows.add(G[~implied, 1:], -G[~implied, 0], np.arange(n), equality=False)
 
     _add_products_of_inequalities(rows, prog, index, groups, G, B)
     _add_quadratic_constraints(rows, prog, index, groups, owner)
-    _add_bounds_on_second_moments(rows, prog, index, groups, owner)
+    _add_bounds_on_second_moments(rows, groups, lower, upper, bounded)
 
     cost = np.zeros(num_z)
     constant = 0.0
@@ -220,9 +236,14 @@ class _Rows:
         self.rhs[equality].append(np.atleast_1d(rhs))
 
     def add_to(self, relaxation: MathematicalProgram, z: npt.NDArray[np.object_]) -> None:
-        """Adds the rows to relaxation. Coefficients below ZERO_COEFFICIENT are set to zero, rows
-        that are then zero and hold up to RANK_TOL are dropped, and each other row is scaled to a largest absolute
-        coefficient of 1."""
+        """Adds the rows to relaxation, after these steps:
+
+        - Coefficients below ZERO_COEFFICIENT are set to zero.
+        - Rows that are then zero and hold up to RANK_TOL are dropped.
+        - Inequality rows that are constant on the affine set of the equality rows and hold there,
+          up to RANK_TOL, are dropped.
+        - Each other row is scaled to a largest absolute coefficient of 1.
+        """
         for equality in (True, False):
             if not self.blocks[equality]:
                 continue
@@ -234,6 +255,8 @@ class _Rows:
             # A zero row is 0 = b or 0 ≥ b, which holds when |b| ≤ RANK_TOL or b ≤ RANK_TOL.
             holds_at_zero = (np.abs(b) <= RANK_TOL) if equality else (b <= RANK_TOL)
             kept = (scale > 0) | ~holds_at_zero
+            if not equality and self.blocks[True]:
+                kept &= ~self._find_constant_rows_that_hold(M, b)
             scale[scale == 0] = 1.0
             M = (scipy.sparse.diags(1.0 / scale[kept]) @ M[kept]).tocsr()
             b = b[kept] / scale[kept]
@@ -241,6 +264,35 @@ class _Rows:
                 relaxation.AddLinearEqualityConstraint(M, b, z)
             else:
                 relaxation.AddLinearConstraint(M, b, np.full(len(b), np.inf), z)
+
+    def _find_constant_rows_that_hold(
+        self, M: scipy.sparse.csr_matrix, b: npt.NDArray[np.float64]
+    ) -> npt.NDArray[np.bool_]:
+        """Returns which inequality rows M[r] z ≥ b[r] are constant on the affine set of the
+        equality rows and hold there, up to RANK_TOL.
+
+        Let E z = e be the equality rows, and let E = U Σ Vᵀ be the singular value decomposition of
+        E truncated to its rank, and let z* = V Σ⁻¹ Uᵀ e, a point of {z : E z = e}. Row r is
+        constant on that set when it lies in the row space of E, and its value there is then
+        M[r] z*. The row counts as constant when every entry of M[r] − M[r] V Vᵀ is at most
+        RANK_TOL · max(1, maxⱼ |M[r, j]|), and as holding when M[r] z* ≥ b[r] − RANK_TOL ·
+        max(1, |b[r]|).
+        """
+        E = scipy.sparse.vstack(self.blocks[True]).toarray()
+        e = np.concatenate(self.rhs[True])
+        # NOTE: The divide-and-conquer SVD that np.linalg.svd uses fails to converge on some of
+        # these matrices, and the QR-iteration one does not.
+        U, singular_values, Vt = scipy.linalg.svd(E, full_matrices=False, lapack_driver="gesvd")
+        rank = _rank(singular_values)
+        V = Vt[:rank].T
+        M_dense = M.toarray()
+        residual = M_dense - (M_dense @ V) @ V.T
+        largest_coefficient = np.maximum(np.abs(M_dense).max(axis=1), 1.0)
+        is_constant = np.abs(residual).max(axis=1) <= RANK_TOL * largest_coefficient
+        values = np.full(len(b), -np.inf)
+        z_star = V @ ((U[:, :rank].T @ e) / singular_values[:rank])  # z* = V Σ⁻¹ Uᵀ e
+        values[is_constant] = M_dense[is_constant] @ z_star
+        return is_constant & (values >= b - RANK_TOL * np.maximum(1.0, np.abs(b)))
 
 
 class Group:
@@ -610,24 +662,16 @@ def _add_second_moment_equalities(
 
 def _add_bounds_on_second_moments(
     rows: _Rows,
-    prog: MathematicalProgram,
-    index: dict[int, int],
     groups: list[Group],
-    owner: dict[tuple[int, int], int],
+    lower: npt.NDArray[np.float64],
+    upper: npt.NDArray[np.float64],
+    bounded: list[tuple[int, int]],
 ) -> None:
-    """Adds (l + u) x_i − X_ii ≥ l u for every variable x_i that needs second moments and has
-    finite bounding box bounds l < u, with X_ii read from the group owner[(i, i)]."""
-    n = len(index)
-    lower, upper = np.full(n, -np.inf), np.full(n, np.inf)
-    for binding in prog.bounding_box_constraints():
-        cols = _columns(binding, index)
-        e = binding.evaluator()
-        lower[cols] = np.maximum(lower[cols], e.lower_bound())
-        upper[cols] = np.minimum(upper[cols], e.upper_bound())
+    """Adds (l + u) x_i − X_ii ≥ l u, with l = lower[i] and u = upper[i], for every pair (i, o) of
+    bounded, with X_ii read from the group o."""
     per_group: dict[int, list[int]] = {}
-    for (i, j), o in owner.items():
-        if i == j and np.isfinite(lower[i]) and np.isfinite(upper[i]) and lower[i] < upper[i]:
-            per_group.setdefault(o, []).append(i)
+    for i, o in bounded:
+        per_group.setdefault(o, []).append(i)
     for o, variables in per_group.items():
         group = groups[o]
         C = np.zeros((len(variables), 1 + group.m, 1 + group.m))
@@ -638,6 +682,69 @@ def _add_bounds_on_second_moments(
         coefficients = np.hstack([np.diag(lo + hi), -second_moments])
         cols = np.concatenate([np.array(variables, dtype=int), group.s_cols()])
         rows.add(coefficients, lo * hi, cols, equality=False)
+
+
+def _intersect_bounding_boxes(
+    prog: MathematicalProgram, index: dict[int, int]
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Returns the lower and upper bound of each variable, the intersection of the bounding box
+    constraints of prog. The argument index maps a variable's id to its index in x."""
+    n = len(index)
+    lower, upper = np.full(n, -np.inf), np.full(n, np.inf)
+    for binding in prog.bounding_box_constraints():
+        cols = _columns(binding, index)
+        evaluator = binding.evaluator()
+        lower[cols] = np.maximum(lower[cols], evaluator.lower_bound())
+        upper[cols] = np.minimum(upper[cols], evaluator.upper_bound())
+    return lower, upper
+
+
+def _find_variables_with_bounds_on_second_moments(
+    lower: npt.NDArray[np.float64],
+    upper: npt.NDArray[np.float64],
+    owner: dict[tuple[int, int], int],
+) -> list[tuple[int, int]]:
+    """Returns (i, owner[(i, i)]) for every variable x_i that needs second moments, that is, every i
+    with (i, i) in owner, and has finite bounds lower[i] < upper[i]."""
+    return [
+        (i, o)
+        for (i, j), o in owner.items()
+        if i == j and np.isfinite(lower[i]) and np.isfinite(upper[i]) and lower[i] < upper[i]
+    ]
+
+
+def _find_bounds_implied_by_second_moments(
+    lower: npt.NDArray[np.float64],
+    upper: npt.NDArray[np.float64],
+    bounded: list[tuple[int, int]],
+    G: npt.NDArray[np.float64],
+) -> npt.NDArray[np.bool_]:
+    """Returns which rows [c, a] of G, c + aᵀx ≥ 0, are bounds x_i ≥ l′ with l′ ≤ l or x_i ≤ u′
+    with u′ ≥ u, up to RANK_TOL, on a variable x_i of a pair (i, o) of bounded, with l = lower[i]
+    and u = upper[i].
+
+    The relaxation holds X_ii ≤ (l + u) x_i − l u for each such x_i, and its moment matrix ⪰ 0
+    implies X_ii ≥ x_i². So (x_i − l)(x_i − u) ≤ 0, which is l ≤ x_i ≤ u, and it implies these
+    rows.
+    """
+    has_bound_row = np.zeros(len(lower), dtype=bool)
+    has_bound_row[[i for i, _ in bounded]] = True
+    A = G[:, 1:]
+    is_nonzero = A != 0
+    implied = np.zeros(len(G), dtype=bool)
+    for r in np.flatnonzero(is_nonzero.sum(axis=1) == 1):
+        i = int(np.flatnonzero(is_nonzero[r])[0])
+        if not has_bound_row[i]:
+            continue
+        # With a = A[r, i] and c = G[r, 0], the row is a x_i ≥ −c, so x_i ≥ −c / a if a > 0 and
+        # x_i ≤ −c / a if a < 0.
+        bound = -G[r, 0] / A[r, i]
+        tolerance = RANK_TOL * max(1.0, abs(bound))
+        if A[r, i] > 0:
+            implied[r] = bound <= lower[i] + tolerance
+        else:
+            implied[r] = bound >= upper[i] - tolerance
+    return implied
 
 
 def _lift_quadratic(
