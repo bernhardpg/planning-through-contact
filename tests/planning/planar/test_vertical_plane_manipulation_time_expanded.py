@@ -22,10 +22,17 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation_time_e
     _contact_face_program,
     _every_plan_slides_or_lifts,
     _pose_values,
+    _contact_faces_by_segment,
+    _summed_finger_wrench_set,
     plan,
+    plan_object_states_then_fingers,
+)
+from planning_through_contact.planning.planar.multi_finger_pushing_time_expanded import (
+    FORCE_COMPONENT_BOUND,
 )
 
 FLAT = ObjectState(TableContact.FLAT, 3, 0)
+FLAT_SLIDING_RIGHT = ObjectState(TableContact.FLAT, 3, 1)
 PIVOT = ObjectState(TableContact.PIVOT, 0, 0)
 
 
@@ -314,6 +321,8 @@ def test_contact_face_sets_have_two_fingers_on_one_face_only_when_allowed(
         contact_face_sets=True,
         with_first_and_last_second_moments=False,
         num_mosek_threads=1,
+        object_state_sequence=None,
+        program_cache=None,
     )
     has_two_fingers_on_one_face = any(
         faces[0] is not None and faces[0] == faces[1]
@@ -321,3 +330,96 @@ def test_contact_face_sets_have_two_fingers_on_one_face_only_when_allowed(
         for (_, faces) in sets
     )
     assert has_two_fingers_on_one_face == allow_fingers_on_same_face
+
+
+def test_summed_finger_wrench_sets_hold_every_finger_wrench() -> None:
+    """In the first segment every finger is free, so the summed wrench set is {0}. In the third
+    segment, two fingers on faces their graphs allow, at points at least the margin from the face
+    ends, with forces in their friction cones, apply a summed wrench in the set."""
+    problem = _box(num_fingers=2)
+    faces = _contact_faces_by_segment(problem, 3, 3, np.array([[0.0, 0.3], [-0.3, 0.05]]))
+    assert _summed_finger_wrench_set(problem, faces[0]) is None
+    assert all(faces[2])
+    A, b = _summed_finger_wrench_set(problem, faces[2])
+    rng = np.random.default_rng(0)
+    for _ in range(1000):
+        wrench = np.zeros(3)
+        for finger_faces in faces[2]:
+            face = finger_faces[int(rng.integers(len(finger_faces)))]
+            start, end, normal = problem.face(face)
+            tangent = np.array([-normal[1], normal[0]])
+            margin = problem.contact_margin_from_face_ends / np.linalg.norm(end - start)
+            point = start + (margin + rng.random() * (1 - 2 * margin)) * (end - start)
+            normal_force = rng.random() * FORCE_COMPONENT_BOUND / 2
+            friction = (2 * rng.random() - 1) * problem.finger_object_friction_coeff * normal_force
+            f = -normal_force * normal + friction * tangent
+            f *= min(1.0, FORCE_COMPONENT_BOUND / np.max(np.abs(f)))
+            wrench += [*f, point[0] * f[1] - point[1] * f[0]]
+        assert np.all(A @ wrench <= b + 1e-9)
+
+
+def _plan_sliding_right(object_state_sequence: list[ObjectState], program_cache: dict | None):
+    """Returns plan's outcome for a one-finger box that moves 5 cm to the right, with the object's
+    states fixed to object_state_sequence, pairs and 2 sampled sequences."""
+    return plan(
+        _box(),
+        len(object_state_sequence),
+        3,
+        PlanarPose(0.0, 0.05, 0.0),
+        np.array([[-0.2, 0.0]]),
+        PlanarPose(0.05, 0.05, 0.0),
+        allow_sliding=True,
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        pairwise_coupling=True,
+        contact_face_sets=False,
+        num_sampled_paths=2,
+        num_mosek_threads=1,
+        object_state_sequence=object_state_sequence,
+        program_cache=program_cache,
+    )
+
+
+def test_plan_with_object_state_sequence_rounds_only_that_sequence() -> None:
+    """With object_state_sequence, the object's graph has only the vertex of the sequence's state
+    in each segment. So every candidate has exactly these object states, here a slide in the
+    second of three segments."""
+    sequence = [FLAT, FLAT_SLIDING_RIGHT, FLAT]
+    result = _plan_sliding_right(sequence, None)
+    assert result.relaxed_success
+    assert result.candidates
+    assert all(candidate.object_states == sequence for candidate in result.candidates)
+
+
+def test_plan_with_a_shared_program_cache_has_the_same_relaxed_cost() -> None:
+    """The program cache only stores programs and verdicts keyed by the arguments they are built
+    from. So a call that builds into the cache and a call that reuses it solve the same
+    relaxation as a call without the cache."""
+    sequence = [FLAT, FLAT_SLIDING_RIGHT, FLAT]
+    without_cache = _plan_sliding_right(sequence, None).relaxed_cost
+    program_cache: dict = {}
+    for _ in range(2):
+        with_cache = _plan_sliding_right(sequence, program_cache).relaxed_cost
+        np.testing.assert_allclose(with_cache, without_cache, rtol=1e-4)
+
+
+def test_object_states_then_fingers_bound_is_at_most_the_rounded_cost() -> None:
+    """The object graph's first relaxed cost is a lower bound on the cost of every plan. On a
+    one-finger box that moves 5 cm to the right in two segments, the search finds a rounded plan,
+    and the bound is at most its cost."""
+    result = plan_object_states_then_fingers(
+        _box(),
+        2,
+        3,
+        PlanarPose(0.0, 0.05, 0.0),
+        np.array([[-0.2, 0.0]]),
+        PlanarPose(0.05, 0.05, 0.0),
+        allow_sliding=True,
+        num_sampled_paths=2,
+        num_mosek_threads=1,
+        num_rounding_processes=1,
+        seconds_after_first_plan=0.0,
+        max_seconds=60.0,
+    )
+    assert result.root.relaxed_success
+    assert result.best is not None
+    assert result.root.relaxed_cost <= result.best_cost + 1e-5
