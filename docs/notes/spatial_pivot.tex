@@ -243,4 +243,108 @@ run \texttt{2026-12-01\_15-40-08}. The cases of Sections~\ref{sec:two_fingers}
 and~\ref{sec:corner} are solved by \texttt{scripts/spatial\_manipulation/solve\_cases.py} and
 animated by \texttt{scripts/spatial\_manipulation/show\_cases\_in\_meshcat.py}.
 
+\section{The graph in 3D}
+\label{sec:graph}
+
+The cases above fix the sequence of states. Here a time-expanded graph picks it, as the graph of
+\texttt{vertical\_plane\_manipulation.tex} does in 2D.
+
+\paragraph{States and transitions.} The cube has a graph over its states and each finger has its
+own, over the same $T$ segments. The cube's states are flat on each of the 6 faces, pivoting on
+each of the 12 edges, and, if corner states are included, resting on each of the 8 corners. A
+state is given by its set of faces, and the cube goes from one state to another when one set
+contains the other: flat on face $i$ goes to itself, to pivoting on an edge of face $i$ and to
+resting on a corner of face $i$. At the instant two segments share, the cube meets the
+constraints of both states. A finger's states are in contact with face $i$ and free beyond face
+$i$. A finger goes to itself, to the other state on the same face and, when free, to free beyond
+each adjacent face.
+
+\paragraph{Pairs.} For each finger, each segment has a set $P_{o\sigma}$ per pair of a cube state
+$o$ and a finger state $\sigma$: the relaxation of the joint program of $o$ and $\sigma$ over the
+segment, which includes the finger-table constraint, bilinear in the pose and the finger's
+position. A pair has a weight $y_{o\sigma} \ge 0$ and a point $z_{o\sigma} \in y_{o\sigma}
+P_{o\sigma}$. The weights summed over $\sigma$ equal the flows of the edges into the cube's vertex of $o$
+from $o$ itself or from the source, and
+summed over $o$ the flow into the finger's vertex of $\sigma$. The same holds for the points and
+the vertex copies. With two fingers, each segment also has a set per tuple of a cube state and the
+contact face of each finger, coupled in the same way.
+
+\paragraph{The orientation constraints.} Let $n_i$ be the outward normal of face $i$ in B and
+$r = R^T e_z$, so that $(R n_i)_z = n_i^T r$. In every state the pose meets
+\begin{equation}
+  \begin{aligned}
+    R n_i &= -e_z, \quad R^T e_z = -n_i && \text{flat on face } i, \\
+    \textstyle\sum_i (R n_i)_z &\le -1 && \text{pivoting or on a corner, summed over the state's faces.}
+  \end{aligned} \label{eq:orientation}
+\end{equation}
+Both hold for every pose of the state. Each face $i$ of the state has $n_i^T r \le 0$, since a
+corner on the table, moved by $2h$ along $-n_i$, is a corner of the cube at height
+$-2 h\, n_i^T r \ge 0$. The faces
+of the state are on distinct axes, and $r$ is orthogonal to every other axis, since such an axis
+runs along an edge on the table. So $\sum_i (n_i^T r)^2 = 1$ over the state's faces. With one
+face, $n_i^T r = -1$, so $r = -n_i$ and $R n_i = -e_z$. With several faces, numbers in $[-1, 0]$
+whose squares sum to 1 sum to at most $-1$. The relaxation does not imply
+\eqref{eq:orientation} from $R^T R = I$ and the corner heights, so we add it to every state's
+program, in the graph and in the restriction. With \eqref{eq:orientation}, the restrictions of
+the cases of Sections~\ref{sec:two_fingers} and~\ref{sec:corner} give the same $L$ to within 0.001
+(run \texttt{2026-12-02\_06-14-39} of \texttt{solve\_cases.py}), and the hand-picked pivot of
+Section~3 gives $L = 63.78$ as before.
+
+\paragraph{Pairs per edge.} Each edge of the cube's graph from $o$ to $o' \ne o$ into a segment
+has its own pairs $(o \to o', \sigma)$. The set $P_{oo'\sigma}$ of such a pair is $P_{o'\sigma}$
+with $o$'s pose constraints, including \eqref{eq:orientation}, added at the first knot point. The
+weights of these pairs summed over $\sigma$ equal the edge's flow. Without the pairs per edge, the
+first pose of a pair in the first pivot segment was a convex combination of a flat pose and a pose
+in the middle of the pivot. The pair of $o'$ also serves the edge $o' \to o'$, whose first pose is
+a pivot pose. The 2D graph instead checks for each transition
+whether the pair program of $o'$ with the first pose meeting $o$'s constraints is feasible. In 3D
+that check does not bind. Flat on face $i$ fixes $R$ only up to a turn about the vertical axis,
+and the relaxation averages over that turn.
+
+\paragraph{Results.} The relaxation is \texttt{EQUALITY\_COORDINATES} with 3 knot points per
+segment and Mosek on 4 threads, with Mosek's presolve eliminator off as in the 2D graph solve.
+Rounding takes the sequence of the pairs of largest weight and up to 4 sequences sampled from the
+weights, solves each sequence's restriction, and runs SNOPT from its first moments. $U$ is the
+lowest SNOPT cost among them. The hand-picked sequence of each case is that of the cases above,
+solved with its own $T$.
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+  case & $T$ & $L$ & best $U$ & Mosek time & build time \\
+  \hline
+  pivot onto $+x$, one finger & 3 & 63.70 & 65.23 & 0.7\,s & 49\,s \\
+  pivot onto $+x$, two fingers & 5 & 31.78 & 31.78 & 147\,s & 1544\,s \\
+  flip by $180^\circ$ about $y$, one finger & 8 & 95.85 & 113.28 & 147\,s & 1048\,s \\
+  rotation about a corner onto $+x$, one finger & 6 & 37.86 & 75.88 & 227\,s & 1888\,s
+\end{tabular}
+\end{center}
+
+{\sloppy The two pivots are runs \texttt{2026-12-02\_05-44-48} and \texttt{2026-12-02\_05-45-43} under
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/plan\_with\_graph/}. The flip and the rotation about
+a corner take 17 and 31 minutes to build, and we did not rerun them with this code. Their numbers
+come from a scratch copy of the same graph, with Mosek's presolve eliminator on, in run
+\texttt{2026-12-02\_01-55-20} of that copy.\par}
+
+On the pivot with one finger, the graph's sequence (flat, pivot, pivot) is cheaper than the
+hand-picked one. SNOPT reaches $U = 65.23$ on it, against 65.30 on the hand-picked sequence with 5
+segments. On the flip, the sequence of largest weight has restriction cost 107.01 and SNOPT
+reaches 137.16. A sampled sequence gives the best $U$ of 113.28, against 130.56 for the
+hand-picked sequence. With two fingers on the pivot, the hand-picked sequence costs 61.79. The
+graph's sequences differ from it in the segments where each finger is free, and the gap between
+$U$ and $L$ is below 0.1\,\%.
+
+\paragraph{Open problem.} On the rotation about a corner, the sequence of largest weight is
+infeasible: its restriction is infeasible, and SNOPT fails from it. Two sampled sequences round,
+the best to $U = 75.88$, a gap of 50\,\% to $L = 37.86$. The hand-picked sequence gives 114.12.
+We expect the cause to be the same averaging over the turn about the vertical axis. The
+flat states fix $R$ only up to that turn, and the corner states constrain it only through
+\eqref{eq:orientation} and the corner heights. So the relaxation can mix poses that no single
+sequence reaches. We have not tested this.
+
+{\sloppy\paragraph{Code.} The graph is
+\texttt{planning/spatial/spatial\_manipulation\_time\_expanded.py}, with the helpers it shares
+with the 2D graph in \texttt{planning/planar/time\_expanded\_graph.py}. The script is
+\texttt{scripts/spatial\_manipulation/plan\_with\_graph.py}, with outputs under
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/plan\_with\_graph/}.\par}
+
 \end{document}

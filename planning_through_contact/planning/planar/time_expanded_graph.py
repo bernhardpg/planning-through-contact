@@ -16,19 +16,28 @@ cost of a vertex is its program's cost, in perspective form, summed over its inc
 
 The relaxation is exact for a vertex set when its flow is 0 or 1. With fractional flows, the
 copies on a vertex's incoming edges sum to a point in (Σ φₑ) X_σ.
+
+Several graphs over the same segments, one for an object's states and one per finger, can be
+coupled by pairs. A pair of an object state and a finger state in one segment has a convex set P,
+a weight y ≥ 0 and a point z ∈ y P. The weights of a segment's pairs sum to the flows of the edges
+they are coupled to, and their points sum to the copies on those edges.
 """
 
 from typing import Any, Callable, Hashable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
+import scipy.linalg
 from pydrake.geometry.optimization import Spectrahedron
 from pydrake.solvers import (
     Binding,
     LinearCost,
     MathematicalProgram,
     MathematicalProgramResult,
+    MosekSolver,
     QuadraticCost,
+    SolutionResult,
+    SolverOptions,
 )
 from pydrake.symbolic import Variable
 
@@ -293,3 +302,235 @@ def add_scaled_cost(prog: MathematicalProgram, cost: Binding, copies: list[Verte
             f"A vertex set has a cost of type {type(evaluator).__name__}. Only linear and "
             "quadratic costs can be scaled by the flow."
         )
+
+
+def add_pair(
+    prog: MathematicalProgram, segment: int, pair: Hashable, pair_program: StateProgram
+) -> VertexCopy:
+    """Adds a weight y ≥ 0 and a point z ∈ y P of the pair's set P, with the pair's costs in
+    perspective form, and returns them as a copy with flow y."""
+    weight = prog.NewContinuousVariables(1, "y")[0]
+    scaled = prog.NewContinuousVariables(pair_program.convex_program.num_vars(), "z_pair")
+    Spectrahedron(pair_program.convex_program).AddPointInNonnegativeScalingConstraints(
+        prog, scaled, weight
+    )
+    pair_copy = VertexCopy(segment, pair, pair_program, scaled, weight)
+    for cost in pair_program.costs:
+        add_scaled_cost(prog, cost, [pair_copy])
+    return pair_copy
+
+
+def add_sum_equalities(
+    prog: MathematicalProgram,
+    pairs: list[VertexCopy],
+    pair_entries: Callable[[VertexCopy], list[object]],
+    copies: list[VertexCopy],
+    copy_entries: Callable[[VertexCopy], list[object]],
+) -> None:
+    """Adds Σᵢ yᵢ = Σₑ φₑ, and Σᵢ zᵢ = Σₑ zₑ for each entry that is a decision variable.
+
+    Here yᵢ and zᵢ are the weight and the scaled entry of pair i, and φₑ and zₑ are the flow and
+    the scaled entry of copy e. pair_entries and copy_entries list the entries in the same order.
+    """
+    prog.AddLinearEqualityConstraint(
+        sum(pair.flow for pair in pairs) - sum(copy.flow for copy in copies) == 0
+    )
+    for i, entry in enumerate(copy_entries(copies[0])):
+        if not isinstance(entry, Variable):
+            continue
+        pair_sum = sum(pair.scaled(pair_entries(pair)[i]) for pair in pairs)
+        copy_sum = sum(copy.scaled(copy_entries(copy)[i]) for copy in copies)
+        prog.AddLinearEqualityConstraint(pair_sum - copy_sum == 0)
+
+
+def with_only_bounding_boxes(prog: MathematicalProgram, variables: Any) -> StateProgram:
+    """Returns the variables and a program over prog's variables with only its bounding box
+    constraints, and no costs."""
+    box_program = MathematicalProgram()
+    box_program.AddDecisionVariables(prog.decision_variables())
+    for binding in prog.bounding_box_constraints():
+        box_program.AddBoundingBoxConstraint(
+            binding.evaluator().lower_bound(), binding.evaluator().upper_bound(), binding.variables()
+        )
+    return StateProgram(variables, box_program, [])
+
+
+def value_fixed_by_linear_equalities(
+    prog: MathematicalProgram, entries: npt.NDArray[np.object_]
+) -> npt.NDArray[np.float64] | None:
+    """Returns the value of entries on the affine set A x = b of prog's linear equalities, or None
+    if that set does not fix them."""
+    rows, rhs = [], []
+    for binding in prog.linear_equality_constraints():
+        A = np.zeros((binding.evaluator().num_constraints(), prog.num_vars()))
+        A[:, prog.FindDecisionVariableIndices(binding.variables())] = binding.evaluator().GetDenseA()
+        rows.append(A)
+        rhs.append(binding.evaluator().lower_bound())
+    if not rows:
+        return None
+    A, b = np.vstack(rows), np.concatenate(rhs)
+    indices = [prog.FindDecisionVariableIndex(e) for e in entries]
+    null_space = scipy.linalg.null_space(A)
+    if np.abs(null_space[indices]).max(initial=0.0) > 1e-9:
+        return None
+    return np.linalg.lstsq(A, b, rcond=None)[0][indices]
+
+
+def is_infeasible(prog: MathematicalProgram, options: SolverOptions) -> bool:
+    """Returns whether MOSEK reports prog infeasible."""
+    solution_result = MosekSolver().Solve(prog, solver_options=options).get_solution_result()
+    return solution_result in (
+        SolutionResult.kInfeasibleConstraints,
+        SolutionResult.kInfeasibleOrUnbounded,
+    )
+
+
+def vertices_with_pairs(
+    object_vertices_on_paths: Callable[[Callable[[int, Hashable], bool]], list[list]],
+    finger_vertices_on_paths: Callable[[int, Callable[[int, Hashable], bool]], list[list]],
+    pair_programs: list[list[dict[tuple[Hashable, Hashable], StateProgram]]],
+) -> tuple[list[list[Hashable]], list[list[list[Hashable]]]]:
+    """Returns the largest sets of vertices of the object's graph and of each finger's graph such
+    that each vertex is on a path through vertices of the sets, each object vertex has a pair with
+    a vertex of every finger's graph in its segment, and each finger vertex has a pair with an
+    object vertex.
+
+    pair_programs[j][s] holds finger j's pair programs of segment s, by pair of object state and
+    finger state. A vertex without a pair can only have flow 0.
+
+    NOTE: Leaving such a vertex out of the graph keeps the program strictly feasible.
+    """
+    object_vertices = object_vertices_on_paths(lambda segment, state: True)
+    finger_vertices = [
+        finger_vertices_on_paths(j, lambda segment, state: True) for j in range(len(pair_programs))
+    ]
+    while True:
+        next_finger_vertices = [
+            finger_vertices_on_paths(
+                j,
+                lambda s, f, j=j: f in finger_vertices[j][s]
+                and any((o, f) in pair_programs[j][s] for o in object_vertices[s]),
+            )
+            for j in range(len(pair_programs))
+        ]
+        next_object_vertices = object_vertices_on_paths(
+            lambda s, o: o in object_vertices[s]
+            and all(
+                any((o, f) in pair_programs[j][s] for f in next_finger_vertices[j][s])
+                for j in range(len(pair_programs))
+            )
+        )
+        if next_object_vertices == object_vertices and next_finger_vertices == finger_vertices:
+            return object_vertices, finger_vertices
+        object_vertices, finger_vertices = next_object_vertices, next_finger_vertices
+
+
+def paths_from_pair_weights(
+    object_edges: list[GraphEdge],
+    finger_graphs: list[list[GraphEdge]],
+    pairs: list[list[dict[tuple, VertexCopy]]],
+    result: MathematicalProgramResult,
+    num_sampled_paths: int,
+    follows_object_state: Callable[[tuple, Hashable | None], bool],
+) -> list[tuple[list[VertexCopy], list[list[VertexCopy]]]]:
+    """Returns the object's path and each finger's path of the sequences to round, picked jointly
+    from the pairs' weights.
+
+    pairs[j][s] holds finger j's pairs of segment s, by a tuple whose last two entries are the
+    pair's object state and finger state. follows_object_state(pair, o) says whether the pair can
+    follow the object state o of the previous segment, or None in the first segment.
+
+    A walk goes segment by segment. In each segment:
+
+    - It picks a pair of the first finger among those whose object state and finger state follow the
+      previous segment's states through an edge of each graph, a source edge in the first segment,
+      and a vertex with a target edge in the last, and for which follows_object_state holds.
+    - It then picks, for each other finger, such a pair with that object state.
+
+    The first sequence picks the pair of largest weight. Each other walk picks a pair with
+    probability proportional to its weight, or uniformly when every weight is at most 0, with the
+    random seed 0. Walks that repeat a sequence or reach a segment with no pair to pick are
+    skipped. Sampling stops once there are num_sampled_paths + 1 sequences or after
+    10 · num_sampled_paths walks.
+    """
+    rng = np.random.default_rng(0)
+    graphs = [object_edges] + finger_graphs
+    incoming = [
+        {
+            (e.v.segment, None if e.u is None else e.u.state, e.v.state): e.v
+            for e in edges
+            if e.v is not None
+        }
+        for edges in graphs
+    ]
+    num_segments = len(pairs[0])
+    with_target = [
+        {e.u.state for e in edges if e.v is None and e.u.segment == num_segments - 1}
+        for edges in graphs
+    ]
+
+    def walk(pick: Callable[[list[VertexCopy]], int]) -> list[list[VertexCopy]] | None:
+        paths: list[list[VertexCopy]] = [[] for _ in graphs]
+        previous: list[Hashable] = [None] * len(graphs)
+        for segment in range(num_segments):
+
+            def follows(g: int, state: Hashable) -> bool:
+                if (segment, previous[g], state) not in incoming[g]:
+                    return False
+                return segment < num_segments - 1 or state in with_target[g]
+
+            object_state = None
+            for j, finger_pairs in enumerate(pairs):
+                candidates = [
+                    pair
+                    for key, pair in finger_pairs[segment].items()
+                    if follows(0, key[-2])
+                    and follows(1 + j, key[-1])
+                    and (object_state is None or key[-2] == object_state)
+                    and follows_object_state(key, previous[0])
+                ]
+                if not candidates:
+                    return None
+                object_state, previous[1 + j] = candidates[pick(candidates)].state[-2:]
+            previous[0] = object_state
+            for g in range(len(graphs)):
+                previous_state = paths[g][-1].state if paths[g] else None
+                paths[g].append(incoming[g][(segment, previous_state, previous[g])])
+        return paths
+
+    def weights(candidates: list[VertexCopy]) -> npt.NDArray[np.float64]:
+        return np.array([max(result.GetSolution(pair.flow), 0.0) for pair in candidates])
+
+    def sample(candidates: list[VertexCopy]) -> int:
+        w = weights(candidates)
+        if w.sum() <= 0:
+            return int(rng.integers(len(candidates)))
+        return int(rng.choice(len(candidates), p=w / w.sum()))
+
+    def state_sequences(paths: list[list[VertexCopy]]) -> tuple[tuple[Hashable, ...], ...]:
+        return tuple(tuple(copy.state for copy in path) for path in paths)
+
+    found = []
+    largest = walk(lambda candidates: int(np.argmax(weights(candidates))))
+    if largest is not None:
+        found.append(largest)
+    seen = {state_sequences(paths) for paths in found}
+    for _ in range(10 * num_sampled_paths):
+        if len(found) > num_sampled_paths:
+            break
+        paths = walk(sample)
+        if paths is None:
+            continue
+        key = state_sequences(paths)
+        if key not in seen:
+            seen.add(key)
+            found.append(paths)
+    return [(paths[0], paths[1:]) for paths in found]
+
+
+def incoming_copies_by_state(edges: list[GraphEdge], segment: int) -> dict[Any, list[VertexCopy]]:
+    """Returns the copies on the incoming edges of each vertex of the segment, by the vertex's state."""
+    copies: dict[Any, list[VertexCopy]] = {}
+    for copy in incoming_copies(edges, segment):
+        copies.setdefault(copy.state, []).append(copy)
+    return copies

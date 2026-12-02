@@ -47,19 +47,16 @@ contact, and the pairs carry only the costs of free fingers.
 
 import itertools
 import time
-from typing import Any, Callable, Iterable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
-import scipy.linalg
-from pydrake.geometry.optimization import Spectrahedron
 from pydrake.solvers import (
     MakeSemidefiniteRelaxation,
     SemidefiniteRelaxationOptions,
     MathematicalProgram,
     MathematicalProgramResult,
     MosekSolver,
-    SolutionResult,
     SolverOptions,
 )
 from pydrake.symbolic import Variable, Variables
@@ -83,13 +80,20 @@ from planning_through_contact.planning.planar.time_expanded_graph import (
     GraphEdge,
     StateProgram,
     VertexCopy,
-    add_scaled_cost,
+    add_pair,
+    add_sum_equalities,
     add_time_expanded_graph_relaxation,
     follow_largest_flow,
     holds_values,
     incoming_copies,
+    incoming_copies_by_state,
+    is_infeasible,
+    paths_from_pair_weights,
     sample_path,
+    value_fixed_by_linear_equalities,
     vertices_on_paths,
+    vertices_with_pairs,
+    with_only_bounding_boxes,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     ObjectSegmentVariables,
@@ -195,7 +199,7 @@ def plan(
     the object's summed finger force and torque and fⱼ and τⱼ finger j's.
 
     The sequences are a first one of largest flow or pair weight, and up to num_sampled_paths more.
-    If pairwise_coupling, _paths_from_pair_weights picks them from the pairs' weights. Otherwise,
+    If pairwise_coupling, paths_from_pair_weights picks them from the pairs' weights. Otherwise,
     _paths_to_round picks them from each graph's flows. Rounding a sequence solves the convex
     restriction to its states with the equality coordinates relaxation, which holds the finger-table
     constraints. Rounding then runs SNOPT from the restriction's first moments.
@@ -227,8 +231,13 @@ def plan(
     options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
     result = MosekSolver().Solve(prog, solver_options=options)
     if pairwise_coupling:
-        paths = _paths_from_pair_weights(
-            object_edges, finger_graphs, pairs, result, num_sampled_paths
+        paths = paths_from_pair_weights(
+            object_edges,
+            finger_graphs,
+            pairs,
+            result,
+            num_sampled_paths,
+            follows_object_state=lambda pair, previous_object_state: True,
         )
     else:
         paths = _paths_to_round(object_edges, finger_graphs, result, num_sampled_paths)
@@ -340,7 +349,7 @@ def _add_graphs(
             )
             for j in range(problem.num_fingers)
         ]
-        object_vertices, finger_vertices = _vertices_with_pairs(
+        object_vertices, finger_vertices = vertices_with_pairs(
             object_vertices_on_paths, finger_vertices_on_paths, pair_programs
         )
         if contact_face_sets:
@@ -368,7 +377,7 @@ def _add_graphs(
         num_segments,
         {
             state: (
-                _with_only_bounding_boxes(*_object_segment_program(problem, state, n))
+                with_only_bounding_boxes(*_object_segment_program(problem, state, n))
                 if pairwise_coupling
                 else _object_state_program(problem, state, n, relaxation_method)
             )
@@ -647,21 +656,7 @@ def _finger_segment_bounds_program(
     bound = problem.workspace_half_width
     for x in variables.xs:
         prog.AddBoundingBoxConstraint(-bound, bound, x)
-    return _with_only_bounding_boxes(prog, variables)
-
-
-def _with_only_bounding_boxes(
-    prog: MathematicalProgram, variables: ObjectSegmentVariables | FingerSegmentVariables
-) -> StateProgram:
-    """Returns the variables and a program over prog's variables with only its bounding box
-    constraints, and no costs."""
-    box_program = MathematicalProgram()
-    box_program.AddDecisionVariables(prog.decision_variables())
-    for binding in prog.bounding_box_constraints():
-        box_program.AddBoundingBoxConstraint(
-            binding.evaluator().lower_bound(), binding.evaluator().upper_bound(), binding.variables()
-        )
-    return StateProgram(variables, box_program, [])
+    return with_only_bounding_boxes(prog, variables)
 
 
 def _exclude_fingers_beyond_the_face_on_the_table(
@@ -677,8 +672,8 @@ def _exclude_fingers_beyond_the_face_on_the_table(
     segment. For flows in {0, 1}, the constraint removes exactly the plans with both states in the
     segment.
     """
-    object_copies = _incoming_copies_by_state(object_edges, segment)
-    finger_copies = _incoming_copies_by_state(finger_edges, segment)
+    object_copies = incoming_copies_by_state(object_edges, segment)
+    finger_copies = incoming_copies_by_state(finger_edges, segment)
     for object_state, copies in object_copies.items():
         if object_state.contact != TableContact.FLAT:
             continue
@@ -710,16 +705,16 @@ def _add_pairwise_coupling(
       variables, summed over o.
     - Each pair carries the costs of its program, in perspective form.
     """
-    object_copies = _incoming_copies_by_state(object_edges, segment)
-    finger_copies = _incoming_copies_by_state(finger_edges, segment)
+    object_copies = incoming_copies_by_state(object_edges, segment)
+    finger_copies = incoming_copies_by_state(finger_edges, segment)
     pairs = {
-        (o, f): _add_pair(prog, segment, (o, f), pair_programs[(o, f)])
+        (o, f): add_pair(prog, segment, (o, f), pair_programs[(o, f)])
         for o in object_copies
         for f in finger_copies
         if (o, f) in pair_programs
     }
     for o, copies in object_copies.items():
-        _add_sum_equalities(
+        add_sum_equalities(
             prog,
             [pair for (pair_o, _), pair in pairs.items() if pair_o == o],
             lambda pair: _object_entries(pair.variables.object_variables),
@@ -727,7 +722,7 @@ def _add_pairwise_coupling(
             lambda copy: _object_entries(copy.variables),
         )
     for f, copies in finger_copies.items():
-        _add_sum_equalities(
+        add_sum_equalities(
             prog,
             [pair for (_, pair_f), pair in pairs.items() if pair_f == f],
             lambda pair: _finger_entries(pair.variables.finger_variables),
@@ -802,7 +797,7 @@ def _value_fixed_in_all(
     """Returns the value to which the linear equalities of every program fix its entries, or None
     if some program leaves them free or two fix them to different values."""
     values = [
-        _value_fixed_by_linear_equalities(p.convex_program, entries_of(p.variables))
+        value_fixed_by_linear_equalities(p.convex_program, entries_of(p.variables))
         for p in state_programs
     ]
     fixed_values = [v for v in values if v is not None]
@@ -811,66 +806,6 @@ def _value_fixed_in_all(
     if not all(np.allclose(v, fixed_values[0], atol=1e-9) for v in fixed_values):
         return None
     return fixed_values[0]
-
-
-def _value_fixed_by_linear_equalities(
-    prog: MathematicalProgram, entries: npt.NDArray[np.object_]
-) -> npt.NDArray[np.float64] | None:
-    """Returns the value of entries on the affine set A x = b of prog's linear equalities, or None
-    if that set does not fix them."""
-    rows, rhs = [], []
-    for binding in prog.linear_equality_constraints():
-        A = np.zeros((binding.evaluator().num_constraints(), prog.num_vars()))
-        A[:, prog.FindDecisionVariableIndices(binding.variables())] = binding.evaluator().GetDenseA()
-        rows.append(A)
-        rhs.append(binding.evaluator().lower_bound())
-    if not rows:
-        return None
-    A, b = np.vstack(rows), np.concatenate(rhs)
-    indices = [prog.FindDecisionVariableIndex(e) for e in entries]
-    null_space = scipy.linalg.null_space(A)
-    if np.abs(null_space[indices]).max(initial=0.0) > 1e-9:
-        return None
-    return np.linalg.lstsq(A, b, rcond=None)[0][indices]
-
-
-def _vertices_with_pairs(
-    object_vertices_on_paths: Callable[[Callable[[int, ObjectState], bool]], list[list]],
-    finger_vertices_on_paths: Callable[[int, Callable[[int, FingerState], bool]], list[list]],
-    pair_programs: list[list[dict[tuple[ObjectState, FingerState], StateProgram]]],
-) -> tuple[list[list[ObjectState]], list[list[list[FingerState]]]]:
-    """Returns the largest sets of vertices of the object's graph and of each finger's graph such
-    that each vertex is on a path through vertices of the sets, each object vertex has a pair with
-    a vertex of every finger's graph in its segment, and each finger vertex has a pair with an
-    object vertex.
-
-    A vertex without a pair can only have flow 0.
-
-    NOTE: Leaving such a vertex out of the graph keeps the program strictly feasible.
-    """
-    object_vertices = object_vertices_on_paths(lambda segment, state: True)
-    finger_vertices = [
-        finger_vertices_on_paths(j, lambda segment, state: True) for j in range(len(pair_programs))
-    ]
-    while True:
-        next_finger_vertices = [
-            finger_vertices_on_paths(
-                j,
-                lambda s, f, j=j: f in finger_vertices[j][s]
-                and any((o, f) in pair_programs[j][s] for o in object_vertices[s]),
-            )
-            for j in range(len(pair_programs))
-        ]
-        next_object_vertices = object_vertices_on_paths(
-            lambda s, o: o in object_vertices[s]
-            and all(
-                any((o, f) in pair_programs[j][s] for f in next_finger_vertices[j][s])
-                for j in range(len(pair_programs))
-            )
-        )
-        if next_object_vertices == object_vertices and next_finger_vertices == finger_vertices:
-            return object_vertices, finger_vertices
-        object_vertices, finger_vertices = next_object_vertices, next_finger_vertices
 
 
 def _pair_programs(
@@ -912,17 +847,8 @@ def _pair_programs(
     return {
         pair: pair_program
         for pair, pair_program in pair_programs.items()
-        if not _is_infeasible(pair_program.convex_program, options)
+        if not is_infeasible(pair_program.convex_program, options)
     }
-
-
-def _is_infeasible(prog: MathematicalProgram, options: SolverOptions) -> bool:
-    """Returns whether MOSEK reports prog infeasible."""
-    solution_result = MosekSolver().Solve(prog, solver_options=options).get_solution_result()
-    return solution_result in (
-        SolutionResult.kInfeasibleConstraints,
-        SolutionResult.kInfeasibleOrUnbounded,
-    )
 
 
 def _pair_program(
@@ -1092,7 +1018,7 @@ def _contact_face_programs_by_segment(
             cache[key] = {
                 combination: program
                 for combination, program in programs.items()
-                if not _is_infeasible(program.convex_program, options)
+                if not is_infeasible(program.convex_program, options)
             }
         by_segment.append(cache[key])
         first_pose = _value_fixed_in_all(
@@ -1203,10 +1129,10 @@ def _add_contact_face_sets(
     combination gets weight 0 and point 0. So each sum equals the plan's flows and variables, and
     the perspective cost at weight 1 is the program's cost at the plan's point.
     """
-    object_copies = _incoming_copies_by_state(object_edges, segment)
-    finger_copies = [_incoming_copies_by_state(edges, segment) for edges in finger_graphs]
+    object_copies = incoming_copies_by_state(object_edges, segment)
+    finger_copies = [incoming_copies_by_state(edges, segment) for edges in finger_graphs]
     sets = {
-        (o, faces): _add_pair(prog, segment, (o, faces), program)
+        (o, faces): add_pair(prog, segment, (o, faces), program)
         for (o, faces), program in contact_face_programs.items()
         if o in object_copies
         and all(
@@ -1215,7 +1141,7 @@ def _add_contact_face_sets(
         )
     }
     for o, copies in object_copies.items():
-        _add_sum_equalities(
+        add_sum_equalities(
             prog,
             [s for (set_o, _), s in sets.items() if set_o == o],
             lambda s: _object_entries(s.variables.object_variables),
@@ -1230,7 +1156,7 @@ def _add_contact_face_sets(
                 if _contact_face(f) == face
                 for copy in state_copies
             ]
-            _add_sum_equalities(
+            add_sum_equalities(
                 prog,
                 [s for (_, faces), s in sets.items() if faces[j] == face],
                 lambda s, j=j: (
@@ -1357,7 +1283,7 @@ def _allows_transition(
             last_pose,
             previous_object_state=o,
         )
-        verdicts[key] = not _is_infeasible(program.convex_program, options)
+        verdicts[key] = not is_infeasible(program.convex_program, options)
     return verdicts[key]
 
 
@@ -1393,154 +1319,6 @@ def _relaxed_state_program(
     for cost in costs:
         relaxation.RemoveCost(cost)
     return StateProgram(variables, relaxation, costs)
-
-
-def _add_pair(
-    prog: MathematicalProgram,
-    segment: int,
-    pair: tuple[ObjectState, FingerState],
-    pair_program: StateProgram,
-) -> VertexCopy:
-    """Adds a weight y ≥ 0 and a point z ∈ y P of the pair's set P, with the pair's costs in
-    perspective form, and returns them as a copy with flow y."""
-    weight = prog.NewContinuousVariables(1, "y")[0]
-    scaled = prog.NewContinuousVariables(pair_program.convex_program.num_vars(), "z_pair")
-    Spectrahedron(pair_program.convex_program).AddPointInNonnegativeScalingConstraints(
-        prog, scaled, weight
-    )
-    pair_copy = VertexCopy(segment, pair, pair_program, scaled, weight)
-    for cost in pair_program.costs:
-        add_scaled_cost(prog, cost, [pair_copy])
-    return pair_copy
-
-
-def _add_sum_equalities(
-    prog: MathematicalProgram,
-    pairs: list[VertexCopy],
-    pair_entries: Callable[[VertexCopy], list[object]],
-    copies: list[VertexCopy],
-    copy_entries: Callable[[VertexCopy], list[object]],
-) -> None:
-    """Adds Σᵢ yᵢ = Σₑ φₑ, and Σᵢ zᵢ = Σₑ zₑ for each entry that is a decision variable.
-
-    Here yᵢ and zᵢ are the weight and the scaled entry of pair i, and φₑ and zₑ are the flow and
-    the scaled entry of copy e. pair_entries and copy_entries list the entries in the same order.
-    """
-    prog.AddLinearEqualityConstraint(
-        sum(pair.flow for pair in pairs) - sum(copy.flow for copy in copies) == 0
-    )
-    for i, entry in enumerate(copy_entries(copies[0])):
-        if not isinstance(entry, Variable):
-            continue
-        pair_sum = sum(pair.scaled(pair_entries(pair)[i]) for pair in pairs)
-        copy_sum = sum(copy.scaled(copy_entries(copy)[i]) for copy in copies)
-        prog.AddLinearEqualityConstraint(pair_sum - copy_sum == 0)
-
-
-def _paths_from_pair_weights(
-    object_edges: list[GraphEdge],
-    finger_graphs: list[list[GraphEdge]],
-    pairs: list[list[dict[tuple[ObjectState, FingerState], VertexCopy]]],
-    result: MathematicalProgramResult,
-    num_sampled_paths: int,
-) -> list[tuple[list[VertexCopy], list[list[VertexCopy]]]]:
-    """Returns the object's path and each finger's path of the sequences to round, picked jointly
-    from the pairs' weights.
-
-    A walk goes segment by segment. In each segment:
-
-    - It picks a pair of the first finger among those whose object state and finger state follow the
-      previous segment's states through an edge of each graph, a source edge in the first segment,
-      and a vertex with a target edge in the last.
-    - It then picks, for each other finger, a pair with that object state whose finger state follows
-      that finger's previous state in the same way.
-
-    The first sequence picks the pair of largest weight. Each other walk picks a pair with
-    probability proportional to its weight, or uniformly when every weight is at most 0, with the
-    random seed 0. Walks that repeat a sequence or reach a segment with no pair to pick are skipped. Sampling
-    stops at num_sampled_paths more sequences or after 10 · num_sampled_paths walks.
-    """
-    rng = np.random.default_rng(0)
-    graphs = [object_edges] + finger_graphs
-    incoming = [
-        {
-            (e.v.segment, None if e.u is None else e.u.state, e.v.state): e.v
-            for e in edges
-            if e.v is not None
-        }
-        for edges in graphs
-    ]
-    num_segments = len(pairs[0])
-    with_target = [
-        {e.u.state for e in edges if e.v is None and e.u.segment == num_segments - 1}
-        for edges in graphs
-    ]
-
-    def walk(pick: Callable[[list[VertexCopy]], int]) -> list[list[VertexCopy]] | None:
-        paths: list[list[VertexCopy]] = [[] for _ in graphs]
-        previous: list[object] = [None] * len(graphs)
-        for segment in range(num_segments):
-
-            def follows(g: int, state: object) -> bool:
-                if (segment, previous[g], state) not in incoming[g]:
-                    return False
-                return segment < num_segments - 1 or state in with_target[g]
-
-            object_state = None
-            for j, finger_pairs in enumerate(pairs):
-                candidates = [
-                    pair
-                    for (o, f), pair in finger_pairs[segment].items()
-                    if follows(0, o)
-                    and follows(1 + j, f)
-                    and (object_state is None or o == object_state)
-                ]
-                if not candidates:
-                    return None
-                o, f = candidates[pick(candidates)].state
-                object_state = o
-                previous[1 + j] = f
-            previous[0] = object_state
-            for g in range(len(graphs)):
-                previous_state = paths[g][-1].state if paths[g] else None
-                paths[g].append(incoming[g][(segment, previous_state, previous[g])])
-        return paths
-
-    def weights(candidates: list[VertexCopy]) -> npt.NDArray[np.float64]:
-        return np.array([max(result.GetSolution(pair.flow), 0.0) for pair in candidates])
-
-    def sample(candidates: list[VertexCopy]) -> int:
-        w = weights(candidates)
-        if w.sum() <= 0:
-            return int(rng.integers(len(candidates)))
-        return int(rng.choice(len(candidates), p=w / w.sum()))
-
-    found = []
-    largest = walk(lambda candidates: int(np.argmax(weights(candidates))))
-    if largest is not None:
-        found.append((largest[0], largest[1:]))
-    seen = {_state_sequences(*path) for path in found}
-    for _ in range(10 * num_sampled_paths):
-        if len(found) > num_sampled_paths:
-            break
-        paths = walk(sample)
-        if paths is None:
-            continue
-        key = _state_sequences(paths[0], paths[1:])
-        if key not in seen:
-            seen.add(key)
-            found.append((paths[0], paths[1:]))
-    return found
-
-
-def _incoming_copies_by_state(
-    edges: list[GraphEdge], segment: int
-) -> dict[Any, list[VertexCopy]]:
-    """Returns the copies on the incoming edges of each vertex of the segment, by the vertex's state."""
-    copies: dict[Any, list[VertexCopy]] = {}
-    for copy in incoming_copies(edges, segment):
-        copies.setdefault(copy.state, []).append(copy)
-    return copies
 
 
 def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> list[object]:

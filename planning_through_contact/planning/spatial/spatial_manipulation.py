@@ -212,8 +212,52 @@ def add_rotation_constraints(prog: MathematicalProgram, R: npt.NDArray[np.object
         for i, j in zip(*np.triu_indices(3)):
             prog.AddConstraint(product[i, j] == float(i == j))
     for i, j, k in [(0, 1, 2), (1, 2, 0), (2, 0, 1)]:
-        for row in _cross(R[i], R[j]) - R[k]:
+        for row in cross(R[i], R[j]) - R[k]:
             prog.AddConstraint(row == 0)
+
+
+def add_orientation_constraints(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, R: npt.NDArray[np.object_]
+) -> None:
+    """Adds the linear constraints on R that hold for every pose of the state.
+
+    Let e_z be the world's vertical axis, r = Rᵀe_z the row of R that gives heights, nᵢ the outward
+    normal of face i in the box's frame B, and hᵢ the box's half extent along nᵢ. Then
+    (R nᵢ)_z = nᵢᵀr. Every face i of the state has nᵢᵀr ≤ 0, since a corner on the table, moved by 2hᵢ
+    along −nᵢ, is a corner of the box at height −2hᵢ nᵢᵀr ≥ 0. The faces of the state are on
+    distinct axes, and r is orthogonal to each axis that no face of the state is on, since that axis
+    runs along an edge on the table. Then Σᵢ (nᵢᵀr)² = ‖r‖² = 1 over the state's faces.
+
+    - Flat on face i, nᵢᵀr = −1, so R nᵢ = −e_z and r = −nᵢ. These are added as equalities.
+    - Pivoting or on a corner, Σᵢ nᵢᵀr ≤ −1 over the state's faces, since numbers in [−1, 0]
+      whose squares sum to 1 sum to at most −1.
+
+    NOTE: The relaxation does not imply these constraints from RᵀR = I and the corner heights.
+    """
+    normals = [problem.face(i)[0] for i in state.faces]
+    r = R[2]
+    if len(state.faces) == 1:
+        normal = normals[0]
+        prog.AddLinearEqualityConstraint(R @ normal, -np.eye(3)[2])
+        prog.AddLinearEqualityConstraint(r + normal, np.zeros(3))
+    else:
+        prog.AddLinearConstraint(sum(normal @ r for normal in normals) <= -1)
+
+
+def add_object_pose_constraints(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, pose: npt.NDArray[np.object_]
+) -> None:
+    """Adds the state's constraints on one pose (p, R): those of add_orientation_constraints, height
+    0 for each corner on the table, and height at least 0 for every other corner."""
+    p, R = pose[:3], pose[3:].reshape(3, 3)
+    add_orientation_constraints(prog, problem, state, R)
+    on_table = problem.corners_on_faces(state.faces)
+    for c, corner in enumerate(problem.corners):
+        height = (p + R @ corner)[2]
+        if c in on_table:
+            prog.AddLinearEqualityConstraint(height == 0)
+        else:
+            prog.AddLinearConstraint(height >= 0)
 
 
 def add_object_segment_constraints(
@@ -227,21 +271,16 @@ def add_object_segment_constraints(
     on_table = problem.corners_on_faces(state.faces)
     weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
-        p, R = pose[:3], pose[3:].reshape(3, 3)
+        R = pose[3:].reshape(3, 3)
         add_rotation_constraints(prog, R)
-        prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, p)
-        for c, corner in enumerate(problem.corners):
-            height = (p + R @ corner)[2]
-            if c in on_table:
-                prog.AddLinearEqualityConstraint(height == 0)
-            else:
-                prog.AddLinearConstraint(height >= 0)
+        prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, pose[:3])
+        add_object_pose_constraints(prog, problem, state, pose)
         if k == n - 1:
             continue
         total_table_force = sum(variables.table_forces[k, c] for c in on_table)
         for row in variables.finger_forces[k] + R.T @ (total_table_force + weight):
             prog.AddConstraint(row == 0)
-        table_torque = sum(_cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in on_table)
+        table_torque = sum(cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in on_table)
         for row in variables.finger_torques[k] + table_torque:
             prog.AddConstraint(row == 0)
         for c in on_table:
@@ -250,7 +289,7 @@ def add_object_segment_constraints(
     for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
         for c in on_table:
             corner = problem.corners[c]
-            change = _point_in_world(next_pose, corner)[:2] - _point_in_world(pose, corner)[:2]
+            change = point_in_world(next_pose, corner)[:2] - point_in_world(pose, corner)[:2]
             prog.AddLinearEqualityConstraint(change, np.zeros(2))
         displacement = next_pose[:3] - pose[:3]
         rotation_change = next_pose[3:] - pose[3:]
@@ -433,20 +472,20 @@ def _add_segment(
         normal, _, _ = problem.face(state.face_idx)
         if state.is_contact:
             x = prog.NewContinuousVariables(3, f"x{j}")
-            _add_contact_position_constraints(prog, problem, x, state.face_idx)
+            add_contact_position_constraints(prog, problem, x, state.face_idx)
             for k in range(n):
                 xs[j, k] = x
             for k in range(n - 1):
                 f = prog.NewContinuousVariables(3, f"f{j}_{k}")
-                _add_contact_force_constraints(prog, problem, f, state.face_idx)
+                add_contact_force_constraints(prog, problem, f, state.face_idx)
                 fs[j, k] = f
-                torque[k] = torque[k] + _cross(x - problem.finger_radius * normal, f)
+                torque[k] = torque[k] + cross(x - problem.finger_radius * normal, f)
         else:
             for k in range(n):
                 xs[j, k] = prog.NewContinuousVariables(3, f"x{j}_{k}")
-                _add_free_constraints(prog, problem, xs[j, k], state.face_idx)
+                add_free_constraints(prog, problem, xs[j, k], state.face_idx)
         for k in range(n):
-            finger_height = _point_in_world(obj.poses[k], xs[j, k])[2]
+            finger_height = point_in_world(obj.poses[k], xs[j, k])[2]
             prog.AddConstraint(finger_height >= problem.finger_radius)
         for k in range(n - 1):
             step = xs[j, k + 1] - xs[j, k]
@@ -464,7 +503,7 @@ def _add_segment(
     return obj, xs, fs
 
 
-def _add_contact_position_constraints(
+def add_contact_position_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, x: npt.NDArray[np.object_], face_idx: int
 ) -> None:
     """Adds nᵢᵀx = dᵢ + r and |tᵀx| ≤ h_t for both tangents t of face i, with h_t the half extent
@@ -476,7 +515,7 @@ def _add_contact_position_constraints(
         prog.AddLinearConstraint(tangent @ x, -half_extent, half_extent)
 
 
-def _add_contact_force_constraints(
+def add_contact_force_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, f: npt.NDArray[np.object_], face_idx: int
 ) -> None:
     """Adds −nᵢᵀf ≥ 0 and |tᵀf| ≤ μ_F (−nᵢᵀf) for both tangents t of face i."""
@@ -489,7 +528,7 @@ def _add_contact_force_constraints(
         prog.AddLinearConstraint(-problem.finger_object_friction_coeff * normal_force <= tangential_force)
 
 
-def _add_free_constraints(
+def add_free_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, x: npt.NDArray[np.object_], face_idx: int
 ) -> None:
     """Adds nᵢᵀx ≥ dᵢ + r and the workspace bounds on x."""
@@ -509,7 +548,7 @@ def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: np
         prog.AddLinearConstraint(-mu * normal <= tangential)
 
 
-def _point_in_world(pose: npt.NDArray[np.object_], point: npt.NDArray) -> npt.NDArray[np.object_]:
+def point_in_world(pose: npt.NDArray[np.object_], point: npt.NDArray) -> npt.NDArray[np.object_]:
     """Returns p + R y, for a point y in B."""
     return pose[:3] + pose[3:].reshape(3, 3) @ point
 
@@ -520,6 +559,6 @@ def _evaluate(result: MathematicalProgramResult, entries: npt.NDArray[np.object_
     return np.array([result.GetSolution(e) if isinstance(e, Variable) else float(e) for e in entries])
 
 
-def _cross(a: npt.NDArray, b: npt.NDArray) -> npt.NDArray:
+def cross(a: npt.NDArray, b: npt.NDArray) -> npt.NDArray:
     """Returns a × b, for arrays of expressions, on which np.cross warns."""
     return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])

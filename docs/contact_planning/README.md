@@ -20,6 +20,7 @@ vertical plane with gravity, such as pivoting a box or picking up a card over th
 | the graph over states with sliding, overhanging and several fingers | `planning/planar/vertical_plane_manipulation_time_expanded.py`, `scripts/vertical_plane_manipulation/plan_cases_with_graph.py` | `docs/notes/vertical_plane_manipulation.pdf`, section "The graph's tightness with sliding and several fingers" |
 | stacking boxes in the vertical plane | `planning/planar/vertical_plane_stacking.py`, `scripts/vertical_plane_manipulation/stack_boxes.py` | `docs/notes/stacking_boxes.pdf` |
 | a cube pivoted in 3D, with two fingers and resting on a corner | `planning/spatial/`, `scripts/spatial_manipulation/` | `docs/notes/spatial_pivot.pdf` |
+| the graph over the cube's states in 3D | `planning/spatial/spatial_manipulation_time_expanded.py`, `scripts/spatial_manipulation/plan_with_graph.py` | `docs/notes/spatial_pivot.pdf`, section "The graph in 3D" |
 
 Paths are under `planning_through_contact/` unless they start with `scripts/` or `docs/`.
 
@@ -33,5 +34,7 @@ From the repo root, with `.venv/bin/python` and `PYTHONPATH=.`:
   `PYTHONPATH`.
 - `scripts/vertical_plane_manipulation/plan_cases_with_graph.py`: the graph over states, which
   chooses the sequences itself, on the five test cases.
+- `scripts/spatial_manipulation/plan_with_graph.py [--two-fingers] [case[=T] ...]`: the graph over
+  the cube's states on the 3D cases. Add `scripts/spatial_manipulation` to `PYTHONPATH`.
 - `scripts/vertical_plane_manipulation/make_eval_page.py <run folder>`: an interactive page of a
   run of `solve_cases.py`, `plan_cases_with_graph.py` or `stack_boxes.py`.

@@ -4,6 +4,7 @@ from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
 
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
+from planning_through_contact.planning.planar.time_expanded_graph import is_infeasible
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     ObjectState,
     RelaxationMethod,
@@ -16,7 +17,6 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
     _allows_transition,
     _contact_face_program,
-    _is_infeasible,
     plan,
 )
 
@@ -102,12 +102,12 @@ def test_lifted_box_needs_a_finger_in_contact() -> None:
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
 
-    def is_infeasible(contact_faces: tuple[int | None, ...]) -> bool:
+    def is_contact_face_set_infeasible(contact_faces: tuple[int | None, ...]) -> bool:
         program = _contact_face_program(problem, lifted, contact_faces, 3, None, None)
-        return _is_infeasible(program.convex_program, options)
+        return is_infeasible(program.convex_program, options)
 
-    assert is_infeasible((None, None))
-    assert not is_infeasible((2, 0))
+    assert is_contact_face_set_infeasible((None, None))
+    assert not is_contact_face_set_infeasible((2, 0))
 
 
 def test_contact_face_sets_without_pairs_raises() -> None:
