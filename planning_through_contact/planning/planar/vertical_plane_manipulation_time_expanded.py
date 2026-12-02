@@ -22,7 +22,8 @@ a vertex set of either graph is only the box of its variables' bounds. The pairs
 constraints, and each holds in every plan the graphs allow:
 
 - A pair is left out when the object is flat on face i and the finger is on or beyond face i,
-  where the table is, or when its set is infeasible. A vertex with no pair is left out of the
+  where the table is, when face i is against the wall and the finger is on or beyond face i,
+  where the wall is, or when its set is infeasible. A vertex with no pair is left out of the
   graphs, since its flow can then only be 0.
 - When the linear equalities of every pair set of a segment fix the object's pose, or the
   finger's position, at the last knot point to one value, every pair set of the next segment
@@ -30,7 +31,8 @@ constraints, and each holds in every plan the graphs allow:
 - When every finger vertex of a segment that is on a path through the graphs is free, every pair
   set of the segment fixes F = 0 and τ = 0.
 - When the object is flat or overhanging on face i, every pair set fixes the orientation at every
-  knot point to the one rotation that puts face i down.
+  knot point to the one rotation that puts face i down. When face i is against the wall, it fixes
+  the orientation to the one rotation that puts face i against the wall.
 - The flow of an edge between two different object states is at most the summed weights of the
   pairs whose finger state allows that transition at the segment's first knot point.
 
@@ -105,11 +107,13 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     SnoptSolution,
     TableContact,
     VerticalPlaneProblem,
+    WallContact,
     add_finger_table_constraint,
+    add_finger_wall_constraint,
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
-    add_orientation_of_face_on_table,
+    add_orientation_of_faces_in_contact,
     all_object_states,
     contact_faces,
     knot_point_values,
@@ -373,11 +377,11 @@ def _add_graphs(
     list[list[dict[tuple[ObjectState, FingerState], VertexCopy]]],
     list[dict[tuple[ObjectState, tuple[int | None, ...]], VertexCopy]],
 ]:
-    """Adds the object's and each finger's graph to prog. With pairwise_coupling, it adds the
-    pairs, and also the contact face sets if contact_face_sets. Without it, it adds the constraints
-    of _exclude_fingers_beyond_the_face_on_the_table. With with_first_and_last_second_moments, the
-    variables of the pairs and of the contact face sets hold the second moments of the products of
-    their shared entries at the first and the last knot point.
+    """Adds the object's and each finger's graph to prog. With pairwise_coupling, it adds the pairs,
+    and also the contact face sets if contact_face_sets. Without it, it adds the constraints of
+    _exclude_fingers_beyond_a_face_on_the_table_or_wall. With with_first_and_last_second_moments,
+    the variables of the pairs and of the contact face sets hold the second moments of the products
+    of their shared entries at the first and the last knot point.
 
     Returns:
 
@@ -549,7 +553,7 @@ def _add_graphs(
                         transition_verdicts=transition_verdicts,
                     )
             else:
-                _exclude_fingers_beyond_the_face_on_the_table(
+                _exclude_fingers_beyond_a_face_on_the_table_or_wall(
                     prog, segment, object_edges, finger_edges
                 )
     return object_edges, finger_graphs, pairs, contact_face_sets_by_segment
@@ -915,27 +919,28 @@ def _finger_segment_bounds_program(
     return with_only_bounding_boxes(prog, variables)
 
 
-def _exclude_fingers_beyond_the_face_on_the_table(
+def _exclude_fingers_beyond_a_face_on_the_table_or_wall(
     prog: MathematicalProgram,
     segment: int,
     object_edges: list[GraphEdge],
     finger_edges: list[GraphEdge],
 ) -> None:
-    """Adds, for each object state flat on face i and each finger state on or beyond face i, that
-    the flows into the two vertices of the segment sum to at most 1.
+    """Adds, for each object state flat on face i or with face i against the wall, and each finger
+    state on or beyond face i, that the flows into the two vertices of the segment sum to at most 1.
 
-    Flat on face i, the space beyond face i is the table, so no plan has both states in one
-    segment. For flows in {0, 1}, the constraint removes exactly the plans with both states in the
-    segment.
+    Flat on face i, the space beyond face i is the table, and with face i against the wall, it is
+    the wall. So no plan has both states in one segment. For flows in {0, 1}, the constraint
+    removes exactly the plans with both states in the segment.
     """
     object_copies = incoming_copies_by_state(object_edges, segment)
     finger_copies = incoming_copies_by_state(finger_edges, segment)
     for object_state, copies in object_copies.items():
-        if object_state.contact != TableContact.FLAT:
+        faces = _faces_on_table_or_wall(object_state)
+        if not faces:
             continue
         object_flow = sum(copy.flow for copy in copies)
         for finger_state, finger_state_copies in finger_copies.items():
-            if finger_state.face_idx == object_state.index:
+            if finger_state.face_idx in faces:
                 finger_flow = sum(copy.flow for copy in finger_state_copies)
                 prog.AddLinearConstraint(object_flow + finger_flow <= 1)
 
@@ -1096,7 +1101,8 @@ def _pair_programs(
     together in a segment, as _pair_program builds it.
 
     A pair cannot occur when the object is flat on face i and the finger is on or beyond face i,
-    where the table is, or when MOSEK reports the pair's set infeasible.
+    where the table is, when face i is against the wall and the finger is on or beyond face i,
+    where the wall is, or when MOSEK reports the pair's set infeasible.
 
     programs_by_arguments maps the arguments of a call of _pair_program, with the poses and the
     finger position rounded to 9 decimals, to the program that call returns, or to None when MOSEK
@@ -1139,9 +1145,20 @@ def _pair_programs(
         (o, f): feasible_program(o, f)
         for o in object_states
         for f in finger_states
-        if not (o.contact == TableContact.FLAT and f.face_idx == o.index)
+        if f.face_idx not in _faces_on_table_or_wall(o)
     }
     return {pair: program for pair, program in pair_programs.items() if program is not None}
+
+
+def _faces_on_table_or_wall(state: ObjectState) -> list[int]:
+    """Returns the face on the table when the state is flat and the face against the wall, each
+    only if there is one."""
+    faces = []
+    if state.contact == TableContact.FLAT:
+        faces.append(state.index)
+    if state.wall_contact == WallContact.FACE:
+        faces.append(state.wall_index)
+    return faces
 
 
 def _pair_program(
@@ -1161,7 +1178,8 @@ def _pair_program(
     finger state over a segment, with its costs removed and returned.
 
     The joint program holds the object's and the finger's constraints, and the finger-table
-    constraint between the object's pose and the finger's position x. Let f and τ_f be the
+    constraint between the object's pose and the finger's position x, and, with a wall, the
+    finger-wall constraint. Let f and τ_f be the
     finger's force and torque.
 
     - With one finger, F = f and τ = τ_f.
@@ -1170,10 +1188,9 @@ def _pair_program(
     - If given, first_pose fixes the object's pose and first_finger_position fixes x at the first
       knot point, and last_pose fixes the object's pose at the last knot point.
     - If given, the object's pose at the first knot point also meets the constraints of
-      add_object_pose_constraints for previous_object_state, and add_orientation_of_face_on_table
-      when previous_object_state is flat or overhanging.
-    - If the object is flat or overhanging on face i, every pose meets
-      add_orientation_of_face_on_table for face i.
+      add_object_pose_constraints and add_orientation_of_faces_in_contact for
+      previous_object_state.
+    - Every pose meets add_orientation_of_faces_in_contact for the object state.
 
     Its costs are the finger's, and the object's if with_object_cost. With
     with_first_and_last_second_moments, its variables hold the second moments of the products of the
@@ -1197,6 +1214,8 @@ def _pair_program(
     )
     for pose, x in zip(obj.poses, finger.xs):
         add_finger_table_constraint(pair_prog, problem, pose, x, finger_state.beyond_table_edge)
+        if problem.wall is not None:
+            add_finger_wall_constraint(pair_prog, problem.wall, problem.finger_radius, pose, x)
     if problem.num_fingers == 1:
         for k in range(n - 1):
             for row in range(2):
@@ -1218,12 +1237,10 @@ def _pair_program(
         pair_prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
     if previous_object_state is not None:
         add_object_pose_constraints(pair_prog, problem, previous_object_state, obj.poses[0])
-        if previous_object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-            add_orientation_of_face_on_table(
-                pair_prog, problem, previous_object_state.index, obj.poses[:1]
-            )
-    if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-        add_orientation_of_face_on_table(pair_prog, problem, object_state.index, obj.poses)
+        add_orientation_of_faces_in_contact(
+            pair_prog, problem, previous_object_state, obj.poses[:1]
+        )
+    add_orientation_of_faces_in_contact(pair_prog, problem, object_state, obj.poses)
     return _relaxed_state_program(
         pair_prog,
         _PairVariables(obj, finger),
@@ -1365,8 +1382,7 @@ def _contact_face_program(
     - at each knot point k = 0, …, n − 2, F = Σⱼ fⱼ and τ = Σⱼ τⱼ over the fingers in contact
     - first_pose and last_pose, if given, fixing the object's pose at the first and the last knot
       point
-    - if the object is flat or overhanging on face i, the orientation at every knot point fixed to
-      the one rotation that puts face i down
+    - the orientation of add_orientation_of_faces_in_contact at every knot point
 
     It does not hold the finger-table constraints. The relaxation has one moment matrix per pair of
     consecutive knot points, over the object's entries and those of every finger in contact. With
@@ -1377,7 +1393,8 @@ def _contact_face_program(
     contact face of σⱼ. The plan meets the object's constraints and each contact finger's
     constraints. The coupling of the graphs gives F = Σⱼ fⱼ and τ = Σⱼ τⱼ over all fingers, and a
     free finger has fⱼ = 0 and τⱼ = 0, so the sums over the fingers in contact hold. The plan meets
-    the orientation, as the argument of add_orientation_of_face_on_table shows, and the fixed
+    the orientation, as the arguments of add_orientation_of_face_on_table and
+    add_orientation_of_face_against_wall show, and the fixed
     poses, since every plan does. So the plan's point is feasible for the joint program of o and c,
     and its lift, the moment matrices of the point, is in the relaxation.
     """
@@ -1405,8 +1422,7 @@ def _contact_face_program(
         prog.AddLinearEqualityConstraint(np.eye(4), first_pose, obj.poses[0])
     if last_pose is not None:
         prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
-    if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-        add_orientation_of_face_on_table(prog, problem, object_state.index, obj.poses)
+    add_orientation_of_faces_in_contact(prog, problem, object_state, obj.poses)
     contact_fingers = iter(fingers)
     variables = _ContactFaceSetVariables(
         obj, tuple(None if face is None else next(contact_fingers) for face in contact_faces)
@@ -1512,14 +1528,15 @@ def _add_transition_constraints(
 
     A(o, o′) is the set of finger states σ that allow the transition from o to o′. σ allows it when
     MOSEK does not report infeasible the set of _pair_program for (o′, σ), without costs, with the
-    pose at the first knot point also meeting o's pose constraints and, when o is flat or
-    overhanging on face i, the orientation of add_orientation_of_face_on_table for face i.
+    pose at the first knot point also meeting o's pose constraints and the orientation of
+    add_orientation_of_faces_in_contact for o.
     transition_verdicts holds MOSEK's earlier answers for this problem, and gets each new answer.
 
     Argument. Take a plan with object state o in segment − 1, o′ in the segment, and finger state σ
     in the segment. Consecutive segments share the boundary pose. So the first pose of the segment
-    meets o's pose constraints and, by the argument of add_orientation_of_face_on_table, the
-    orientation of o's face. The forces of o′ act at that pose. So the plan's point in the segment
+    meets o's pose constraints and, by the arguments of add_orientation_of_face_on_table and
+    add_orientation_of_face_against_wall, the orientation of o's faces in contact. The forces of o′
+    act at that pose. So the plan's point in the segment
     is feasible for the program of the check, its lift is in that program's relaxation, and
     σ ∈ A(o, o′). The plan uses one edge into o′, the one from o, with flow 1, and its pair (o′, σ)
     has weight 1. For a constraint whose set A contains A(o, o′), the plan's σ is in A, so the right
@@ -1583,8 +1600,8 @@ def _allows_transition(
     verdicts: dict[tuple, bool],
 ) -> bool:
     """Returns whether MOSEK does not report infeasible _pair_program for (next_o, finger_state),
-    without costs, with the first pose meeting o's pose constraints and, when o is flat or
-    overhanging, the orientation of o's face.
+    without costs, with the first pose meeting o's pose constraints and the orientation of
+    add_orientation_of_faces_in_contact for o.
 
     verdicts holds the answers of earlier calls with the same problem, keyed by the other arguments,
     and gets this call's answer.
@@ -1730,6 +1747,7 @@ def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> 
             *variables.poses[i],
             *variables.table_forces[i].flatten(),
             *variables.edge_forces[i],
+            *variables.wall_forces[i].flatten(),
             *variables.finger_forces[i],
             variables.finger_torques[i],
         ]
@@ -1774,6 +1792,10 @@ def _relaxed_knot_points(
                 for force in obj.table_forces[k]
             ]
             edge_force = [object_copy.unscaled_value(result, e) for e in obj.edge_forces[k]]
+            wall_forces = [
+                [object_copy.unscaled_value(result, e) for e in force]
+                for force in obj.wall_forces[k]
+            ]
             xs = [[c.unscaled_value(result, e) for e in c.variables.xs[k]] for c in finger_copies]
             fs = [[c.unscaled_value(result, e) for e in c.variables.fs[k]] for c in finger_copies]
             knot_points.append(
@@ -1783,6 +1805,7 @@ def _relaxed_knot_points(
                     np.array(fs),
                     np.array(table_forces),
                     np.array(edge_force),
+                    np.array(wall_forces).reshape(-1, 2),
                 )
             )
     return knot_points

@@ -1,9 +1,10 @@
 """Animations of an object on a table in a vertical plane, moved by fingers, one frame per knot point.
 
 A trajectory is a list of knot point values, ordered as knot_point_values of
-vertical_plane_manipulation: (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e), with x the finger
-positions and f the finger forces in the object frame, λ the forces at the object's corners and λ_e
-the force at the table's edge point, both in the world frame.
+vertical_plane_manipulation: (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …), with x the
+finger positions and f the finger forces in the object frame, λ the forces at the object's corners,
+λ_e the force at the table's edge point and λ_w the forces of the wall at the object's corners, all
+in the world frame. The wall forces are there only when the problem has a wall.
 """
 
 from pathlib import Path
@@ -47,10 +48,11 @@ def animate_trajectories(
 
     Each trajectory has one knot point per instant, with the instants shared by two segments listed
     once, so frame i belongs to segment min(i // (n − 1), T − 1) for T segments of n knot points.
-    Each panel shows the table with its edge, the target pose dashed in red, the object in blue,
-    each finger in its own color with its earlier positions as a trail, and for each contact its
-    friction cone shaded and its force as a red arrow. A finger is filled when its force is
-    nonzero. Values are drawn as they are, so an object with cos²θ + sin²θ < 1 is drawn distorted.
+    Each panel shows the table with its edge, the wall if there is one, the target pose dashed in
+    red, the object in blue, each finger in its own color with its earlier positions as a trail, and
+    for each contact its friction cone shaded and its force as a red arrow. A finger is filled when
+    its force is nonzero. Values are drawn as they are, so an object with cos²θ + sin²θ < 1 is drawn
+    distorted.
     """
     given = [knot_points for _, knot_points in trajectories if knot_points is not None]
     if not given:
@@ -95,6 +97,11 @@ def _draw_table_and_target(
     edge_x = min(problem.table_edge_x, limits[0][1])
     ax.fill_between([limits[0][0], edge_x], [0, 0], [limits[1][0]] * 2, color="0.85")
     ax.plot([limits[0][0], edge_x], [0, 0], color="black", lw=2)
+    if problem.wall is not None:
+        ax.fill_betweenx(
+            [limits[1][0], limits[1][1]], [problem.wall.x] * 2, [limits[0][1]] * 2, color="0.85"
+        )
+        ax.plot([problem.wall.x] * 2, [limits[1][0], limits[1][1]], color="black", lw=2)
     outline = np.vstack([problem.object_vertices, problem.object_vertices[:1]])
     target_R = _rotation(np.cos(target_pose.theta), np.sin(target_pose.theta))
     target_outline = np.array([target_pose.x, target_pose.y]) + outline @ target_R.T
@@ -141,6 +148,11 @@ def _draw_knot_point(
         edge_W = np.array([problem.table_edge_x, 0.0])
         _draw_friction_cone(ax, edge_W, up, right, problem.table_friction_coeff)
         _draw_force(ax, edge_W, layout.edge_force(z))
+    for c in object_state.corners_against_wall(problem.num_faces):
+        assert problem.wall is not None
+        corner_W = p + R @ problem.object_vertices[c]
+        _draw_friction_cone(ax, corner_W, -right, up, problem.wall.friction_coeff)
+        _draw_force(ax, corner_W, layout.wall_force(z, c))
 
 
 def _draw_friction_cone(
@@ -182,7 +194,12 @@ class _Layout:
         return z[start : start + 2]
 
     def edge_force(self, z: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        return z[-2:]
+        start = 4 + 4 * self.num_fingers + 2 * self.num_corners
+        return z[start : start + 2]
+
+    def wall_force(self, z: npt.NDArray[np.float64], c: int) -> npt.NDArray[np.float64]:
+        start = 6 + 4 * self.num_fingers + 2 * self.num_corners + 2 * c
+        return z[start : start + 2]
 
 
 def _compute_axis_limits(
@@ -206,6 +223,8 @@ def _compute_axis_limits(
     lower = points.min(axis=0) - reach - 0.02
     upper = points.max(axis=0) + reach + 0.02
     lower[1] = min(lower[1], -0.05)
+    if problem.wall is not None:
+        upper[0] = max(upper[0], problem.wall.x + 0.05)
     return (lower[0], upper[0]), (lower[1], upper[1])
 
 
