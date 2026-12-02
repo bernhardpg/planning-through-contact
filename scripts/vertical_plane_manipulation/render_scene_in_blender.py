@@ -18,10 +18,10 @@ along y into a slab with rounded edges, and every force an arrow in the plane ju
 object's front face, from its contact point along the force.
 
 A scene of spatial_manipulation_scene has a box with rounded edges. A finger force is an arrow
-along the force that ends on the finger's surface, at x − r f/‖f‖ for the finger center x, radius
-r and force f, so that it is not hidden inside the box. The table forces act at corners under
-the box. With show_table_forces they are drawn as arrows from the corner along the force, which
-points into the box, so they show only where the box is translucent.
+from its contact point on the box, x − r n for the finger center x, radius r and normal n of the
+finger's face, along the force. The table forces act at corners and edges under the box. With
+show_table_forces they are drawn as arrows from the contact point along the force. Both point
+into the box, so they show where the box is translucent.
 
 The video shows each finger's path up to the current time as a thin translucent tube. The still
 shows the final frame, the full paths, and translucent copies of the object and fingers at
@@ -82,6 +82,14 @@ class RenderSettings:
     show_forces_in_still: bool = False
     # Whether a spatial scene draws its table forces. A planar scene always draws them.
     show_table_forces: bool = False
+    # Whether a spatial scene draws the outline, on the table, of the box's bottom face in the
+    # target pose. The target pose is scene.json's target_pose, or else the target_pose of the
+    # single case in the run.json next to scene.json.
+    show_goal_footprint: bool = False
+    goal_footprint_color: tuple[float, float, float] = (0.42, 0.58, 0.45)
+    goal_footprint_line_width: float = 0.003
+    # Distance from the box's face to the inside of the outline.
+    goal_footprint_gap: float = 0.002
     # Camera position about the scene's center: azimuth from −y towards +x, elevation above the
     # table, and distance as a multiple of the scene's width, its largest extent in x or y.
     camera_azimuth_deg: float = 28.0
@@ -95,10 +103,13 @@ class RenderSettings:
     camera_azimuth_sweep_deg: float = 0.0
     # The video fades the object from opaque to object_fade_alpha, starting at the fraction
     # object_fade_start_fraction of the video and lasting object_fade_duration_s seconds. The
-    # still shows the object opaque. An alpha of 1 means no fade.
+    # still shows the object opaque. An alpha of 1 means no fade. If object_fade_back_start_fraction
+    # is set, the object fades back to opaque from that fraction of the video over the same
+    # duration.
     object_fade_alpha: float = 1.0
     object_fade_start_fraction: float = 0.5
     object_fade_duration_s: float = 1.0
+    object_fade_back_start_fraction: float | None = None
     key_light_energy: float = 45.0
     key_light_size: float = 1.5
     key_light_azimuth_deg: float = -35.0
@@ -154,6 +165,8 @@ def main() -> None:
         _add_finger_path(settings, scene, j, settings.finger_colors[j]) for j in range(len(fingers))
     ]
     arrows = _add_force_arrows(settings, scene)
+    if settings.show_goal_footprint and _is_spatial(scene):
+        _add_goal_footprint(settings, scene, _target_pose(scene, scene_path))
     bpy.ops.wm.save_as_mainfile(filepath=str(output_dir / "scene.blend"))
 
     if not still_only:
@@ -270,14 +283,19 @@ def _keyframe_camera_orbit(
 def _keyframe_object_fade(
     settings: RenderSettings, scene: dict, material: bpy.types.Material
 ) -> None:
-    """Keys the alpha of the object's material from 1 to object_fade_alpha."""
+    """Keys the alpha of the object's material from 1 to object_fade_alpha, and back to 1 if
+    object_fade_back_start_fraction is set."""
     if settings.object_fade_alpha == 1.0:
         return
     num_frames = len(scene["frames"])
+    duration = max(1, round(settings.object_fade_duration_s * scene["frames_per_second"]))
     start = round(settings.object_fade_start_fraction * (num_frames - 1))
-    end = start + max(1, round(settings.object_fade_duration_s * scene["frames_per_second"]))
+    keys = [(start, 1.0), (start + duration, settings.object_fade_alpha)]
+    if settings.object_fade_back_start_fraction is not None:
+        back_start = round(settings.object_fade_back_start_fraction * (num_frames - 1))
+        keys += [(back_start, settings.object_fade_alpha), (back_start + duration, 1.0)]
     alpha = material.node_tree.nodes["Principled BSDF"].inputs["Alpha"]
-    for frame, value in ((start, 1.0), (end, settings.object_fade_alpha)):
+    for frame, value in keys:
         alpha.default_value = value
         alpha.keyframe_insert("default_value", frame=frame)
 
@@ -718,6 +736,49 @@ def _object_pose(scene: dict, frame: dict) -> tuple[Vector, Quaternion]:
     return Vector((x, 0.0, z)), Quaternion((0.0, 1.0, 0.0), -theta)
 
 
+def _target_pose(scene: dict, scene_path: Path) -> list[float]:
+    """Returns the box's target pose, its position followed by its rotation matrix by rows."""
+    if "target_pose" in scene:
+        return scene["target_pose"]
+    cases = json.loads((scene_path.parent / "run.json").read_text())["cases"]
+    if len(cases) != 1:
+        raise ValueError(f"run.json has {len(cases)} cases, so the target pose is ambiguous")
+    return cases[0]["target_pose"]
+
+
+def _add_goal_footprint(settings: RenderSettings, scene: dict, target_pose: list[float]) -> None:
+    """Adds a flat outline on the table around the box's bottom face in the target pose."""
+    position, rotation = _object_pose(
+        scene, {"object_position": target_pose[:3], "object_rotation": target_pose[3:]}
+    )
+    R = rotation.to_matrix()
+    h = scene["half_extents"]
+    # The box axis and sign whose direction in the world points most downwards.
+    k, sign = min(((k, sign) for k in range(3) for sign in (1, -1)), key=lambda ks: ks[1] * R[2][ks[0]])
+    a, b = [i for i in range(3) if i != k]
+
+    def ring(margin: float) -> list[Vector]:
+        corners = []
+        for s_a, s_b in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
+            local = Vector((0.0, 0.0, 0.0))
+            local[k] = sign * h[k]
+            local[a] = s_a * (h[a] + margin)
+            local[b] = s_b * (h[b] + margin)
+            corner = position + R @ local
+            corners.append((corner.x, corner.y, 0.0005))
+        return corners
+
+    inner = ring(settings.goal_footprint_gap)
+    outer = ring(settings.goal_footprint_gap + settings.goal_footprint_line_width)
+    faces = [(i, (i + 1) % 4, 4 + (i + 1) % 4, 4 + i) for i in range(4)]
+    mesh = bpy.data.meshes.new("goal_footprint")
+    mesh.from_pydata(outer + inner, [], faces)
+    footprint = bpy.data.objects.new("goal_footprint", mesh)
+    bpy.context.scene.collection.objects.link(footprint)
+    mesh.materials.append(_make_material("goal_footprint", settings.goal_footprint_color, 0.8))
+    footprint.visible_shadow = False
+
+
 def _finger_centers(scene: dict, frame: dict) -> list[Vector]:
     if _is_spatial(scene):
         return [Vector(center) for center in frame["finger_positions"]]
@@ -727,16 +788,8 @@ def _finger_centers(scene: dict, frame: dict) -> list[Vector]:
 def _force_arrows(settings: RenderSettings, scene: dict, frame: dict) -> list[tuple[Vector, Vector]]:
     """Returns (start, force) in Blender of every force arrow of a frame, as in the module docstring."""
     if _is_spatial(scene):
-        r = scene["finger_radius"]
-        arrows = []
-        for center, force in zip(frame["finger_positions"], frame["finger_forces"]):
-            f = Vector(force["vector"])
-            length = f.length * settings.force_arrow_length_per_newton
-            direction = f.normalized() if f.length > 0.0 else Vector((0.0, 0.0, 1.0))
-            arrows.append((Vector(center) - (r + length) * direction, f))
-        if settings.show_table_forces:
-            arrows += [(Vector(f["point"]), Vector(f["vector"])) for f in frame["table_forces"]]
-        return arrows
+        forces = frame["finger_forces"] + (frame["table_forces"] if settings.show_table_forces else [])
+        return [(Vector(f["point"]), Vector(f["vector"])) for f in forces]
     y_front = -settings.object_depth / 2 - 0.003
     forces = [*frame["finger_forces"], *frame["table_forces"], frame["edge_force"], *frame["wall_forces"]]
     return [
