@@ -79,10 +79,11 @@ def main() -> None:
     results, drawn = [], []
     for case in cases:
         numbers: dict = {"name": case.name, "num_segments": case.num_segments, "num_threads": arguments.threads}
+        case_problem = dataclasses.replace(problem, wall=case.wall)
         if arguments.reference_run is not None:
-            numbers["check"] = _check_bound(problem, case, arguments.reference_run, arguments.threads)
+            numbers["check"] = _check_bound(case_problem, case, arguments.reference_run, arguments.threads)
         if not arguments.only_check:
-            plan_numbers, page_case = _plan_case(problem, case, arguments)
+            plan_numbers, page_case = _plan_case(case_problem, case, arguments)
             numbers |= plan_numbers
             if page_case is not None:
                 drawn.append(page_case)

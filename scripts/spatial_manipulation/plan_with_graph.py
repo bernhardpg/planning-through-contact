@@ -35,6 +35,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectState,
     SpatialManipulationProblem,
+    Wall,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
 )
@@ -59,6 +60,7 @@ class GraphCase(NamedTuple):
     target_pose: npt.NDArray[np.float64]
     hand_picked_object_states: list[ObjectState]
     hand_picked_finger_states: list[tuple[FingerState, ...]]
+    wall: Wall | None = None
 
 
 def graph_cases(num_fingers: int) -> list[GraphCase]:
@@ -72,6 +74,7 @@ def graph_cases(num_fingers: int) -> list[GraphCase]:
         "pivot_onto_face_0": "pivot_onto_face_0",
         "flip_onto_top_face": "flip_about_y",
         "rotate_about_corner_onto_face_0": "rotate_about_corner_onto_face_0",
+        "tip_onto_wall": "tip_onto_wall",
     }
     return [
         case._replace(
@@ -89,6 +92,7 @@ def _one_finger_cases() -> list[GraphCase]:
     pivot = cases["pivot_onto_face_0"]
     flip = cases["flip_about_y"]
     corner = cases["rotate_about_corner_onto_face_0"]
+    tip = cases["tip_onto_wall"]
     above = np.array([[0.0, 0.0, 0.15]])
     return [
         GraphCase(
@@ -140,6 +144,17 @@ def _one_finger_cases() -> list[GraphCase]:
             corner.target_pose,
             corner.object_states,
             [fingers[:1] for fingers in corner.finger_states],
+        ),
+        GraphCase(
+            "tip_onto_wall",
+            "Tips the cube by 60 degrees toward a wall until its top +x edge leans on the wall.",
+            len(tip.object_states),
+            False,
+            tip.initial_finger_positions[:1],
+            tip.target_pose,
+            tip.object_states,
+            [fingers[:1] for fingers in tip.finger_states],
+            tip.wall,
         ),
     ]
 

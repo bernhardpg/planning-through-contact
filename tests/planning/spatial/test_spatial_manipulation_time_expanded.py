@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -8,6 +10,7 @@ from planning_through_contact.planning.planar.time_expanded_graph import holds_v
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectState,
     SpatialManipulationProblem,
+    Wall,
     add_object_segment_constraints,
     add_object_segment_variables,
     pose_values,
@@ -60,14 +63,42 @@ def _holds_pose(state: ObjectState, pose: npt.NDArray[np.float64]) -> bool:
 
 def test_all_object_states() -> None:
     """A cube has 6 faces, 12 edges and 8 corners, one state each."""
-    assert len(all_object_states(include_corner_states=False)) == 18
-    assert len(all_object_states(include_corner_states=True)) == 26
+    assert len(all_object_states(PROBLEM, include_corner_states=False)) == 18
+    assert len(all_object_states(PROBLEM, include_corner_states=True)) == 26
+
+
+def test_all_object_states_with_wall() -> None:
+    """With a wall, each of the 18 table states comes with no wall contact and the 6 faces, 12
+    edges and 8 corners against the wall. Flat on a face with a face on the same axis against the
+    wall has no pose, which leaves out 6 · 2 combinations."""
+    problem = dataclasses.replace(PROBLEM, wall=Wall(0.2, 0.5))
+    assert len(all_object_states(problem, include_corner_states=False, filter_wall_states=False)) == 18 * 27
+    states = all_object_states(problem, include_corner_states=False)
+    assert len(states) == 18 * 27 - 12
+    assert ObjectState((5,), (4,)) not in states
+    assert ObjectState((5,), (0,)) in states
+
+
+def test_pose_against_wall_holds() -> None:
+    """The cube pivoted by 60° about its bottom +x edge, with its top +x edge at the wall, holds the
+    state pivoting on that edge with the edge of faces 0 and 4 against the wall, and not the state
+    with face 0 against the wall."""
+    angle = np.deg2rad(60.0)
+    R = _rotation_about_y(angle)
+    p = np.array([0.05, 0.0, 0.0]) - R @ np.array([0.05, 0.0, -0.05])
+    problem = dataclasses.replace(PROBLEM, wall=Wall(0.05 + 0.1 * np.sin(angle), 0.5))
+    for wall_faces, holds in [((0, 4), True), ((0,), False)]:
+        prog = MathematicalProgram()
+        state = ObjectState((0, 5), wall_faces)
+        variables = add_object_segment_variables(prog, problem, state, 2)
+        add_object_segment_constraints(prog, problem, state, variables)
+        assert holds_values(prog, variables.poses[0], pose_values(p, R)) == holds
 
 
 def test_object_next_states_of_flat_and_pivot() -> None:
     """Flat on face 5 goes to pivoting on its 4 edges and not to flat on another face. Pivoting on
     the edge of faces 0 and 5 goes to flat on either face."""
-    states = all_object_states(include_corner_states=False)
+    states = all_object_states(PROBLEM, include_corner_states=False)
     after_flat = object_next_states(ObjectState((5,)), states)
     assert {s.faces for s in after_flat} == {(5,), (0, 5), (1, 5), (2, 5), (3, 5)}
     after_pivot = object_next_states(ObjectState((0, 5)), states)

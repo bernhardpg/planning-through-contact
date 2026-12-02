@@ -98,6 +98,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     SpatialManipulationProblem,
     add_contact_force_constraints,
     add_contact_position_constraints,
+    add_finger_outside_constraints,
     add_free_constraints,
     add_object_pose_constraints,
     add_object_segment_constraints,
@@ -188,24 +189,70 @@ class _PairPrograms(NamedTuple):
     last_finger_position: npt.NDArray[np.float64] | None
 
 
-def all_object_states(include_corner_states: bool) -> list[ObjectState]:
+def all_object_states(
+    problem: SpatialManipulationProblem, include_corner_states: bool, filter_wall_states: bool = True
+) -> list[ObjectState]:
     """Returns flat on every face, pivoting on the edge of every two adjacent faces, and, if
     include_corner_states, resting on the corner of every three pairwise adjacent faces.
 
     Two faces are adjacent when their normals are on different axes, as face i's normal is on axis
     ⌊i/2⌋.
+
+    With a wall, each of these table states also comes with no wall contact and with every face,
+    edge and corner against the wall, all sticking. If filter_wall_states, a combination is left
+    out when _has_pose_with_table_and_wall_contacts says no pose has both contacts.
     """
-    states = [ObjectState((i,)) for i in range(NUM_FACES)]
-    states += [ObjectState(faces) for faces in itertools.combinations(range(NUM_FACES), 2) if _on_distinct_axes(faces)]
-    if include_corner_states:
-        states += [
-            ObjectState(faces) for faces in itertools.combinations(range(NUM_FACES), 3) if _on_distinct_axes(faces)
-        ]
-    return states
+    table_faces = _face_sets(include_corner_states=include_corner_states)
+    if problem.wall is None:
+        return [ObjectState(faces) for faces in table_faces]
+    wall_faces = [(), *_face_sets(include_corner_states=True)]
+    return [
+        ObjectState(faces, walls)
+        for faces in table_faces
+        for walls in wall_faces
+        if not filter_wall_states or not walls or _has_pose_with_table_and_wall_contacts(faces, walls)
+    ]
+
+
+def _face_sets(include_corner_states: bool) -> list[tuple[int, ...]]:
+    """Returns every face, every two adjacent faces and, if include_corner_states, every three
+    pairwise adjacent faces."""
+    sizes = (1, 2, 3) if include_corner_states else (1, 2)
+    return [
+        faces
+        for size in sizes
+        for faces in itertools.combinations(range(NUM_FACES), size)
+        if _on_distinct_axes(faces)
+    ]
+
+
+def _has_pose_with_table_and_wall_contacts(table_faces: tuple[int, ...], wall_faces: tuple[int, ...]) -> bool:
+    """Returns whether a pose puts the corners on every face of table_faces at height 0 and the
+    corners on every face of wall_faces at x = x_w, with every corner at height ≥ 0 and x ≤ x_w.
+
+    Such a pose exists exactly when some face of table_faces and some face of wall_faces are on
+    different axes. That pose may still break the workspace bound on p, which this function does not
+    check.
+
+    Let u = −Rᵀe_z, the direction down in B, and v = Rᵀe_x, the direction toward the wall in B. The
+    corners of table_faces are lowest exactly when u is in the cone of the outward normals nᵢ of
+    table_faces, since a box corner maximizes uᵀc exactly when u is in the cone of the normals of
+    the faces it lies on. In the same way the corners of wall_faces have the largest x exactly when
+    v is in the cone of the normals of wall_faces. Given unit u and v in these cones with uᵀv = 0,
+    the rotation with rows R₀ = v, R₂ = −u and R₁ = R₂ × R₀ has these u and v, and one position p puts the lowest corners at height 0 and the corners with the
+    largest x at x_w. So a pose exists exactly when such u and v exist.
+
+    - If face i of table_faces and face j of wall_faces are on different axes, u = nᵢ and v = nⱼ
+      are orthogonal.
+    - Otherwise, since the faces of each set are on distinct axes, each set has one face, both on
+      the same axis. Then u = nᵢ and v = nⱼ = ±nᵢ, so uᵀv = ±1 ≠ 0.
+    """
+    return any(i // 2 != j // 2 for i in table_faces for j in wall_faces)
 
 
 def object_next_states(state: ObjectState, states: list[ObjectState]) -> list[ObjectState]:
-    """Returns the states of states whose faces contain the state's faces or are contained in them.
+    """Returns the states of states whose faces contain the state's faces or are contained in them,
+    and whose wall_faces contain the state's wall_faces or are contained in them.
 
     At the instant two segments share, the box meets the constraints of both states. The state
     with fewer faces has more corners on the table. Its corners on the table include those of the
@@ -213,9 +260,15 @@ def object_next_states(state: ObjectState, states: list[ObjectState]) -> list[Ob
     resting on a corner of face i. Pivoting on the edge of faces i and j goes to itself, to flat on
     face i or j, and to resting on a corner of the edge. Resting on a corner goes to itself and to
     every state of its faces.
+
+    The same holds for the corners against the wall, with no wall contact contained in every
+    wall_faces. Both contacts may change at the same instant.
     """
-    faces = set(state.faces)
-    return [s for s in states if set(s.faces) <= faces or faces <= set(s.faces)]
+
+    def nested(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
+        return set(a) <= set(b) or set(b) <= set(a)
+
+    return [s for s in states if nested(s.faces, state.faces) and nested(s.wall_faces, state.wall_faces)]
 
 
 def finger_states() -> list[FingerState]:
@@ -683,7 +736,7 @@ def _object_graph_relaxation(
     """
     graph_start = time.time()
     prog = MathematicalProgram()
-    object_states = all_object_states(include_corner_states)
+    object_states = all_object_states(problem, include_corner_states)
     object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
     object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
 
@@ -1020,7 +1073,7 @@ def _add_graphs(
     finger's pairs per segment and the contact face sets per segment. If object_state_sequence is
     given, the box's graph has only the vertex of that state in each segment. program_cache holds
     the programs, as plan states."""
-    object_states = all_object_states(include_corner_states)
+    object_states = all_object_states(problem, include_corner_states)
     object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
     object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
     states_of_finger = finger_states()
@@ -1496,7 +1549,7 @@ def _pair_nonconvex_program(
         for cost in prog.GetAllCosts()[num_costs:]:
             prog.RemoveCost(cost)
     for pose, x in zip(obj.poses, finger.xs):
-        prog.AddConstraint(point_in_world(pose, x)[2] >= problem.finger_radius)
+        add_finger_outside_constraints(prog, problem, pose, x)
     if problem.num_fingers == 1:
         for k in range(n - 1):
             prog.AddLinearEqualityConstraint(obj.finger_forces[k] - finger.fs[k], np.zeros(3))
@@ -1873,6 +1926,7 @@ def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> 
         for entry in [
             *variables.poses[i],
             *variables.table_forces[i].flatten(),
+            *variables.wall_forces[i].flatten(),
             *variables.finger_forces[i],
             *variables.finger_torques[i],
         ]
@@ -1921,6 +1975,7 @@ def _relaxed_knot_points(
                     np.array([values(c, c.variables.xs[k]) for c in finger_copies]),
                     np.array([values(c, c.variables.fs[k]) for c in finger_copies]),
                     values(object_copy, obj.table_forces[k]),
+                    values(object_copy, obj.wall_forces[k]),
                 )
             )
     return knot_points

@@ -5,7 +5,7 @@ The cube has edge 0.1 m and mass 0.1 kg and starts flat on its −z face, with i
 (0, 0, 0.05) and R = I. Faces are numbered +x (0), −x (1), +y (2), −y (3), +z (4), −z (5). Finger
 positions are in the object frame. The table contacts only stick, so the cube moves only by pivots
 about bottom edges and rotations about bottom corners. In every pivot one finger presses the face
-that is on top.
+that is on top. The case tip_onto_wall has a wall at x = WALL.x, which the others do not have.
 """
 
 from typing import NamedTuple
@@ -19,6 +19,7 @@ from planning_through_contact.planning.planar.multi_finger_pushing import Finger
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectState,
     SpatialManipulationProblem,
+    Wall,
     pose_values,
 )
 
@@ -42,6 +43,10 @@ PROBLEM = SpatialManipulationProblem(
 )
 INITIAL_POSE = pose_values(np.array([0.0, 0.0, HALF_EDGE]), np.eye(3))
 TOP, BOTTOM = 4, 5
+# The angle by which tip_onto_wall pivots the cube, and the wall's x, at which the cube's top +x
+# edge then touches the wall.
+TIP_ANGLE = np.deg2rad(60.0)
+WALL = Wall(x=HALF_EDGE + 2 * HALF_EDGE * np.sin(TIP_ANGLE), friction_coeff=0.5)
 
 
 class Case(NamedTuple):
@@ -53,6 +58,7 @@ class Case(NamedTuple):
     finger_states: list[tuple[FingerState, ...]]
     initial_finger_positions: npt.NDArray[np.float64]
     target_pose: npt.NDArray[np.float64]
+    wall: Wall | None = None
 
 
 def all_cases() -> list[Case]:
@@ -61,6 +67,7 @@ def all_cases() -> list[Case]:
         _flip_about_y(),
         _pivot_onto_x_then_y(),
         _rotate_about_corner_onto_face_0(),
+        _tip_onto_wall(),
     ]
 
 
@@ -218,6 +225,41 @@ def _rotate_about_corner_onto_face_0() -> Case:
         ],
         initial_finger_positions=np.array([[0.0, 0.0, 0.15], [0.0, -0.15, 0.0]]),
         target_pose=pose_values(np.array([HALF_EDGE, HALF_EDGE, 0.0]) - R @ corner, R),
+    )
+
+
+def _tip_onto_wall() -> Case:
+    """Pivots the cube by 60° about its bottom +x edge, toward the wall, until its top +x edge
+    touches the wall, where it leans.
+
+    The table contacts only stick, so the cube cannot slide to the wall. It starts with its +x face
+    2 h sin 60° from the wall, for h the half edge, so the pivot brings its top +x edge to the wall.
+    Finger 0 pushes the −x face toward the wall from the pivot onward. Finger 1 stays free above the
+    top face. A finger on the top face cannot do the pivot alone: to start it, the finger must
+    press the half of the top face nearer the wall, and at 60° a finger there would be closer to the
+    wall than its radius.
+    """
+    R = np.array(
+        [[np.cos(TIP_ANGLE), 0.0, np.sin(TIP_ANGLE)], [0.0, 1.0, 0.0], [-np.sin(TIP_ANGLE), 0.0, np.cos(TIP_ANGLE)]]
+    )
+    pivot_corner = np.array([HALF_EDGE, 0.0, -HALF_EDGE])
+    return Case(
+        name="tip_onto_wall",
+        description="Pivots the cube by 60 degrees about its bottom +x edge until its top +x edge "
+        "touches a wall, with finger 0 pushing the -x face.",
+        object_states=[
+            ObjectState((BOTTOM,)),
+            ObjectState((0, BOTTOM)),
+            ObjectState((0, BOTTOM), wall_faces=(0, TOP)),
+        ],
+        finger_states=[
+            (_free(1), _free(TOP)),
+            (_contact(1), _free(TOP)),
+            (_contact(1), _free(TOP)),
+        ],
+        initial_finger_positions=np.array([[-0.15, 0.0, 0.0], [0.0, 0.0, 0.15]]),
+        target_pose=pose_values(np.array([HALF_EDGE, 0.0, 0.0]) - R @ pivot_corner, R),
+        wall=WALL,
     )
 
 

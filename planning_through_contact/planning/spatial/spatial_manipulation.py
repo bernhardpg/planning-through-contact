@@ -20,20 +20,31 @@ one face when the box is flat on it, two adjacent faces when it pivots on their 
 three pairwise adjacent faces when it rests on their shared corner. The contacts stick: a corner
 on the table is at height 0 and keeps its x and y. Every corner stays at or above height 0.
 
+Wall. Optionally, a vertical wall at x = x_w bounds the space, so every corner has x ≤ x_w. The
+corners against the wall are those that lie on every face of a second set of faces: none, one face,
+the edge of two adjacent faces, or the corner of three pairwise adjacent faces. The wall contacts
+stick: a corner against the wall is at x = x_w and keeps its y and z.
+
 Table forces. Each corner on the table gets a force λ = (λ_x, λ_y, λ_z) in W, in the friction
 pyramid
 
     λ_z ≥ 0,   |λ_x| ≤ μ_T λ_z,   |λ_y| ≤ μ_T λ_z
 
 where μ_T is the friction coefficient of the table, and each component of λ is bounded by
-TABLE_FORCE_COMPONENT_BOUND in absolute value.
+TABLE_FORCE_COMPONENT_BOUND in absolute value. Each corner against the wall gets a force
+λ = (λ_x, λ_y, λ_z) in W in the friction pyramid
+
+    λ_x ≤ 0,   |λ_y| ≤ μ_w (−λ_x),   |λ_z| ≤ μ_w (−λ_x)
+
+where μ_w is the friction coefficient of the wall, with the same bound on each component.
 
 Force balance. With F and τ the summed force and torque of the fingers on the box, in B,
 
-    F + Rᵀ(Σ_c λ_c + m g) = 0
-    τ + Σ_c c × (Rᵀ λ_c) = 0
+    F + Rᵀ(Σ_c λ_c + Σ_c λ_w,c + m g) = 0
+    τ + Σ_c c × (Rᵀ λ_c) + Σ_c c × (Rᵀ λ_w,c) = 0
 
-where λ_c are the forces at the corners on the table and m g = (0, 0, −m g₀) the weight, which acts
+where λ_c are the forces at the corners on the table, λ_w,c those at the corners against the wall,
+and m g = (0, 0, −m g₀) the weight, which acts
 at the origin of B. Every product is of two of the box's variables, and F and τ enter linearly.
 
 Fingers. A finger is a sphere of radius r with center x in B. It is in contact with face i, or free
@@ -44,7 +55,7 @@ along the face's two tangents t. Its force f in B lies in the friction pyramid o
     −nᵢᵀf ≥ 0,   |tᵀf| ≤ μ_F (−nᵢᵀf)   for both tangents t
 
 and it adds (x − r nᵢ) × f to τ. Free, nᵢᵀx ≥ dᵢ + r. A finger at w = p + R x in W stays above the
-table top, w_z ≥ r, which is bilinear in R and x.
+table top, w_z ≥ r, and, with a wall, out of the wall, w_x ≤ x_w − r. Both are bilinear in R and x.
 
 The box's position p and the position x of a free finger are bounded by the workspace half
 width in each coordinate.
@@ -86,6 +97,14 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 CORNER_SIGNS = np.array(list(itertools.product([1.0, -1.0], repeat=3)))
 
 
+class Wall(NamedTuple):
+    """A vertical wall at x = x, with the box and the fingers at x ≤ x, and its friction coefficient
+    with the box."""
+
+    x: float
+    friction_coeff: float
+
+
 @dataclass(frozen=True)
 class SpatialManipulationProblem:
     """A box on a table in 3D, with fingers and quasi-static balance.
@@ -115,6 +134,7 @@ class SpatialManipulationProblem:
     table_force_weight: float
     contact_margin_from_face_ends: float = 0.0
     allow_fingers_on_same_face: bool = False
+    wall: Wall | None = None
 
     def allows_contact_faces(self, contact_faces: Iterable[int | None]) -> bool:
         """Returns whether the fingers may be in contact with contact_faces at the same time, where
@@ -144,29 +164,42 @@ class SpatialManipulationProblem:
             if all(np.isclose(self.face(i)[0] @ corner, self.face(i)[1]) for i in faces)
         ]
 
+    def corners_against_wall(self, state: "ObjectState") -> list[int]:
+        """Returns the indices of the corners at x = x_w in the state, none without wall_faces."""
+        return self.corners_on_faces(state.wall_faces) if state.wall_faces else []
+
 
 class ObjectState(NamedTuple):
     """The box rests on the table with the corners that lie on every face in faces: one face when
     flat on it, two adjacent faces when pivoting on their shared edge, and three pairwise adjacent
-    faces when resting on their shared corner. The contacts stick."""
+    faces when resting on their shared corner. The corners that lie on every face in wall_faces are
+    against the wall: none when wall_faces is empty, and otherwise a face, an edge or a corner in
+    the same way. The contacts stick."""
 
     faces: tuple[int, ...]
+    wall_faces: tuple[int, ...] = ()
 
     def name(self) -> str:
         kind = {1: "flat", 2: "pivot", 3: "corner"}[len(self.faces)]
-        return f"{kind}_{'_'.join(str(i) for i in self.faces)}"
+        name = f"{kind}_{'_'.join(str(i) for i in self.faces)}"
+        if self.wall_faces:
+            wall_kind = {1: "face", 2: "edge", 3: "corner"}[len(self.wall_faces)]
+            name += f"_wall_{wall_kind}_{'_'.join(str(i) for i in self.wall_faces)}"
+        return name
 
 
 class ObjectSegmentVariables(NamedTuple):
     """The box's variables at the n knot points of a segment.
 
     poses has rows (p, R) with R flattened row by row. table_forces[k, c] is the force of corner c in
-    W, or 0 when the corner is not on the table or k = n − 1. finger_forces and finger_torques hold F
-    and τ in B, or 0 at k = n − 1.
+    W, or 0 when the corner is not on the table or k = n − 1. wall_forces[k, c] is the force of the
+    wall on corner c in W, or 0 when the corner is not against the wall or k = n − 1, and has no
+    entries without a wall. finger_forces and finger_torques hold F and τ in B, or 0 at k = n − 1.
     """
 
     poses: npt.NDArray[np.object_]
     table_forces: npt.NDArray[np.object_]
+    wall_forces: npt.NDArray[np.object_]
     finger_forces: npt.NDArray[np.object_]
     finger_torques: npt.NDArray[np.object_]
 
@@ -181,10 +214,13 @@ def knot_point_values(
     finger_positions: npt.NDArray[np.float64],
     finger_forces: npt.NDArray[np.float64],
     table_forces: npt.NDArray[np.float64],
+    wall_forces: npt.NDArray[np.float64] = np.zeros(0),
 ) -> npt.NDArray[np.float64]:
-    """Returns (p, R, x₀, …, f₀, …, λ₀, …, λ₇), with R flattened row by row and one λ per corner, 0
-    when the corner is not on the table."""
-    return np.concatenate([pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten()])
+    """Returns (p, R, x₀, …, f₀, …, λ₀, …, λ₇) and, with a wall, the wall forces λ_w,0, …, λ_w,7,
+    with R flattened row by row and one λ per corner, 0 when the corner is not in contact."""
+    return np.concatenate(
+        [pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten(), wall_forces.flatten()]
+    )
 
 
 def nearest_rotation(R: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -209,9 +245,15 @@ def add_object_segment_variables(
     for k in range(n - 1):
         for c in problem.corners_on_faces(state.faces):
             table_forces[k, c] = prog.NewContinuousVariables(3, f"lambda_{k}_{c}")
+    num_wall_corners = 0 if problem.wall is None else len(problem.corners)
+    wall_forces = np.zeros((n, num_wall_corners, 3), dtype=object)
+    for k in range(n - 1):
+        for c in problem.corners_against_wall(state):
+            wall_forces[k, c] = prog.NewContinuousVariables(3, f"lambda_wall_{k}_{c}")
     return ObjectSegmentVariables(
         poses=prog.NewContinuousVariables(n, 12, "pose"),
         table_forces=table_forces,
+        wall_forces=wall_forces,
         finger_forces=np.vstack([prog.NewContinuousVariables(n - 1, 3, "F"), np.zeros((1, 3))]),
         finger_torques=np.vstack([prog.NewContinuousVariables(n - 1, 3, "tau"), np.zeros((1, 3))]),
     )
@@ -245,6 +287,11 @@ def add_orientation_constraints(
     - Pivoting or on a corner, Σᵢ nᵢᵀr ≤ −1 over the state's faces, since numbers in [−1, 0]
       whose squares sum to 1 sum to at most −1.
 
+    The same argument holds for the wall with r = Rᵀe_x, the row of R that gives x, and the faces
+    of wall_faces, with the signs flipped, since the corners against the wall have the largest x.
+    Every face j of wall_faces has nⱼᵀr ≥ 0. With one face, R nⱼ = e_x and r = nⱼ. With more,
+    Σⱼ nⱼᵀr ≥ 1.
+
     NOTE: The relaxation does not imply these constraints from RᵀR = I and the corner heights.
     """
     normals = [problem.face(i)[0] for i in state.faces]
@@ -255,13 +302,23 @@ def add_orientation_constraints(
         prog.AddLinearEqualityConstraint(r + normal, np.zeros(3))
     else:
         prog.AddLinearConstraint(sum(normal @ r for normal in normals) <= -1)
+    wall_normals = [problem.face(j)[0] for j in state.wall_faces]
+    r_x = R[0]
+    for normal in wall_normals:
+        prog.AddLinearConstraint(normal @ r_x >= 0)
+    if len(wall_normals) == 1:
+        prog.AddLinearEqualityConstraint(R @ wall_normals[0], np.eye(3)[0])
+        prog.AddLinearEqualityConstraint(r_x - wall_normals[0], np.zeros(3))
+    elif wall_normals:
+        prog.AddLinearConstraint(sum(normal @ r_x for normal in wall_normals) >= 1)
 
 
 def add_object_pose_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, pose: npt.NDArray[np.object_]
 ) -> None:
     """Adds the state's constraints on one pose (p, R): those of add_orientation_constraints, height
-    0 for each corner on the table, and height at least 0 for every other corner."""
+    0 for each corner on the table, and height at least 0 for every other corner. With a wall, also
+    x = x_w for each corner against the wall and x ≤ x_w for every other corner."""
     p, R = pose[:3], pose[3:].reshape(3, 3)
     add_orientation_constraints(prog, problem, state, R)
     on_table = problem.corners_on_faces(state.faces)
@@ -271,6 +328,15 @@ def add_object_pose_constraints(
             prog.AddLinearEqualityConstraint(height == 0)
         else:
             prog.AddLinearConstraint(height >= 0)
+    if problem.wall is None:
+        return
+    against_wall = problem.corners_against_wall(state)
+    for c, corner in enumerate(problem.corners):
+        x = (p + R @ corner)[0]
+        if c in against_wall:
+            prog.AddLinearEqualityConstraint(x == problem.wall.x)
+        else:
+            prog.AddLinearConstraint(x <= problem.wall.x)
 
 
 def add_object_segment_constraints(
@@ -282,6 +348,7 @@ def add_object_segment_constraints(
     """Adds the box's constraints and cost of the state, with F and τ as given in variables."""
     n = len(variables.poses)
     on_table = problem.corners_on_faces(state.faces)
+    against_wall = problem.corners_against_wall(state)
     weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
         R = pose[3:].reshape(3, 3)
@@ -290,19 +357,27 @@ def add_object_segment_constraints(
         add_object_pose_constraints(prog, problem, state, pose)
         if k == n - 1:
             continue
-        total_table_force = sum(variables.table_forces[k, c] for c in on_table)
-        for row in variables.finger_forces[k] + R.T @ (total_table_force + weight):
+        contact_forces = [(c, variables.table_forces[k, c]) for c in on_table]
+        contact_forces += [(c, variables.wall_forces[k, c]) for c in against_wall]
+        total_contact_force = sum(force for _, force in contact_forces)
+        for row in variables.finger_forces[k] + R.T @ (total_contact_force + weight):
             prog.AddConstraint(row == 0)
-        table_torque = sum(cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in on_table)
-        for row in variables.finger_torques[k] + table_torque:
+        contact_torque = sum(cross(problem.corners[c], R.T @ force) for c, force in contact_forces)
+        for row in variables.finger_torques[k] + contact_torque:
             prog.AddConstraint(row == 0)
         for c in on_table:
             _add_table_force_constraints(prog, problem.table_friction_coeff, variables.table_forces[k, c])
+        for c in against_wall:
+            _add_wall_force_constraints(prog, problem.wall.friction_coeff, variables.wall_forces[k, c])
 
     for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
         for c in on_table:
             corner = problem.corners[c]
             change = point_in_world(next_pose, corner)[:2] - point_in_world(pose, corner)[:2]
+            prog.AddLinearEqualityConstraint(change, np.zeros(2))
+        for c in against_wall:
+            corner = problem.corners[c]
+            change = point_in_world(next_pose, corner)[1:] - point_in_world(pose, corner)[1:]
             prog.AddLinearEqualityConstraint(change, np.zeros(2))
         displacement = next_pose[:3] - pose[:3]
         rotation_change = next_pose[3:] - pose[3:]
@@ -311,8 +386,11 @@ def add_object_segment_constraints(
             + 0.5 * problem.rotation_change_weight * (rotation_change @ rotation_change),
             is_convex=True,
         )
-    table_forces = np.array([f for k in range(n - 1) for c in on_table for f in variables.table_forces[k, c]])
-    prog.AddQuadraticCost(problem.table_force_weight * (table_forces @ table_forces), is_convex=True)
+    contact_forces = np.array(
+        [f for k in range(n - 1) for c in on_table for f in variables.table_forces[k, c]]
+        + [f for k in range(n - 1) for c in against_wall for f in variables.wall_forces[k, c]]
+    )
+    prog.AddQuadraticCost(problem.table_force_weight * (contact_forces @ contact_forces), is_convex=True)
 
 
 def solve_state_sequence_restriction(
@@ -349,7 +427,7 @@ def solve_state_sequence_restriction(
     ) -> list[Variable]:
         knot_entries = np.concatenate(
             [
-                knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k]),
+                knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], obj.wall_forces[k]),
                 obj.finger_forces[k],
                 obj.finger_torques[k],
             ]
@@ -470,7 +548,7 @@ def _build_state_sequence_program(
         prog.AddLinearEqualityConstraint(x[0], initial_x)
     prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
     entries = [
-        knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k])
+        knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], obj.wall_forces[k])
         for obj, xs, fs in segments
         for k in range(n)
     ]
@@ -509,8 +587,7 @@ def _add_segment(
                 xs[j, k] = prog.NewContinuousVariables(3, f"x{j}_{k}")
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
         for k in range(n):
-            finger_height = point_in_world(obj.poses[k], xs[j, k])[2]
-            prog.AddConstraint(finger_height >= problem.finger_radius)
+            add_finger_outside_constraints(prog, problem, obj.poses[k], xs[j, k])
         for k in range(n - 1):
             step = xs[j, k + 1] - xs[j, k]
             prog.AddQuadraticCost(
@@ -525,6 +602,16 @@ def _add_segment(
             prog.AddConstraint(row == 0)
     add_object_segment_constraints(prog, problem, object_state, obj)
     return obj, xs, fs
+
+
+def add_finger_outside_constraints(
+    prog: MathematicalProgram, problem: SpatialManipulationProblem, pose: npt.NDArray[np.object_], x: npt.NDArray[np.object_]
+) -> None:
+    """Adds w_z ≥ r and, with a wall, w_x ≤ x_w − r, for the finger's center w = p + R x in W."""
+    w = point_in_world(pose, x)
+    prog.AddConstraint(w[2] >= problem.finger_radius)
+    if problem.wall is not None:
+        prog.AddConstraint(w[0] <= problem.wall.x - problem.finger_radius)
 
 
 def contact_faces(finger_states: tuple[FingerState, ...]) -> tuple[int | None, ...]:
@@ -573,6 +660,16 @@ def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: np
     prog.AddLinearConstraint(normal >= 0)
     prog.AddBoundingBoxConstraint(-TABLE_FORCE_COMPONENT_BOUND, TABLE_FORCE_COMPONENT_BOUND, force)
     for tangential in force[:2]:
+        prog.AddLinearConstraint(tangential <= mu * normal)
+        prog.AddLinearConstraint(-mu * normal <= tangential)
+
+
+def _add_wall_force_constraints(prog: MathematicalProgram, mu: float, force: npt.NDArray[np.object_]) -> None:
+    """Adds λ_x ≤ 0 and |λ_y|, |λ_z| ≤ μ_w (−λ_x), with μ_w = mu, and bounds each component."""
+    normal = -force[0]
+    prog.AddLinearConstraint(normal >= 0)
+    prog.AddBoundingBoxConstraint(-TABLE_FORCE_COMPONENT_BOUND, TABLE_FORCE_COMPONENT_BOUND, force)
+    for tangential in force[1:]:
         prog.AddLinearConstraint(tangential <= mu * normal)
         prog.AddLinearConstraint(-mu * normal <= tangential)
 
