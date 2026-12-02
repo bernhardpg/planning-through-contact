@@ -9,7 +9,8 @@ sequence and prints its bound L next to the rounded cost U. L ≤ U must hold.
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_object_states_first.py [--threads T] \
-        [--rounding-processes P] [--seconds-after-first-plan T] [--max-seconds S] \
+        [--rounding-processes P] [--build-processes B] [--seconds-after-first-plan T] \
+        [--max-seconds S] \
         [--reference-run RUN_FOLDER] [--only-check] [case ...]
 """
 
@@ -19,6 +20,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 from cases import Case, all_cases
 from plan_cases_with_graph import _finite_or_none, _pose_values, _problem_data, _segments_data
 from planning_through_contact.planning.planar.multi_finger_pushing import (
@@ -29,6 +31,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     all_object_states,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
+    ObjectStatesThenFingersResult,
     plan_object_states,
     plan_object_states_then_fingers,
 )
@@ -48,6 +51,12 @@ def main() -> None:
         type=int,
         default=1,
         help="Worker processes that round the finger sequences, each with --threads MOSEK threads.",
+    )
+    parser.add_argument(
+        "--build-processes",
+        type=int,
+        default=8,
+        help="Worker processes that check which sets are infeasible, each with 1 MOSEK thread.",
     )
     parser.add_argument(
         "--seconds-after-first-plan",
@@ -131,6 +140,7 @@ def _plan(case: Case, arguments: argparse.Namespace) -> dict:
         arguments.rounding_processes,
         arguments.seconds_after_first_plan,
         arguments.max_seconds,
+        arguments.build_processes,
     )
     root = result.root
     gap = (result.best_cost - root.relaxed_cost) / result.best_cost
@@ -217,8 +227,54 @@ def _plan(case: Case, arguments: argparse.Namespace) -> dict:
                 }
                 for tried in result.tried
             ],
+            "timing": _timing(result, arguments.rounding_processes),
         },
     }
+
+
+def _timing(result: ObjectStatesThenFingersResult, num_rounding_processes: int) -> dict:
+    """Returns the solves' MOSEK times and the rounding steps of the search, without build times.
+
+    A fine solve is plan's relaxation with the object's states fixed. A rounding step is one finger
+    sequence's restriction and SNOPT solve. The rounding wall time sums, over the fine solves, the
+    time from the end of the relaxation's solve until the last rounding step finishes.
+    """
+    finger_plans = [t.finger_plan for t in result.tried if t.finger_plan is not None]
+    steps = [
+        {
+            "object_states": _names(c.object_states),
+            "finger_states": [[state.name() for state in fingers] for fingers in c.finger_states],
+            "restriction_mosek_time": c.restriction.mosek_time,
+            "restriction_success": c.restriction.success,
+            "snopt_wall_time": c.rounded.wall_time,
+            "snopt_success": c.rounded.success,
+            "snopt_cost": _finite_or_none(c.rounded.cost) if c.rounded.success else None,
+        }
+        for finger_plan in finger_plans
+        for c in finger_plan.candidates
+    ]
+    restriction_times = [step["restriction_mosek_time"] for step in steps]
+    snopt_times = [step["snopt_wall_time"] for step in steps]
+    timing = {
+        "num_coarse_solves": result.num_coarse_solves,
+        "coarse_mosek_time": result.coarse_mosek_time,
+        "num_fine_solves": len(finger_plans),
+        "fine_mosek_time": sum(finger_plan.relaxed_mosek_time for finger_plan in finger_plans),
+        "num_rounding_steps": len(steps),
+        "rounding_steps": steps,
+        "rounding_wall_time": sum(finger_plan.rounding_wall_time for finger_plan in finger_plans),
+        "num_rounding_processes": num_rounding_processes,
+    }
+    print(
+        f"  timing: coarse {timing['num_coarse_solves']} solves {timing['coarse_mosek_time']:.2f}s | "
+        f"fine {timing['num_fine_solves']} solves {timing['fine_mosek_time']:.2f}s | rounding steps "
+        f"{len(steps)}, restriction MOSEK mean/median {np.mean(restriction_times):.2f}/"
+        f"{np.median(restriction_times):.2f}s, SNOPT mean/median {np.mean(snopt_times):.2f}/"
+        f"{np.median(snopt_times):.2f}s, rounding wall {timing['rounding_wall_time']:.2f}s with "
+        f"{num_rounding_processes} processes",
+        flush=True,
+    )
+    return timing
 
 
 def _names(sequence: list[ObjectState]) -> list[str]:

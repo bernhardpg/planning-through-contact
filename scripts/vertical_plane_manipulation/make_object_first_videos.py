@@ -1,7 +1,9 @@
 """Writes one MP4 per case of a run of plan_object_states_first.py with three panels, drawn by the
 flat renderer of the experimental/contact-animation branch: the object graph's relaxation (the
 object and the summed finger force F at its center, with τ as text), the first moments of plan's
-relaxation with the object's states fixed, and the best rounded plan. The renderer draws a
+relaxation with the object's states fixed, and the best rounded plan. Each panel draws the
+friction cones of the active contacts behind the forces. The first panel has no finger positions,
+so it draws only the cones of the table, edge and wall contacts. The renderer draws a
 relaxed rotation (cos θ, sin θ) as its nearest rotation, the angle atan2(sin θ, cos θ).
 
 Run from the root of a checkout of experimental/contact-animation, so that its renderer is
@@ -26,6 +28,7 @@ from planning_through_contact.visualize.vertical_plane_flat_animation import (
     _draw_finger_paths,
     _draw_force,
     _draw_forces,
+    _draw_friction_cones,
     _make_axes,
     _clear_moving_artists,
 )
@@ -34,6 +37,7 @@ from planning_through_contact.visualize.vertical_plane_scene import (
     Frame,
     Scene,
     make_scene_from_run_case,
+    table_and_wall_friction_cones,
 )
 
 KNOT_INTERVAL_DURATION = 0.5
@@ -61,7 +65,7 @@ def _save_video(case: dict, n: int, path: Path) -> None:
     relaxed_case = copy.deepcopy(case)
     relaxed_case["results"]["object_first"]["rounding"] = relaxation | {"success": True}
     relaxed_scene = make_scene_from_run_case(relaxed_case, KNOT_INTERVAL_DURATION, FRAMES_PER_SECOND)
-    coarse = _coarse_frames(np.array(case["object_graph"]["knot_points"]), n, scene)
+    coarse = _coarse_frames(np.array(case["object_graph"]["knot_points"]), n, scene, case)
     rounded_cost = case["results"]["object_first"]["rounding"]["cost"]
     coarse_fig, coarse_ax = _make_axes(scene, STYLE)
     relaxed_fig, relaxed_ax = _make_axes(scene, STYLE)
@@ -81,6 +85,8 @@ def _save_video(case: dict, n: int, path: Path) -> None:
     ):
         _clear_moving_artists(coarse_ax)
         _draw_bodies(coarse_ax, scene, coarse_frame, STYLE, alpha=1.0)
+        if STYLE.show_friction_cones:
+            _draw_friction_cones(coarse_ax, coarse_frame.friction_cones, STYLE)
         _draw_force(coarse_ax, force, force_color, STYLE)
         torque_text.set_text(f"τ = {torque:+.3f} N·m")
         _clear_moving_artists(relaxed_ax)
@@ -101,10 +107,11 @@ def _save_video(case: dict, n: int, path: Path) -> None:
 
 
 def _coarse_frames(
-    knot_points: npt.NDArray[np.float64], n: int, scene: Scene
+    knot_points: npt.NDArray[np.float64], n: int, scene: Scene, case: dict
 ) -> list[tuple[Frame, Force, float]]:
-    """Returns, at each frame time of the scene, the object graph's object pose, its summed finger
-    force in W at the object's center, and τ.
+    """Returns, at each frame time of the scene, the object graph's object pose with the friction
+    cones of the segment's table, edge and wall contacts, its summed finger force in W at the
+    object's center, and τ.
 
     knot_points has n rows (x, z, cos θ, sin θ, F, τ) per segment, with F in B. Consecutive
     segments share a knot point, so the last row of each segment but the last is left out. The
@@ -125,6 +132,8 @@ def _coarse_frames(
         interval = min(int(t / KNOT_INTERVAL_DURATION), len(rows) - 1)
         F_B, torque = rows[interval, 4:6], rows[interval, 6]
         R = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        segment = case["segments"][min(interval // (n - 1), num_segments - 1)]
+        corners_W = [np.array([x, z]) + R @ c for c in np.array(scene.object_vertices)]
         zero = Force((x, z), (0.0, 0.0))
         coarse_frame = Frame(
             time=frame.time,
@@ -134,6 +143,7 @@ def _coarse_frames(
             table_forces=[],
             edge_force=zero,
             wall_forces=[],
+            friction_cones=table_and_wall_friction_cones(case["problem"], segment, corners_W),
         )
         frames.append((coarse_frame, Force((x, z), tuple(R @ F_B)), float(torque)))
     return frames
