@@ -77,6 +77,7 @@ def box_problem(
         table_edge_x=table_edge_x,
         num_fingers=num_fingers,
         finger_radius=FINGER_RADIUS,
+        contact_margin_from_face_ends=FINGER_RADIUS,
         finger_object_friction_coeff=finger_object_friction_coeff,
         workspace_half_width=WORKSPACE_HALF_WIDTH,
         object_displacement_weight=OBJECT_DISPLACEMENT_WEIGHT,

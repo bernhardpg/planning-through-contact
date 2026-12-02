@@ -79,6 +79,10 @@ class VerticalPlaneProblem:
     multiply the squared terms of the cost between consecutive knot points: the object's
     displacement and change in (cos θ, sin θ), each finger's displacement in B, and the finger and
     table forces.
+
+    A finger's contact point stays at least contact_margin_from_face_ends from both ends of its
+    face. Set to finger_radius, it keeps the whole finger between the two ends of the face. Unless
+    allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
     """
 
     object_vertices: npt.NDArray[np.float64]
@@ -88,6 +92,7 @@ class VerticalPlaneProblem:
     table_edge_x: float
     num_fingers: int
     finger_radius: float
+    contact_margin_from_face_ends: float
     finger_object_friction_coeff: float
     workspace_half_width: float
     object_displacement_weight: float
@@ -96,6 +101,7 @@ class VerticalPlaneProblem:
     force_weight: float
     table_force_weight: float
     force_scale: float = 1.0
+    allow_fingers_on_same_face: bool = False
 
     @property
     def num_faces(self) -> int:
@@ -106,6 +112,13 @@ class VerticalPlaneProblem:
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         """Returns (cᵢ, cᵢ₊₁, nᵢ), the ends and the outward unit normal of face i."""
         return polygon_face(self.object_vertices, i)
+
+    def allows_contact_faces(self, contact_faces: Iterable[int | None]) -> bool:
+        """Returns whether the fingers may be in contact with contact_faces at the same time, where
+        None means a free finger: unless allow_fingers_on_same_face, no two fingers are in contact
+        with the same face."""
+        faces = [face for face in contact_faces if face is not None]
+        return self.allow_fingers_on_same_face or len(faces) == len(set(faces))
 
 
 class TableContact(Enum):
@@ -432,6 +445,11 @@ class RestrictionSolution(NamedTuple):
     knot_points: list[npt.NDArray[np.float64]]
 
 
+def contact_faces(finger_states: tuple[FingerState, ...]) -> tuple[int | None, ...]:
+    """Returns, per finger, the face it is in contact with, or None when it is free."""
+    return tuple(state.face_idx if state.is_contact else None for state in finger_states)
+
+
 def solve_state_sequence_restriction(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
@@ -538,7 +556,18 @@ def _build_state_sequence_program(
     target_pose: npt.NDArray[np.float64],
 ) -> tuple[MathematicalProgram, list, list[npt.NDArray[np.object_]]]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
-    ordered as knot_point_values, one per segment and knot point."""
+    ordered as knot_point_values, one per segment and knot point.
+
+    Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
+    as VerticalPlaneProblem.allows_contact_faces says.
+    """
+    for segment, fingers in enumerate(finger_states):
+        if not problem.allows_contact_faces(contact_faces(fingers)):
+            raise ValueError(
+                f"Two fingers are in contact with the same face in segment {segment}: "
+                f"{[state.name() for state in fingers]}. Set allow_fingers_on_same_face=True "
+                "in the problem to allow it."
+            )
     prog = MathematicalProgram()
     segments = [
         _add_segment(prog, problem, object_state, fingers, n)
@@ -585,7 +614,13 @@ def _add_segment(
     for j, state in enumerate(finger_states):
         if state.is_contact:
             x = prog.NewContinuousVariables(2, f"x{j}")
-            add_contact_position_constraints(prog, problem, x, state.face_idx)
+            add_contact_position_constraints(
+                prog,
+                problem,
+                x,
+                state.face_idx,
+                contact_margin_from_face_ends=problem.contact_margin_from_face_ends,
+            )
             _, _, normal = problem.face(state.face_idx)
             for k in range(n):
                 xs[j, k] = x
