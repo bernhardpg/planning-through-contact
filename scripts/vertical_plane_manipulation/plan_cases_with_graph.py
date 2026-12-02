@@ -1,10 +1,11 @@
 """Plans test cases of cases.py with the time-expanded graphs, which choose the states themselves.
 
-The graph has the object's flat and pivoting states, with sticking table contacts, and the
-fingers' states, over as many segments as the case's hand-picked sequence. Each case is planned
-without and with the set per pair of states (PAIRWISE_COUPLING_SETTINGS). Rounding tries the
-sequence that follows the largest flow and up to NUM_SAMPLED_PATHS sequences sampled from the
-flows, and keeps the best. The script prints the graph's bound and every tried sequence, saves a
+The graph has the object's states of all_object_states, with sliding if ALLOW_SLIDING, and the
+fingers' states, also past the table's edge when the table has one, over as many segments as the
+case's hand-picked sequence. Each case is planned with the settings of PAIRWISE_COUPLING_SETTINGS
+for the set per pair of states. Rounding tries the sequence of largest weight and up to
+NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best. The script prints the
+graph's bound and every tried sequence, saves a
 GIF of the best rounded plan, and writes run.json, with one entry per case and pairs setting.
 
 Run from the repo root:
@@ -35,10 +36,15 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation_time_e
 )
 from planning_through_contact.visualize.vertical_plane_manipulation import animate_trajectories
 
-# The cases whose hand-picked states are all in the graph: flat or pivoting, sticking, with the
-# fingers above the table.
-CASES_IN_GRAPH = ["pivot_one_finger", "pivot_two_fingers"]
-PAIRWISE_COUPLING_SETTINGS = [False, True]
+CASES_IN_GRAPH = [
+    "pivot_one_finger",
+    "pivot_two_fingers",
+    "slide_box",
+    "grasp_and_lift_box",
+    "pick_up_card",
+]
+ALLOW_SLIDING = True
+PAIRWISE_COUPLING_SETTINGS = [True]
 NUM_SAMPLED_PATHS = 10
 NUM_KNOT_POINTS_PER_SEGMENT = 3
 NUM_MOSEK_THREADS = 4
@@ -79,7 +85,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
         case.initial_pose,
         case.initial_finger_positions,
         case.target_pose,
-        allow_sliding=False,
+        allow_sliding=ALLOW_SLIDING,
         relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
         pairwise_coupling=pairwise_coupling,
         num_sampled_paths=NUM_SAMPLED_PATHS,
@@ -111,13 +117,19 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
     name = f"{case.name}_{pairs.replace(' ', '_')}"
     restriction_knot_points = drop_repeated_knot_points(best.restriction.knot_points, n)
     rounded_knot_points = drop_repeated_knot_points(best.rounded.knot_points, n)
+    is_restriction_infeasible = best.restriction.cost == np.inf
     animate_trajectories(
         case.problem,
         case.target_pose,
         best.object_states,
         best.finger_states,
         [
-            ("restriction to the best sequence (first moments)", restriction_knot_points),
+            (
+                "restriction to the best sequence: infeasible"
+                if is_restriction_infeasible
+                else "restriction to the best sequence (first moments)",
+                None if is_restriction_infeasible else restriction_knot_points,
+            ),
             (
                 f"rounded (SNOPT {'succeeded' if best.rounded.success else 'FAILED'})",
                 rounded_knot_points,

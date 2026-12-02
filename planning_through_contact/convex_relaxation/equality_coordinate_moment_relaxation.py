@@ -38,6 +38,10 @@ The relaxation's variables are x, the upper triangle of each S_g, and each v. It
 - the quadratic constraints, with each monomial x_i x_j read from the first group that holds x_i and
   x_j
 - the products of selected pairs of linear inequalities whose variables are all in one group
+- X_ii ≤ (l + u) x_i − l u, the product (u − x_i)(x_i − l) ≥ 0 of the bounds l ≤ x_i ≤ u, for
+  every variable x_i that needs second moments and has finite bounds l < u, with X_ii the second
+  moment of x_i in the group owner[(i, i)]. With S_g ⪰ 0, every X_ij whose x_i and x_j both have
+  such bounds is then bounded.
 
 The cost terms that hold a variable that needs second moments are written in the moments in the
 same way. The other cost terms stay convex quadratic costs on x.
@@ -145,6 +149,7 @@ def make_relaxation(
 
     _add_products_of_inequalities(rows, prog, index, groups, G, B)
     _add_quadratic_constraints(rows, prog, index, groups, owner)
+    _add_bounds_on_second_moments(rows, prog, index, groups, owner)
 
     cost = np.zeros(num_z)
     constant = 0.0
@@ -589,6 +594,38 @@ def _add_second_moment_equalities(
             R = _select_independent_rows(R)
             cols = np.concatenate([group.s_cols(), other.s_cols()])
             rows.add(R, np.zeros(len(R)), cols, equality=True)
+
+
+def _add_bounds_on_second_moments(
+    rows: _Rows,
+    prog: MathematicalProgram,
+    index: dict[int, int],
+    groups: list[Group],
+    owner: dict[tuple[int, int], int],
+) -> None:
+    """Adds (l + u) x_i − X_ii ≥ l u for every variable x_i that needs second moments and has
+    finite bounding box bounds l < u, with X_ii read from the group owner[(i, i)]."""
+    n = len(index)
+    lower, upper = np.full(n, -np.inf), np.full(n, np.inf)
+    for binding in prog.bounding_box_constraints():
+        cols = _columns(binding, index)
+        e = binding.evaluator()
+        lower[cols] = np.maximum(lower[cols], e.lower_bound())
+        upper[cols] = np.minimum(upper[cols], e.upper_bound())
+    per_group: dict[int, list[int]] = {}
+    for (i, j), o in owner.items():
+        if i == j and np.isfinite(lower[i]) and np.isfinite(upper[i]) and lower[i] < upper[i]:
+            per_group.setdefault(o, []).append(i)
+    for o, variables in per_group.items():
+        group = groups[o]
+        C = np.zeros((len(variables), 1 + group.m, 1 + group.m))
+        for t, i in enumerate(variables):
+            C[t, 1 + group.pos[i], 1 + group.pos[i]] = 1.0
+        second_moments = group.reduce_many(C)
+        lo, hi = lower[variables], upper[variables]
+        coefficients = np.hstack([np.diag(lo + hi), -second_moments])
+        cols = np.concatenate([np.array(variables, dtype=int), group.s_cols()])
+        rows.add(coefficients, lo * hi, cols, equality=False)
 
 
 def _lift_quadratic(

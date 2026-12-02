@@ -162,14 +162,24 @@ class ObjectSegmentVariables(NamedTuple):
 
 
 def all_object_states(problem: VerticalPlaneProblem, allow_sliding: bool) -> list[ObjectState]:
-    """Returns flat on every face and pivoting on every corner, sticking, and also sliding both
-    ways if allow_sliding."""
-    return [
-        ObjectState(contact, index, sliding)
-        for contact in (TableContact.FLAT, TableContact.PIVOT)
-        for index in range(problem.num_faces)
-        for sliding in _sliding_directions(allow_sliding)
-    ]
+    """Returns flat on every face, pivoting on every corner, not touching the table, and, when the
+    table has a finite edge, overhanging it on every face.
+
+    Pivoting sticks. Flat and overhanging stick, and also slide both ways if allow_sliding.
+    """
+    sliding_contacts = [TableContact.FLAT]
+    if np.isfinite(problem.table_edge_x):
+        sliding_contacts.append(TableContact.OVERHANG)
+    return (
+        [
+            ObjectState(contact, index, sliding)
+            for contact in sliding_contacts
+            for index in range(problem.num_faces)
+            for sliding in _sliding_directions(allow_sliding)
+        ]
+        + [ObjectState(TableContact.PIVOT, index, 0) for index in range(problem.num_faces)]
+        + [ObjectState(TableContact.NONE, 0, 0)]
+    )
 
 
 def _sliding_directions(allow_sliding: bool) -> tuple[int, ...]:
@@ -179,28 +189,49 @@ def _sliding_directions(allow_sliding: bool) -> tuple[int, ...]:
 def object_next_states(
     problem: VerticalPlaneProblem, state: ObjectState, allow_sliding: bool
 ) -> list[ObjectState]:
-    """Returns, for a flat or pivoting state, the states with the same contact, and the states
-    that go between flat on a face and pivoting on one of its corners, each sticking, and also
-    sliding both ways if allow_sliding."""
+    """Returns the states of all_object_states that can follow state.
+
+    - Flat on face i goes to flat on face i, pivoting on either corner of face i, not touching the
+      table, and overhanging on face i.
+    - Pivoting on corner i goes to pivoting on corner i and flat on either face of corner i.
+    - Not touching the table goes to itself and to flat on any face.
+    - Overhanging on face i goes to overhanging on face i, flat on face i, and not touching the
+      table.
+
+    Each next state comes with every sliding that all_object_states holds for it.
+    """
     num_corners = problem.num_faces
+    i = state.index
     if state.contact == TableContact.FLAT:
         contacts = [
-            (TableContact.FLAT, state.index),
-            (TableContact.PIVOT, state.index),
-            (TableContact.PIVOT, (state.index + 1) % num_corners),
+            (TableContact.FLAT, i),
+            (TableContact.PIVOT, i),
+            (TableContact.PIVOT, (i + 1) % num_corners),
+            (TableContact.NONE, 0),
+            (TableContact.OVERHANG, i),
         ]
     elif state.contact == TableContact.PIVOT:
         contacts = [
-            (TableContact.PIVOT, state.index),
-            (TableContact.FLAT, state.index),
-            (TableContact.FLAT, (state.index - 1) % num_corners),
+            (TableContact.PIVOT, i),
+            (TableContact.FLAT, i),
+            (TableContact.FLAT, (i - 1) % num_corners),
+        ]
+    elif state.contact == TableContact.NONE:
+        contacts = [(TableContact.NONE, 0)] + [
+            (TableContact.FLAT, face) for face in range(problem.num_faces)
         ]
     else:
-        raise ValueError(f"The graph has only flat and pivoting states, got {state.name()}.")
+        contacts = [
+            (TableContact.OVERHANG, i),
+            (TableContact.FLAT, i),
+            (TableContact.NONE, 0),
+        ]
+    states = set(all_object_states(problem, allow_sliding))
     return [
-        ObjectState(contact, index, sliding)
+        next_state
         for contact, index in contacts
-        for sliding in _sliding_directions(allow_sliding)
+        for sliding in (0, 1, -1)
+        if (next_state := ObjectState(contact, index, sliding)) in states
     ]
 
 
@@ -234,7 +265,6 @@ def add_object_segment_constraints(
     n = len(variables.poses)
     num_corners = problem.num_faces
     on_table = state.corners_on_table(num_corners)
-    at_zero_height = state.corners_at_zero_height(num_corners)
     has_edge_contact = state.contact == TableContact.OVERHANG
     bound = problem.workspace_half_width
     mu = problem.table_friction_coeff
@@ -245,17 +275,7 @@ def add_object_segment_constraints(
         prog.AddConstraint(cos_th**2 + sin_th**2 == 1)
         prog.AddBoundingBoxConstraint(-1, 1, pose[2:])
         prog.AddBoundingBoxConstraint(-bound, bound, p)
-        for c, corner in enumerate(problem.object_vertices):
-            corner_W = _corner_in_world(pose, corner)
-            if c in at_zero_height:
-                prog.AddLinearEqualityConstraint(corner_W[1] == 0)
-            else:
-                prog.AddLinearConstraint(corner_W[1] >= 0)
-            if c in on_table and np.isfinite(problem.table_edge_x):
-                prog.AddLinearConstraint(corner_W[0] <= problem.table_edge_x)
-        if has_edge_contact:
-            far_corner = _corner_in_world(pose, problem.object_vertices[(state.index + 1) % num_corners])
-            prog.AddLinearConstraint(far_corner[0] >= problem.table_edge_x)
+        add_object_pose_constraints(prog, problem, state, pose)
         if k == n - 1:
             continue
         R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
@@ -304,6 +324,34 @@ def add_object_segment_constraints(
         prog.AddQuadraticCost(
             problem.table_force_weight * (table_forces @ table_forces), is_convex=True
         )
+
+
+def add_object_pose_constraints(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    state: ObjectState,
+    pose: npt.NDArray[np.object_],
+) -> None:
+    """Adds the state's linear constraints on one pose:
+
+    - the corners of corners_at_zero_height at height 0, and the other corners at height ≥ 0
+    - the corners of corners_on_table at x ≤ x_e, where x_e is the x of the table's edge
+    - when overhanging on face i, corner i + 1 at x ≥ x_e
+    """
+    num_corners = problem.num_faces
+    on_table = state.corners_on_table(num_corners)
+    at_zero_height = state.corners_at_zero_height(num_corners)
+    for c, corner in enumerate(problem.object_vertices):
+        corner_W = _corner_in_world(pose, corner)
+        if c in at_zero_height:
+            prog.AddLinearEqualityConstraint(corner_W[1] == 0)
+        else:
+            prog.AddLinearConstraint(corner_W[1] >= 0)
+        if c in on_table and np.isfinite(problem.table_edge_x):
+            prog.AddLinearConstraint(corner_W[0] <= problem.table_edge_x)
+    if state.contact == TableContact.OVERHANG:
+        far_corner = _corner_in_world(pose, problem.object_vertices[(state.index + 1) % num_corners])
+        prog.AddLinearConstraint(far_corner[0] >= problem.table_edge_x)
 
 
 class SnoptSolution(NamedTuple):

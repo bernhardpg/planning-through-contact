@@ -37,10 +37,13 @@ def animate_trajectories(
     target_pose: PlanarPose,
     object_states: list[ObjectState],
     finger_states: list[tuple[FingerState, ...]],
-    trajectories: list[tuple[str, list[npt.NDArray[np.float64]]]],
+    trajectories: list[tuple[str, list[npt.NDArray[np.float64]] | None]],
     path: Path,
 ) -> None:
     """Saves a GIF with one panel per titled trajectory.
+
+    A trajectory given as None has no knot points, and its panel shows only the table and the
+    target pose under its title.
 
     Each trajectory has one knot point per instant, with the instants shared by two segments listed
     once, so frame i belongs to segment min(i // (n − 1), T − 1) for T segments of n knot points.
@@ -49,27 +52,30 @@ def animate_trajectories(
     friction cone shaded and its force as a red arrow. A finger is filled when its force is
     nonzero. Values are drawn as they are, so an object with cos²θ + sin²θ < 1 is drawn distorted.
     """
-    num_frames = len(trajectories[0][1])
+    given = [knot_points for _, knot_points in trajectories if knot_points is not None]
+    if not given:
+        raise ValueError("Every trajectory is None. Pass at least one trajectory with knot points.")
+    num_frames = len(given[0])
     num_segments = len(object_states)
     knot_points_per_segment = (num_frames - 1) // num_segments + 1
     fig, axes = plt.subplots(1, len(trajectories), figsize=(6 * len(trajectories), 5))
     axes = np.atleast_1d(axes)
-    limits = _compute_axis_limits(problem, target_pose, [k for _, k in trajectories])
+    limits = _compute_axis_limits(problem, target_pose, given)
 
     def draw_frame(i: int) -> None:
         segment = min(i // (knot_points_per_segment - 1), num_segments - 1)
         for ax, (title, knot_points) in zip(axes, trajectories):
             ax.clear()
-            _draw_knot_point(
-                ax,
-                problem,
-                target_pose,
-                object_states[segment],
-                finger_states[segment],
-                knot_points,
-                i,
-                limits,
-            )
+            _draw_table_and_target(ax, problem, target_pose, limits)
+            if knot_points is not None:
+                _draw_knot_point(
+                    ax,
+                    problem,
+                    object_states[segment],
+                    finger_states[segment],
+                    knot_points,
+                    i,
+                )
             ax.set_xlim(limits[0])
             ax.set_ylim(limits[1])
             ax.set_aspect("equal")
@@ -80,25 +86,30 @@ def animate_trajectories(
     plt.close(fig)
 
 
-def _draw_knot_point(
+def _draw_table_and_target(
     ax: plt.Axes,
     problem: VerticalPlaneProblem,
     target_pose: PlanarPose,
-    object_state: ObjectState,
-    finger_states: tuple[FingerState, ...],
-    knot_points: list[npt.NDArray[np.float64]],
-    i: int,
     limits: tuple[tuple[float, float], tuple[float, float]],
 ) -> None:
     edge_x = min(problem.table_edge_x, limits[0][1])
     ax.fill_between([limits[0][0], edge_x], [0, 0], [limits[1][0]] * 2, color="0.85")
     ax.plot([limits[0][0], edge_x], [0, 0], color="black", lw=2)
-
     outline = np.vstack([problem.object_vertices, problem.object_vertices[:1]])
     target_R = _rotation(np.cos(target_pose.theta), np.sin(target_pose.theta))
     target_outline = np.array([target_pose.x, target_pose.y]) + outline @ target_R.T
     ax.plot(target_outline[:, 0], target_outline[:, 1], "r--", lw=1)
 
+
+def _draw_knot_point(
+    ax: plt.Axes,
+    problem: VerticalPlaneProblem,
+    object_state: ObjectState,
+    finger_states: tuple[FingerState, ...],
+    knot_points: list[npt.NDArray[np.float64]],
+    i: int,
+) -> None:
+    outline = np.vstack([problem.object_vertices, problem.object_vertices[:1]])
     z = knot_points[i]
     layout = _Layout(problem)
     p, R = z[0:2], _rotation(z[2], z[3])

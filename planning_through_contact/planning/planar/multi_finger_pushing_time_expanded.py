@@ -111,9 +111,9 @@ def plan(
     graphs = [
         add_finger_graph_relaxation(
             prog,
-            problem,
+            *finger_graph_states(problem, n, initial_finger_positions[j]),
+            lambda state: finger_next_states(problem, state),
             num_segments,
-            n,
             initial_finger_positions[j],
             lambda state: finger_segment_program(problem, state, n),
             is_vertex=lambda segment, state: True,
@@ -152,26 +152,27 @@ def plan(
 
 def add_finger_graph_relaxation(
     prog: MathematicalProgram,
-    finger_model: FingerModel,
+    states: list[FingerState],
+    initial_states: list[FingerState],
+    next_states: Callable[[FingerState], list[FingerState]],
     num_segments: int,
-    n: int,
     initial_finger_position: npt.NDArray[np.float64],
     segment_program: Callable[[FingerState], StateProgram],
     is_vertex: Callable[[int, FingerState], bool],
 ) -> list[GraphEdge]:
     """Adds the relaxation of one finger's time-expanded graph to prog and returns its edges.
 
-    The graph's states are those of finger_graph_states. segment_program(σ) returns the variables
-    and the convex program of state σ over one segment. is_vertex(s, σ) says whether the graph may
-    have the vertex of σ in segment s.
+    The graph has the given states, starts in initial_states at initial_finger_position, and goes
+    from a state σ to next_states(σ). segment_program(σ) returns the variables and the convex
+    program of state σ over one segment. is_vertex(s, σ) says whether the graph may have the vertex
+    of σ in segment s.
     """
-    states, initial_states = finger_graph_states(finger_model, n, initial_finger_position)
     return add_time_expanded_graph_relaxation(
         prog,
         states,
         num_segments,
         {state: segment_program(state) for state in states},
-        lambda state: finger_next_states(finger_model, state),
+        next_states,
         initial_states,
         states,
         is_vertex,
