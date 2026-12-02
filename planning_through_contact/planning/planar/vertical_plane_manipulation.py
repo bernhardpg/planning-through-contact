@@ -455,6 +455,9 @@ def solve_state_sequence_restriction(
     build_wall_time = time.time() - build_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    # With presolve, MOSEK reported optimal on the one-finger pivot's sequence of largest pair
+    # weight with L 0.52 too low and rows violated by 9e-3. Without it, the solve takes as long.
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_USE", 0)
     solve_start = time.time()
     result = MosekSolver().Solve(relaxation, solver_options=options)
     solve_wall_time = time.time() - solve_start
