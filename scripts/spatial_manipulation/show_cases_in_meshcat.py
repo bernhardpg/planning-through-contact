@@ -10,7 +10,10 @@ The force at knot point k acts over the time step from t_k to t_{k+1}. Each forc
 of its box, so it moves with the box. Its contact point and its vector are fixed in the box frame
 from t_k until one frame before t_{k+1}. There it switches to the values of the next knot point, or
 is hidden. A table force is given in the world frame at knot point k. Its arrow is drawn as the same
-vector in the box frame over the whole time step.
+vector in the box frame over the whole time step. An arrow is a cylinder for its shaft and a cone for
+its head, with its tail at the contact point: a finger's at x − r nᵢ on the face of its state, and a
+corner force's at the corner. Its length is FORCE_ARROW_LENGTH_PER_NEWTON times the force's norm, of
+which the head takes ARROW_HEAD_FRACTION.
 
 Behind the arrows, every contact that is active in the segment of knot point k, as the case's object
 and finger states say, has its friction pyramid drawn as a translucent yellow pyramid of fixed
@@ -37,8 +40,8 @@ from typing import NamedTuple
 
 import numpy as np
 import numpy.typing as npt
-from pydrake.geometry import Box, Cylinder, Meshcat, Rgba, Sphere
-from pydrake.math import RigidTransform, RotationMatrix
+from pydrake.geometry import Box, Cylinder, Meshcat, MeshcatCone, Rgba, Sphere
+from pydrake.math import RigidTransform, RollPitchYaw, RotationMatrix
 
 from planning_through_contact.planning.spatial.spatial_manipulation import nearest_rotation
 
@@ -47,6 +50,9 @@ FRAMES_PER_SECOND = 30
 # Length in metres of a force arrow for a force of 1 N.
 FORCE_ARROW_LENGTH_PER_NEWTON = 0.15
 FORCE_ARROW_RADIUS = 0.002
+# The head's length as a fraction of the arrow's length, and its radius at the base.
+ARROW_HEAD_FRACTION = 0.2
+ARROW_HEAD_RADIUS = 2.5 * FORCE_ARROW_RADIUS
 FORCE_DRAWING_TOLERANCE = 1e-6
 TABLE_HALF_WIDTH = 0.25
 # The camera looks at the middle between the start and the target from this offset.
@@ -156,13 +162,9 @@ def _add_scene(meshcat: Meshcat, geometry: SceneGeometry, case: dict, trajectori
         meshcat.SetObject(f"{name}/box", Box(*size), trajectory.box_color)
         for j in range(geometry.num_fingers):
             meshcat.SetObject(f"{name}/finger_{j}", Sphere(geometry.finger_radius), trajectory.finger_color)
-            meshcat.SetObject(
-                f"{name}/box/forces/finger_{j}", Cylinder(FORCE_ARROW_RADIUS, 1.0), trajectory.force_color
-            )
+            _set_arrow_object(meshcat, f"{name}/box/forces/finger_{j}", trajectory.force_color)
         for c in range(len(geometry.corners)):
-            meshcat.SetObject(
-                f"{name}/box/forces/corner_{c}", Cylinder(FORCE_ARROW_RADIUS, 1.0), trajectory.force_color
-            )
+            _set_arrow_object(meshcat, f"{name}/box/forces/corner_{c}", trajectory.force_color)
         if SHOW_FRICTION_PYRAMIDS:
             for j in range(geometry.num_fingers):
                 _set_pyramid_object(
@@ -172,6 +174,14 @@ def _add_scene(meshcat: Meshcat, geometry: SceneGeometry, case: dict, trajectori
                 _set_pyramid_object(
                     meshcat, f"{name}/box/pyramids/corner_{c}", geometry.table_friction_coeff, trajectory
                 )
+
+
+def _set_arrow_object(meshcat: Meshcat, path: str, color: Rgba) -> None:
+    """Sets an arrow's shaft, a cylinder of length 1 centred on its origin along z, and its head, a
+    cone of height 1 with its apex at its origin, opening along +z. _set_arrow places and scales
+    both."""
+    meshcat.SetObject(f"{path}/shaft", Cylinder(FORCE_ARROW_RADIUS, 1.0), color)
+    meshcat.SetObject(f"{path}/head", MeshcatCone(1.0, ARROW_HEAD_RADIUS, ARROW_HEAD_RADIUS), color)
 
 
 def _set_pyramid_object(meshcat: Meshcat, path: str, mu: float, trajectory: Trajectory) -> None:
@@ -205,7 +215,9 @@ def _record_trajectory(meshcat: Meshcat, geometry: SceneGeometry, case: dict, tr
             meshcat.SetTransform(f"{name}/finger_{j}", RigidTransform(X_WB @ x), time)
         end_time = ((k + 1) * frames_per_knot_point - 1) / FRAMES_PER_SECOND
         is_last = k == len(trajectory.knot_points) - 1
-        for path, start_B, force_B in _force_arrows_in_box_frame(geometry, z, X_WB.rotation().matrix()):
+        finger_states = case["finger_states"][_segment_index(case, k, len(trajectory.knot_points))]
+        arrows = _force_arrows_in_box_frame(geometry, z, X_WB.rotation().matrix(), finger_states)
+        for path, start_B, force_B in arrows:
             if is_last:
                 force_B = np.zeros(3)
             _set_arrow(meshcat, f"{name}/box/forces/{path}", start_B, force_B, time)
@@ -227,15 +239,10 @@ def _active_pyramids_in_box_frame(
     geometry: SceneGeometry, case: dict, k: int, num_knot_points: int, z: npt.NDArray[np.float64]
 ) -> dict[str, RigidTransform]:
     """Returns the pose in the box frame of the friction pyramid of every contact that is active in
-    the segment of knot point k, keyed by the pyramid's path below pyramids/.
-
-    The trajectory has as many segments as case["object_states"] and they share their boundary
-    knot points, so knot point k with k < K − 1, for K knot points, is in segment k // m, with
-    m = (K − 1) / (number of segments). The pose maps +z to the pyramid's normal and x and y to
-    its two tangents.
+    the segment of knot point k, keyed by the pyramid's path below pyramids/. The pose maps +z to
+    the pyramid's normal and x and y to its two tangents.
     """
-    num_segments = len(case["object_states"])
-    s = min(k // ((num_knot_points - 1) // num_segments), num_segments - 1)
+    s = _segment_index(case, k, num_knot_points)
     R_WB = _pose(z).rotation()
     faces = [int(i) for i in case["object_states"][s].split("_")[1:]]
     poses = {
@@ -258,27 +265,39 @@ def _active_pyramids_in_box_frame(
     return poses
 
 
+def _segment_index(case: dict, k: int, num_knot_points: int) -> int:
+    """Returns the segment of knot point k. The trajectory has as many segments as
+    case["object_states"] and they share their boundary knot points, so knot point k with
+    k < K − 1, for K knot points, is in segment k // m, with m = (K − 1) / (number of segments)."""
+    num_segments = len(case["object_states"])
+    return min(k // ((num_knot_points - 1) // num_segments), num_segments - 1)
+
+
 def _face_normal(i: int) -> npt.NDArray[np.float64]:
     """Returns the outward normal of face i of the box: ±e_(i // 2), with + for even i."""
     return (1.0 - 2.0 * (i % 2)) * np.eye(3)[i // 2]
 
 
 def _force_arrows_in_box_frame(
-    geometry: SceneGeometry, z: npt.NDArray[np.float64], R: npt.NDArray[np.float64]
+    geometry: SceneGeometry,
+    z: npt.NDArray[np.float64],
+    R: npt.NDArray[np.float64],
+    finger_states: list[str],
 ) -> list[tuple[str, npt.NDArray[np.float64], npt.NDArray[np.float64]]]:
     """Returns (path, start, force) of every force arrow of knot point z, in the box frame.
 
-    A finger's arrow starts at the finger's surface, a distance r, the finger radius, back along
-    the force from its center x, and has the force f, which is in the box frame. A corner c's arrow
-    starts at c and has Rᵀλ, for the table force λ in the world frame.
+    A finger in contact with face i, as its state in finger_states says, has its arrow start at the
+    contact point x − r nᵢ, for its center x and radius r, with the force f, which is in the box
+    frame. A free finger's arrow starts at x, and its force is zero. A corner c's arrow starts at c
+    and has Rᵀλ, for the table force λ in the world frame.
     """
     num_fingers = geometry.num_fingers
     positions = z[12 : 12 + 3 * num_fingers].reshape(num_fingers, 3)
     forces = z[12 + 3 * num_fingers : 12 + 6 * num_fingers].reshape(num_fingers, 3)
     table_forces = z[12 + 6 * num_fingers :].reshape(-1, 3)
     finger_arrows = [
-        (f"finger_{j}", x - geometry.finger_radius * f / max(np.linalg.norm(f), 1e-12), f)
-        for j, (x, f) in enumerate(zip(positions, forces))
+        (f"finger_{j}", _finger_contact_point(geometry, x, state), f)
+        for j, (x, f, state) in enumerate(zip(positions, forces, finger_states))
     ]
     corner_arrows = [
         (f"corner_{c}", corner, R.T @ force)
@@ -287,19 +306,37 @@ def _force_arrows_in_box_frame(
     return finger_arrows + corner_arrows
 
 
+def _finger_contact_point(
+    geometry: SceneGeometry, x: npt.NDArray[np.float64], state: str
+) -> npt.NDArray[np.float64]:
+    """Returns x − r nᵢ for a finger in contact with face i, and x for a free finger."""
+    kind, face = state.split("_")
+    return x - geometry.finger_radius * _face_normal(int(face)) if kind == "contact" else x
+
+
 def _set_arrow(
     meshcat: Meshcat, path: str, start: npt.NDArray[np.float64], force: npt.NDArray[np.float64], time: float
 ) -> None:
-    """Shows a force as a cylinder from start along the force, or hides it if the force is zero."""
+    """Shows a force as an arrow of length L from start along the force, or hides it if the force
+    is zero.
+
+    The arrow's frame has its origin at start and its z axis along the force. In it, the shaft runs
+    from 0 to (1 − h) L along z, for the head fraction h, and the head from (1 − h) L to its apex at
+    L. Only the z axes of the shaft and the head are scaled.
+    """
     length = np.linalg.norm(force) * FORCE_ARROW_LENGTH_PER_NEWTON
     is_visible = bool(np.linalg.norm(force) > FORCE_DRAWING_TOLERANCE)
     meshcat.SetProperty(path, "visible", is_visible, time)
     if not is_visible:
         return
     direction = force / np.linalg.norm(force)
-    rotation = RotationMatrix.MakeFromOneVector(direction, 2)
-    meshcat.SetTransform(path, RigidTransform(rotation, start + 0.5 * length * direction), time)
-    meshcat.SetProperty(path, "scale", [1.0, 1.0, length], time)
+    meshcat.SetTransform(path, RigidTransform(RotationMatrix.MakeFromOneVector(direction, 2), start), time)
+    shaft_length = (1.0 - ARROW_HEAD_FRACTION) * length
+    meshcat.SetTransform(f"{path}/shaft", RigidTransform([0.0, 0.0, 0.5 * shaft_length]), time)
+    meshcat.SetProperty(f"{path}/shaft", "scale", [1.0, 1.0, shaft_length], time)
+    # The head's apex is at L and it opens back along −z.
+    meshcat.SetTransform(f"{path}/head", RigidTransform(RollPitchYaw(np.pi, 0.0, 0.0), [0.0, 0.0, length]), time)
+    meshcat.SetProperty(f"{path}/head", "scale", [1.0, 1.0, ARROW_HEAD_FRACTION * length], time)
 
 
 def _make_page(cases: list[dict]) -> str:

@@ -36,6 +36,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     solve_state_sequence_with_snopt,
 )
 from planning_through_contact.planning.spatial.spatial_manipulation_time_expanded import (
+    ObjectStatesThenFingersResult,
     plan_object_states,
     plan_object_states_then_fingers,
 )
@@ -179,6 +180,49 @@ def _check_bound(
     return checks
 
 
+def _timing(result: ObjectStatesThenFingersResult, num_rounding_processes: int) -> dict:
+    """Returns the solves' MOSEK times and the rounding steps of the search, without build times.
+
+    A fine solve is plan's relaxation with the box's states fixed. A rounding step is one finger
+    sequence's restriction and SNOPT solve. The rounding wall time sums, over the fine solves, the
+    time from the end of the relaxation's solve until the last rounding step finishes.
+    """
+    finger_plans = [t.finger_plan for t in result.tried if t.finger_plan is not None]
+    steps = [
+        {
+            "sequence": _sequence_names(c.object_states, c.finger_states),
+            "restriction_mosek_time": c.restriction.mosek_time,
+            "restriction_success": c.restriction.success,
+            "snopt_wall_time": c.rounded.wall_time,
+            "snopt_success": c.rounded.success,
+            "snopt_cost": c.rounded.cost if c.rounded.success else None,
+        }
+        for finger_plan in finger_plans
+        for c in finger_plan.candidates
+    ]
+    timing = {
+        "num_coarse_solves": result.num_coarse_solves,
+        "coarse_mosek_time": result.coarse_mosek_time,
+        "num_fine_solves": len(finger_plans),
+        "fine_mosek_time": sum(finger_plan.relaxed_mosek_time for finger_plan in finger_plans),
+        "num_rounding_steps": len(steps),
+        "rounding_steps": steps,
+        "rounding_wall_time": sum(finger_plan.rounding_wall_time for finger_plan in finger_plans),
+        "num_rounding_processes": num_rounding_processes,
+    }
+    restriction_times = [step["restriction_mosek_time"] for step in steps]
+    snopt_times = [step["snopt_wall_time"] for step in steps]
+    print(
+        f"  timing: coarse {timing['num_coarse_solves']} solves {timing['coarse_mosek_time']:.2f}s | fine "
+        f"{timing['num_fine_solves']} solves {timing['fine_mosek_time']:.2f}s | rounding steps {len(steps)}, "
+        f"restriction MOSEK mean/median {np.mean(restriction_times):.2f}/{np.median(restriction_times):.2f}s, "
+        f"SNOPT mean/median {np.mean(snopt_times):.2f}/{np.median(snopt_times):.2f}s, rounding wall "
+        f"{timing['rounding_wall_time']:.2f}s with {num_rounding_processes} processes",
+        flush=True,
+    )
+    return timing
+
+
 def _plan_case(
     problem: SpatialManipulationProblem, case: GraphCase, arguments: argparse.Namespace
 ) -> tuple[dict, dict | None]:
@@ -244,6 +288,7 @@ def _plan_case(
         "fine_wall_time": result.fine_wall_time,
         "total_wall_time": total_wall_time,
         "tried": tried,
+        "timing": _timing(result, arguments.rounding_processes),
     }
     best = result.best
     if best is None:
