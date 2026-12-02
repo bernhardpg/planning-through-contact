@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pytest
 from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
@@ -15,6 +17,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     object_next_states,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
+    _add_graphs,
     _allows_transition,
     _contact_face_program,
     _every_plan_slides_or_lifts,
@@ -284,3 +287,36 @@ def test_cut_on_paths_without_sliding_or_lifting_keeps_a_sliding_plan() -> None:
     assert with_cut.best.rounded.success
     assert any(state.sliding != 0 for state in with_cut.best.object_states)
     assert with_cut.relaxed_cost <= with_cut.best.rounded.cost + 1e-5
+
+
+@pytest.mark.parametrize("allow_fingers_on_same_face", [False, True])
+def test_contact_face_sets_have_two_fingers_on_one_face_only_when_allowed(
+    allow_fingers_on_same_face: bool,
+) -> None:
+    """On a two-finger box that stays where it is over two segments, with both fingers starting
+    beside face 2, the graph has a contact face set in which both fingers touch the same face if and
+    only if the problem allows it."""
+    pose_values = _pose_values(PlanarPose(0.0, 0.05, 0.0))
+    _, _, _, contact_face_sets_by_segment = _add_graphs(
+        MathematicalProgram(),
+        dataclasses.replace(
+            _box(num_fingers=2), allow_fingers_on_same_face=allow_fingers_on_same_face
+        ),
+        2,  # segments
+        3,  # knot points per segment
+        pose_values,
+        np.array([[-0.2, 0.0], [-0.2, 0.0]]),
+        pose_values,
+        allow_sliding=False,
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        pairwise_coupling=True,
+        contact_face_sets=True,
+        with_first_and_last_second_moments=False,
+        num_mosek_threads=1,
+    )
+    has_two_fingers_on_one_face = any(
+        faces[0] is not None and faces[0] == faces[1]
+        for sets in contact_face_sets_by_segment
+        for (_, faces) in sets
+    )
+    assert has_two_fingers_on_one_face == allow_fingers_on_same_face

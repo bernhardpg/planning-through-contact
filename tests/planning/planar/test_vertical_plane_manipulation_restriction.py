@@ -1,4 +1,7 @@
+import dataclasses
+
 import numpy as np
+import pytest
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
@@ -35,8 +38,8 @@ def _box() -> VerticalPlaneProblem:
 
 
 def test_restriction_of_pivot_with_one_finger_has_the_bound_without_presolve() -> None:
-    """Checks that the restriction of the one-finger pivot gives the cost L = 55.477 that MOSEK
-    finds without presolve.
+    """Checks that the restriction of the one-finger pivot, with the contact point allowed at the
+    ends of the face, gives the cost L = 55.477 that MOSEK finds without presolve.
 
     - Segments 1 and 2: the box lies flat on face 3. The finger is free beside face 2, then
       beside face 1.
@@ -48,7 +51,7 @@ def test_restriction_of_pivot_with_one_finger_has_the_bound_without_presolve() -
     flat = ObjectState(TableContact.FLAT, 3, 0)
     pivot = ObjectState(TableContact.PIVOT, 0, 0)
     restriction = solve_state_sequence_restriction(
-        _box(),
+        dataclasses.replace(_box(), contact_margin_from_face_ends=0.0),
         [flat, flat, pivot, pivot, pivot],
         [
             (FingerState(2, False),),
@@ -100,3 +103,55 @@ def test_restriction_of_pivot_pushed_only_on_the_left_face_is_infeasible() -> No
         2,  # MOSEK threads
     )
     assert not restriction.success
+
+
+def test_contact_point_stays_the_margin_from_the_face_ends() -> None:
+    """Checks that, in the restriction of the one-finger pivot of
+    test_restriction_of_pivot_with_one_finger_has_the_bound_without_presolve, the contact point on
+    face 1 is at least the margin m = r from both ends of the face at every knot point of the
+    pivot. Here the constraint is active: the contact point is at distance m from corner 1."""
+    problem = _box()
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    pivot = ObjectState(TableContact.PIVOT, 0, 0)
+    n = 3
+    restriction = solve_state_sequence_restriction(
+        problem,
+        [flat, flat, pivot, pivot, pivot],
+        [
+            (FingerState(2, False),),
+            (FingerState(1, False),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+        ],
+        n,
+        np.array([0.0, 0.05, 1.0, 0.0]),
+        np.array([[-0.2, 0.0]]),
+        np.array([0.15, 0.1, np.cos(-np.pi / 2), np.sin(-np.pi / 2)]),
+        RelaxationMethod.EQUALITY_COORDINATES,
+        1,  # MOSEK threads
+    )
+    assert restriction.success
+    start, end, normal = problem.face(1)
+    margin = problem.contact_margin_from_face_ends
+    for knot_point in restriction.knot_points[2 * n :]:
+        contact_point = knot_point[4:6] - problem.finger_radius * normal
+        assert np.linalg.norm(contact_point - start) >= margin - 1e-4
+        assert np.linalg.norm(contact_point - end) >= margin - 1e-4
+
+
+def test_restriction_rejects_two_fingers_on_the_same_face() -> None:
+    """Checks that the restriction raises for a sequence in which both fingers touch face 1."""
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    with pytest.raises(ValueError, match="Two fingers are in contact with the same face"):
+        solve_state_sequence_restriction(
+            dataclasses.replace(_box(), num_fingers=2),
+            [flat],
+            [(FingerState(1, True), FingerState(1, True))],
+            3,  # knot points per segment
+            np.array([0.0, 0.05, 1.0, 0.0]),
+            np.array([[0.0, 0.065], [0.0, 0.065]]),
+            np.array([0.0, 0.05, 1.0, 0.0]),
+            RelaxationMethod.EQUALITY_COORDINATES,
+            1,  # MOSEK threads
+        )

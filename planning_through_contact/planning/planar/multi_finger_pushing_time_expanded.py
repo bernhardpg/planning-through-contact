@@ -210,16 +210,23 @@ def _holds_initial_position(
     return holds_values(prog, variables.xs[0], position)
 
 
-def finger_segment_program(finger_model: FingerModel, state: FingerState, n: int) -> StateProgram:
+def finger_segment_program(
+    finger_model: FingerModel,
+    state: FingerState,
+    n: int,
+    contact_margin_from_face_ends: float = 0.0,
+) -> StateProgram:
     """Returns the finger's variables over a segment of n knot points, and a convex program for them.
 
-    The program is that of add_finger_segment_constraints. In contact, the convex program is its
+    The program is that of add_finger_segment_constraints, with contact_margin_from_face_ends. In contact, the convex program is its
     semidefinite relaxation. Free, the program is already convex, and the convex program is the
     program itself. The costs are removed from the convex program and returned, so that it has
     only constraints.
     """
     prog = MathematicalProgram()
-    variables = add_finger_segment_constraints(prog, finger_model, state, n)
+    variables = add_finger_segment_constraints(
+        prog, finger_model, state, n, contact_margin_from_face_ends
+    )
     convex_program = MakeSemidefiniteRelaxation(prog) if state.is_contact else prog
     costs = convex_program.GetAllCosts()
     for cost in costs:
@@ -228,18 +235,25 @@ def finger_segment_program(finger_model: FingerModel, state: FingerState, n: int
 
 
 def add_finger_segment_constraints(
-    prog: MathematicalProgram, finger_model: FingerModel, state: FingerState, n: int
+    prog: MathematicalProgram,
+    finger_model: FingerModel,
+    state: FingerState,
+    n: int,
+    contact_margin_from_face_ends: float = 0.0,
 ) -> FingerSegmentVariables:
     """Adds the finger's variables, constraints and cost over a segment of n knot points.
 
-    In contact with face i, x is fixed, fₖ is in the friction cone for k < n − 1, f at the last knot
-    point is 0, and τₖ = (x − r nᵢ) × fₖ, where r is the finger radius and nᵢ the normal of face i.
-    Free beyond face i, xₖ is beyond the face and f = τ = 0. The cost is the weighted sum of
+    In contact with face i, x is fixed, with the contact point at least
+    contact_margin_from_face_ends from both ends of the face, fₖ is in the friction cone for
+    k < n − 1, f at the last knot point is 0, and τₖ = (x − r nᵢ) × fₖ, where r is the finger radius
+    and nᵢ the normal of face i. Free beyond face i, xₖ is beyond the face and f = τ = 0. The cost is the weighted sum of
     ‖xₖ₊₁ − xₖ‖² and ‖s fₖ‖², where s is the force scale.
     """
     if state.is_contact:
         x = prog.NewContinuousVariables(2, "x")
-        add_contact_position_constraints(prog, finger_model, x, state.face_idx)
+        add_contact_position_constraints(
+            prog, finger_model, x, state.face_idx, contact_margin_from_face_ends
+        )
         _, _, normal = finger_model.face(state.face_idx)
         contact_point = x - finger_model.finger_radius * normal
         torque_bound = 2 * finger_model.workspace_half_width * FORCE_COMPONENT_BOUND

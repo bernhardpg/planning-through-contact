@@ -79,6 +79,11 @@ class VerticalPlaneProblem:
     multiply the squared terms of the cost between consecutive knot points: the object's
     displacement and change in (cos θ, sin θ), each finger's displacement in B, and the finger and
     table forces.
+
+    A finger's contact point stays at least contact_margin_from_face_ends from both ends of its
+    face. None sets it to finger_radius, which keeps the whole finger within the face's extent.
+    Unless allow_fingers_on_same_face, no two fingers are in contact with the same face at the same
+    time.
     """
 
     object_vertices: npt.NDArray[np.float64]
@@ -96,6 +101,12 @@ class VerticalPlaneProblem:
     force_weight: float
     table_force_weight: float
     force_scale: float = 1.0
+    contact_margin_from_face_ends: float | None = None
+    allow_fingers_on_same_face: bool = False
+
+    def __post_init__(self) -> None:
+        if self.contact_margin_from_face_ends is None:
+            object.__setattr__(self, "contact_margin_from_face_ends", self.finger_radius)
 
     @property
     def num_faces(self) -> int:
@@ -432,6 +443,12 @@ class RestrictionSolution(NamedTuple):
     knot_points: list[npt.NDArray[np.float64]]
 
 
+def fingers_in_contact_with_same_face(finger_states: tuple[FingerState, ...]) -> bool:
+    """Returns whether two of the fingers are in contact with the same face."""
+    faces = [state.face_idx for state in finger_states if state.is_contact]
+    return len(faces) != len(set(faces))
+
+
 def solve_state_sequence_restriction(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
@@ -538,7 +555,19 @@ def _build_state_sequence_program(
     target_pose: npt.NDArray[np.float64],
 ) -> tuple[MathematicalProgram, list, list[npt.NDArray[np.object_]]]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
-    ordered as knot_point_values, one per segment and knot point."""
+    ordered as knot_point_values, one per segment and knot point.
+
+    Raises ValueError if two fingers are in contact with the same face in a segment and the problem
+    does not allow_fingers_on_same_face.
+    """
+    if not problem.allow_fingers_on_same_face:
+        for segment, fingers in enumerate(finger_states):
+            if fingers_in_contact_with_same_face(fingers):
+                raise ValueError(
+                    f"Two fingers are in contact with the same face in segment {segment}: "
+                    f"{[state.name() for state in fingers]}. Set allow_fingers_on_same_face=True "
+                    "in the problem to allow it."
+                )
     prog = MathematicalProgram()
     segments = [
         _add_segment(prog, problem, object_state, fingers, n)
@@ -585,7 +614,9 @@ def _add_segment(
     for j, state in enumerate(finger_states):
         if state.is_contact:
             x = prog.NewContinuousVariables(2, f"x{j}")
-            add_contact_position_constraints(prog, problem, x, state.face_idx)
+            add_contact_position_constraints(
+                prog, problem, x, state.face_idx, problem.contact_margin_from_face_ends
+            )
             _, _, normal = problem.face(state.face_idx)
             for k in range(n):
                 xs[j, k] = x
