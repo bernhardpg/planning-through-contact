@@ -6,8 +6,8 @@ case's hand-picked sequence. Each case is planned with the settings of PAIRWISE_
 for the set per pair of states. With pairs and several fingers, each segment also has a set per
 combination of an object state and every finger's contact face. Rounding tries the sequence of
 largest weight and up to NUM_SAMPLED_PATHS sequences sampled from the weights, and keeps the best.
-The script prints the graph's bound and every tried sequence, saves a GIF of the best rounded
-plan, and writes run.json, with one entry per case and pairs setting.
+The script prints the graph's bound, every tried sequence and the rounding's wall time, saves a
+GIF of the best rounded plan, and writes run.json, with one entry per case and pairs setting.
 
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
@@ -46,7 +46,7 @@ CASES_IN_GRAPH = [
 ]
 ALLOW_SLIDING = True
 PAIRWISE_COUPLING_SETTINGS = [True]
-NUM_SAMPLED_PATHS = 10
+NUM_SAMPLED_PATHS = 100
 NUM_KNOT_POINTS_PER_SEGMENT = 3
 NUM_MOSEK_THREADS = 4
 OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/vertical_plane_manipulation_graph")
@@ -114,7 +114,8 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
     succeeded = [c for c in result.candidates if c.rounded.success]
     print(
         f"  best: success={best.rounded.success} U={best.rounded.cost:.4g}, "
-        f"{len(succeeded)} of {len(result.candidates)} sequences rounded",
+        f"{len(succeeded)} of {len(result.candidates)} sequences rounded, "
+        f"rounding_wall_time={result.rounding_wall_time:.1f}s",
         flush=True,
     )
     name = f"{case.name}_{pairs.replace(' ', '_')}"
@@ -159,6 +160,7 @@ def _plan_and_save(case: Case, pairwise_coupling: bool, output_dir: Path) -> dic
             "success": result.relaxed_success,
             "mosek_reported_solve_time": result.relaxed_mosek_time,
             "build_wall_time": result.graph_build_wall_time,
+            "rounding_wall_time": result.rounding_wall_time,
             "candidates": [
                 {
                     "source": _source(c.is_largest_flow),

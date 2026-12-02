@@ -140,13 +140,16 @@ class PlanResult(NamedTuple):
 
     relaxed_cost is a lower bound on the cost of every plan through the graphs' states. Without
     pairs, the relaxation leaves out the finger-table constraints. graph_build_wall_time includes
-    the solves that check which pair sets are infeasible. candidates[0] follows the largest flow.
+    the solves that check which pair sets are infeasible. rounding_wall_time is the wall time in
+    seconds to pick the sequences, then to solve the restriction and run SNOPT on each. candidates[0] follows the
+    largest flow.
     """
 
     relaxed_cost: float
     relaxed_success: bool
     relaxed_mosek_time: float
     graph_build_wall_time: float
+    rounding_wall_time: float
     candidates: list[RoundingCandidate]
 
     @property
@@ -230,6 +233,7 @@ def plan(
     # that violates linear equality constraints by up to 1.2e-3.
     options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
     result = MosekSolver().Solve(prog, solver_options=options)
+    rounding_start = time.time()
     if pairwise_coupling:
         paths = paths_from_pair_weights(
             object_edges,
@@ -261,6 +265,7 @@ def plan(
         relaxed_success=result.is_success(),
         relaxed_mosek_time=result.get_solver_details().optimizer_time,
         graph_build_wall_time=build_wall_time,
+        rounding_wall_time=time.time() - rounding_start,
         candidates=candidates,
     )
 

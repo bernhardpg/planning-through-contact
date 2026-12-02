@@ -42,7 +42,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation_time_expande
 
 NUM_KNOT_POINTS_PER_SEGMENT = 3
 NUM_MOSEK_THREADS = 4
-NUM_SAMPLED_PATHS = 4
+NUM_SAMPLED_PATHS = 100
 OUTPUT_ROOT = Path("SCRIPT_OUTPUTS/spatial_manipulation/plan_with_graph")
 
 

@@ -483,6 +483,31 @@ card. On the other three cases it stays between 0.45 and 2.8\,s
 (\path{V/without_dropped_rows/2026-12-02_08-40-29}, \path{V/without_dropped_rows/2026-12-02_08-51-55},
 \path{G/2026-12-02_08-45-04}, \path{G/2026-12-02_08-56-34}).
 
+\paragraph{100 sampled sequences.} Rounding samples up to 100 sequences besides the one of
+largest weight. The planar pushing experiments round at most 100 paths in total. The random seed
+stays 0, so the sequences sampled with up to 100 include those sampled with up to 10. Walks that
+repeat a sequence or reach a segment with no pair to pick are skipped, and sampling stops after
+1000 walks, so a case can round fewer than 101 sequences. With Mosek on 2 threads, up to 10 and up
+to 100 sampled sequences give:
+
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  & \multicolumn{2}{c}{best $U$} & \multicolumn{2}{c}{sequences rounded} &
+  \multicolumn{2}{c}{rounding time (s)} \\
+  case & 10 & 100 & 10 & 100 & 10 & 100 \\
+  \hline
+  pivot, one finger & 65.71 & 65.71 & 4 of 4 & 5 of 6 & 0.7 & 1.2 \\
+  pivot, two fingers & 33.16 & 33.16 & 2 of 2 & 2 of 2 & 0.6 & 0.8 \\
+  slide the box & 1.279 & 1.273 & 8 of 11 & 20 of 30 & 0.8 & 2.1 \\
+  grasp and lift & 5.25 & 5.25 & 4 of 4 & 4 of 4 & 0.6 & 0.9 \\
+  pick up the card & 0.898 & 0.898 & 3 of 11 & 13 of 101 & 3.1 & 46.6 \\
+  the card, 5 segments & 0.902 & 0.902 & 4 of 11 & 17 of 72 & 3.3 & 22.4
+\end{tabular}
+\end{center}
+Only the slide's best $U$ changes, from 1.279 to 1.273. The rounding time grows with the number
+of sequences rounded (\path{V/num_sampled_paths_10/}, \path{V/num_sampled_paths_100/}, and the
+same with \path{_card_5_segments}).
+
 \paragraph{What did not help.} The runs on the one-finger pivot from before the orientation fix
 also predate the transition check, and some tied second moments across segments, so their $L$
 differs between 43.85 and 44.26.
