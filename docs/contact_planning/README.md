@@ -43,20 +43,28 @@ From the repo root, with `.venv/bin/python` and `PYTHONPATH=.`:
 
 ### Handover, 2026-12-02 evening
 
-- Latest snapshots, all pushed and unreviewed:
-  - Object first 2D: 6e7609e on `experimental/contact-object-first-snapshot`. It holds the dive and
-    exclude search, the finger rules (6b996ce merged), the wall model and the wall-state filter
-    (deef3a3 applied), the parallel set checks, the rounding timing record, and videos with three
-    panels and friction cones.
-  - Object first 3D: 1678b01 on `experimental/contact-object-first-3d-snapshot`. It holds the dive
-    and exclude search, the finger rules in 3D, the rounding timing record, and Meshcat with force
-    arrows and friction pyramids.
-  - Friction cones in the flat 2D renderer: 905bf6b on `experimental/contact-animation`.
+- On the line (reviewed), newest first: 3cd503a object first in 3D, a516816 object first in 2D,
+  5f428d9 the wall-state filter, b2853dd the wall in the vertical plane, 6b996ce the finger rules.
+- Pushed snapshot branches, unreviewed, not on the line:
+  - `experimental/contact-distance-to-object-cost` (540dce0): the old planar pushing paper's
+    reciprocal-distance cost for free fingers, as rotated cones (2×2 PSD blocks in the relaxation),
+    in 2D. Pivot one finger: free clearance 0 → 0.023 m, U 65.71 → 66.22. Pivot two fingers: U
+    33.51 → 34.16. Parameters `distance_to_object` and `distance_to_object_weight` (name to confirm).
+  - `experimental/contact-3d-distance-to-object-cost-snapshot` (dd954ab): the same cost in 3D, in
+    progress when the session ended.
+  - `experimental/contact-3d-scenarios-snapshot` (3c91c97): new two-finger 3D cases. Pivot x then
+    y then x: U 165.34, gap 2.8 %. Tip onto a corner and turn about it: U 90.53, gap 17.8 %.
+  - `experimental/contact-3d-wall-snapshot` (dfbf72b): a wall in the 3D box planner, sticking
+    contacts only, in progress. Check its state counts before running it.
+  - `experimental/contact-animation` (13e2658): the Blender renderer with box fade and fade back,
+    orbiting camera, table forces, goal footprint, forces linear within one contact mode (box state
+    and every finger state unchanged) and arrows of fixed width. Friction cones in the flat 2D
+    renderer.
 - Timing format agreed with the user. Report MOSEK and rounding time, never build time:
   coarse solves | coarse MOSEK | fine solves | fine MOSEK | rounding steps | restriction MOSEK per
   step, mean / median | SNOPT per step, mean / median | rounding wall time | U. The caption gives
   the number of rounding processes.
-- Results, with the finger rules. All runs stopped at the first object sequence:
+- Results with the finger rules. All runs stopped at the first object sequence:
 
   | case | coarse MOSEK | fine MOSEK | rounding wall | U (current planner U) | coarse L, gap |
   |---|---|---|---|---|---|
@@ -68,30 +76,30 @@ From the repo root, with `.venv/bin/python` and `PYTHONPATH=.`:
   | 3D flip, 1 finger | 15.2 s | 2.4 s | 5.1 s | 128.04 | 86.90, 32 % |
   | 3D corner, 2 fingers | 28.0 s | 25.9 s | 8.5 s | 33.86 (current graph never finished) | 28.17, 17 % |
 
-  Two-finger 3D extras: tilt onto an edge and hold (T = 3) U 7.58, L 7.23. Flip (T = 5) U 179.94,
-  L 176.32.
 - The coarse bound is loose with one finger, because its push set lets the fingers push from places
   no finger reaches: near the table while the box pivots, and several points of a face at once. The
   fine relaxation for the chosen sequence is nearly tight (pivot 65.71 against 65.71).
-- In flight when the session ended: an agent running about 4 new two-finger 3D scenarios, some with
-  several pivots, in `scratchpad/ex_3d_scenarios` from 0cbf230. Not saved anywhere else.
-- Next steps, agreed with the user, in order:
-  1. Bring the wall model (`experimental/contact-wall`) and its filter (deef3a3) onto the line,
-     reviewed.
-  2. Review and commit object first 2D onto the line, from 6e7609e.
-  3. Review and commit object first 3D onto the line, from 1678b01.
-  4. Run the current planner on the wall with the finger rules, for a fair comparison.
+- Next steps, in order:
+  1. Review and land the distance-to-object cost (2D, then 3D) on the line.
+  2. Finish the 3D wall: state counts, then one finger, then two.
+  3. Review and land the 3D scenarios and the Blender renderer (the animation branch).
+  4. Run the current planner on the 2D wall with the finger rules, for a fair comparison.
   5. Tighten the coarse level: the finger-table constraint, and one contact point per finger and
      segment.
-  6. 3D friction: the planner uses a four-sided pyramid, |tᵢᵀf| ≤ μ nᵀf, which allows up to μ√2 of
-     friction on the diagonals. Replace it with the second-order cone ‖f_t‖ ≤ μ f_n (not decided).
-  7. Later: the coarse wall's moment-matrix sizes, and MOSEK's `MSK_IPAR_INTPNT_SOLVE_FORM` set to
-     dual (deferred by the user).
-  8. Only `band_sparse_semidefinite_relaxation.py` (the Push-T speed flags) touches code on `main`.
-     Everything else on the line builds on modules not on `main`.
-- Media: copies of the scratchpad's videos, renders and Meshcat files are in
-  `SCRIPT_OUTPUTS/handover_2026-12-02/` in this repo (untracked, 1.8 GB). Newer videos with friction
-  cones are in `scratchpad/object_first_videos`.
+  6. 3D friction is a four-sided pyramid, |tᵢᵀf| ≤ μ nᵀf, which allows up to μ√2 of friction on
+     the diagonals. Replacing it with the cone ‖f_t‖ ≤ μ f_n is not decided.
+  7. Open from the landing review: the type-check errors from `list[Hashable]` in
+     time_expanded_graph.py (a generic type variable fixes them), whether the two wall cases should
+     end with corner 1 or the top face against the wall, and sharing the near-copies of the 2D and
+     3D planners.
+  8. Later: the coarse wall's moment-matrix sizes, and MOSEK's `MSK_IPAR_INTPNT_SOLVE_FORM` set to
+     dual (deferred by the user). Only `band_sparse_semidefinite_relaxation.py` (the Push-T speed
+     flags) touches code on `main`.
+- Media: `SCRIPT_OUTPUTS/handover_2026-12-02/` in this repo (untracked). The final Blender video of
+  the two-finger corner rotation is `blender_3d_two_finger_corner_fade_orbit/video.mp4`, with
+  `video_more_shadow.mp4` (darker shadows) next to it. Its settings: camera sweep 75°, fade start
+  0.09, fade duration 0.5 s, fade back 0.8, alpha 0.35, table forces and goal footprint on, finger
+  traces hidden (path_alpha 0).
 
 State on 2026-12-02. The line's head is 6b996ce. Snapshot branches are unreviewed.
 
