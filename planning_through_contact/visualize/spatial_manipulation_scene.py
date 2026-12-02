@@ -26,9 +26,9 @@ Knot point k is shown at time k Δt, for a fixed time step Δt. Between knot poi
   points, the ones that carry its forces. A finger force is interpolated in B and a table force
   in W. This is force_interpolation "linear_within_segment".
 - with force_interpolation "linear_within_mode", a force is instead linear between the knot points
-  of the run of consecutive segments in which its contact is active: the same finger on the same
-  face, or the same corner on the table. It keeps the value of the run's last knot point with a
-  force to the run's end. So it steps only where its contact starts or stops.
+  of the run of consecutive segments with the same contact mode: the same object state and the
+  same state of every finger. It keeps the value of the run's last knot point with a force to the
+  run's end. So it steps only where the contact mode changes.
 A force acts at its contact point at the interpolated pose: a finger's at xⱼ − r nᵢ, with r the
 finger's radius and nᵢ the outward normal of the face of the finger's state, and a table force at
 its corner.
@@ -307,14 +307,14 @@ def _segment_forces(
     def interpolate(columns: npt.NDArray[np.float64], k: slice) -> npt.NDArray[np.float64]:
         return np.array([np.interp(t, knot_times[k], columns[k, i]) for i in range(columns.shape[1])])
 
-    def run(contact_of: callable) -> slice:
-        """Returns the own knot points of the run of segments around s with the contact of s."""
+    def run() -> slice:
+        """Returns the own knot points of the run of segments around s with the contact mode of s."""
         if force_interpolation == "linear_within_segment":
             return own_knot_points(s, s)
         first, last = s, s
-        while first > 0 and contact_of(segments[first - 1]) == contact_of(segments[s]):
+        while first > 0 and segments[first - 1] == segments[s]:
             first -= 1
-        while last < len(segments) - 1 and contact_of(segments[last + 1]) == contact_of(segments[s]):
+        while last < len(segments) - 1 and segments[last + 1] == segments[s]:
             last += 1
         return own_knot_points(first, last)
 
@@ -325,15 +325,13 @@ def _segment_forces(
         if not is_contact:
             force[:] = 0.0
             continue
-        k = run(lambda g: (g.finger_is_contact[j], g.finger_faces[j]))
-        force[:] = interpolate(layout.finger_force(knot_points, j), k)
+        force[:] = interpolate(layout.finger_force(knot_points, j), run())
     for c in range(layout.num_corners):
         force = layout.table_force(z, c)
         if c not in segment.corners_on_table:
             force[:] = 0.0
             continue
-        k = run(lambda g: c in g.corners_on_table)
-        force[:] = interpolate(layout.table_force(knot_points, c), k)
+        force[:] = interpolate(layout.table_force(knot_points, c), run())
     return z
 
 
