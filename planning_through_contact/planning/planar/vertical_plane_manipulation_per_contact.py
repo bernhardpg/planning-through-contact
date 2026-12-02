@@ -1987,7 +1987,13 @@ def _add_table_and_wall_sets(
       sets (t, w, ·) of every finger. In finger j's sets (t, w, ·), H summed equals the other
       fingers' wrenches summed over their sets (t, w, ·).
     - Each table edge and each wall edge gets the transition constraint of
-      _add_transition_constraints, with the sets (t, w, σ) of each finger as pairs.
+      _add_edge_transition_constraints, with the sets (t, w, σ) of each finger as pairs. A key
+      (w, σ) of a table edge from t to t′ is allowed when the set (t′, w), with the first pose
+      also meeting t's constraints, may hold a plan's point, and, if σ is in contact, the same
+      holds for the set (t′, w, σ). A key (t, σ) of a wall edge from w to w′ is allowed when the
+      set (t, w′), with the first pose also meeting w's constraints, may hold a plan's point. Every
+      plan's set holds the plan's point, so its key is allowed. Allowing more keys only weakens the
+      constraint.
     - With tie_across_segments, the ties of _tie_second_moments_across_segments hold for the sets
       (t, w) on the pose, and for each finger's sets (t, w, σ) on the pose and the finger's
       position.
@@ -2010,6 +2016,29 @@ def _add_table_and_wall_sets(
             cache[key] = None if is_infeasible(program.convex_program, options) else program
         return cache[key]
 
+    def allows_set(
+        segment: int,
+        t: ObjectState,
+        w: WallState,
+        previous_t: ObjectState | None,
+        previous_w: WallState | None,
+    ) -> bool:
+        """Returns whether the set (t, w) with the first pose also meeting the previous table or
+        wall state's constraints may hold a plan's point: its linear pose constraints have a
+        solution and MOSEK does not report its relaxation infeasible."""
+        if not _has_compatible_pose(problem, t, w, options, previous_t, previous_w):
+            return False
+        return cached(
+            ("set transition", t, w, previous_t, previous_w),
+            lambda: _table_and_wall_program(
+                problem, t, w, check_segment, fixed, n,
+                previous_table_state=previous_t, previous_wall_state=previous_w,
+            ),
+        ) is not None
+
+    # Transition checks use the programs of segment 1, which fix no pose unless it is the last
+    # segment. A check without the last pose fixed allows at least the keys of one with it.
+    check_segment = 1
     hubs_by_segment: list[dict] = []
     triples_by_finger: list[list[dict]] = [[] for _ in finger_graphs]
     counts = []
@@ -2020,6 +2049,8 @@ def _add_table_and_wall_sets(
         hubs: dict[tuple, VertexCopy] = {}
         for t in table_copies:
             for w in wall_copies:
+                if not _has_compatible_pose(problem, t, w, options):
+                    continue
                 program = cached(
                     (*ends, "hub", t, w),
                     lambda: _table_and_wall_program(
@@ -2050,7 +2081,7 @@ def _add_table_and_wall_sets(
                     if sigma.face_idx in _faces_on_table_or_wall(t) + _faces_on_table_or_wall(w):
                         continue
                     program = cached(
-                        (*ends, "triple", j, t, w, sigma),
+                        (*ends, "triple", j if segment == 0 else None, t, w, sigma),
                         lambda: _table_and_wall_program(
                             problem, t, w, segment, fixed, n, finger_graph, sigma,
                             with_boundary_second_moments=tie_across_segments,
@@ -2079,25 +2110,23 @@ def _add_table_and_wall_sets(
             for j, finger_graph in enumerate(finger_graphs):
                 triples = triples_by_finger[j][segment]
 
-                def allows_table(t, next_t, key, j=j, finger_graph=finger_graph, segment=segment):
+                def allows_table(t, next_t, key, segment=segment, finger_graph=finger_graph):
                     w, sigma = key
+                    if not allows_set(segment, next_t, w, t, None):
+                        return False
+                    if not sigma.is_contact:
+                        return True
                     return cached(
-                        ("table transition", segment == last, j, t, next_t, w, sigma),
+                        ("table transition", t, next_t, w, sigma),
                         lambda: _table_and_wall_program(
-                            problem, next_t, w, segment, fixed, n, finger_graph, sigma,
+                            problem, next_t, w, check_segment, fixed, n, finger_graph, sigma,
                             previous_table_state=t,
                         ),
                     ) is not None
 
-                def allows_wall(w, next_w, key, j=j, finger_graph=finger_graph, segment=segment):
-                    t, sigma = key
-                    return cached(
-                        ("wall transition", segment == last, j, w, next_w, t, sigma),
-                        lambda: _table_and_wall_program(
-                            problem, t, next_w, segment, fixed, n, finger_graph, sigma,
-                            previous_wall_state=w,
-                        ),
-                    ) is not None
+                def allows_wall(w, next_w, key, segment=segment):
+                    t, _ = key
+                    return allows_set(segment, t, next_w, None, w)
 
                 _add_edge_transition_constraints(
                     prog, table_graph.edges, segment,
@@ -2218,3 +2247,36 @@ def _tie_boundary_second_moments(
                     _missed("across segments")
                     continue
                 _add_tie(prog, [last_sum, -1.0 * first_sum], "across segments")
+
+
+_COMPATIBLE_POSE_VERDICTS: dict[tuple, bool] = {}
+
+
+def _has_compatible_pose(
+    problem: VerticalPlaneProblem,
+    table_state: ObjectState,
+    wall_state: WallState,
+    options: SolverOptions,
+    previous_table_state: ObjectState | None = None,
+    previous_wall_state: WallState | None = None,
+) -> bool:
+    """Returns whether MOSEK does not report infeasible the linear program of one pose that meets
+    the linear pose constraints and orientations of the table state, the wall state, the previous
+    states if given, and every state. If it is infeasible, no plan has these states at one
+    instant."""
+    key = (table_state, wall_state, previous_table_state, previous_wall_state)
+    if key not in _COMPATIBLE_POSE_VERDICTS:
+        prog = MathematicalProgram()
+        pose = prog.NewContinuousVariables(1, 4, "pose")
+        bound = problem.workspace_half_width
+        prog.AddBoundingBoxConstraint(-1, 1, pose[0][2:])
+        prog.AddBoundingBoxConstraint(-bound, bound, pose[0][:2])
+        add_object_pose_constraints(prog, problem, _NO_TABLE_CONTACT, pose[0])
+        for t in (table_state, previous_table_state):
+            if t is not None:
+                _add_table_pose_constraints(prog, problem, t, pose)
+        for w in (wall_state, previous_wall_state):
+            if w is not None:
+                _add_wall_pose_constraints(prog, problem, w, pose)
+        _COMPATIBLE_POSE_VERDICTS[key] = not is_infeasible(prog, options)
+    return _COMPATIBLE_POSE_VERDICTS[key]
