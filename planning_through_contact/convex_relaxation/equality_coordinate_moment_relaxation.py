@@ -92,7 +92,24 @@ def make_relaxation(
     prog: MathematicalProgram, variable_groups: list[Variables], model: str
 ) -> MathematicalProgram:
     """Returns the moment relaxation of prog, with one moment matrix for every group of
-    variable_groups. model is not used.
+    variable_groups. model is not used. The rules on prog are those of
+    make_relaxation_with_second_moments."""
+    return make_relaxation_with_second_moments(prog, variable_groups, [])[0]
+
+
+def make_relaxation_with_second_moments(
+    prog: MathematicalProgram,
+    variable_groups: list[Variables],
+    pairs: list[tuple[Variable, Variable]],
+) -> tuple[MathematicalProgram, list[tuple[npt.NDArray[np.object_], npt.NDArray[np.float64]] | None]]:
+    """Returns the moment relaxation of prog, with one moment matrix for every group of
+    variable_groups, and for each pair (x_i, x_j) of pairs its second moment as (variables,
+    coefficients), the linear form coefficients · variables over the relaxation's moment matrix
+    entries, read from the group owner[(i, j)].
+
+    Every variable of pairs needs second moments, and each pair is kept in the first group that
+    holds both its variables. The entry of a pair is None when no group holds both, or when the
+    relaxation is the infeasible program.
 
     prog may hold only linear, linear equality, bounding box and quadratic constraints, and linear
     and quadratic costs. Every quadratic constraint and every cost term must have its variables with
@@ -125,12 +142,21 @@ def make_relaxation(
 
     B = bilinear_pairs(prog, index, n)
     cost_parts = quadratic_cost_parts(prog, index)
-    needed = needed_variables(B, cost_parts)
+    pair_indices = [(index[u.get_id()], index[v.get_id()]) for u, v in pairs]
+    # The requested pairs need second moments, and so, through the cost terms, do their partners.
+    B_with_pairs = B.copy()
+    for i, j in pair_indices:
+        B_with_pairs[i, j] = True
+    needed = needed_variables(B_with_pairs, cost_parts)
     group_lists = pruned_groups(
-        prog, index, [sorted(index[v.get_id()] for v in g) for g in variable_groups], cost_parts
+        prog,
+        index,
+        [sorted(index[v.get_id()] for v in g) for g in variable_groups],
+        cost_parts,
+        pair_indices,
     )
     if not _equalities_have_a_solution(H):
-        return _infeasible_program(x)
+        return _infeasible_program(x), [None] * len(pairs)
     xstar, N_all, D = affine_set(prog, index, H, n)
     groups = [Group(g, H, xstar, N_all, D, needed) for g in group_lists]
 
@@ -193,7 +219,21 @@ def make_relaxation(
     relaxation.AddLinearCost(cost[nonzero], constant, z[nonzero])
     for part in convex_parts:
         _add_convex_quadratic_cost(relaxation, part, x)
-    return relaxation
+    moments = []
+    for i, j in pair_indices:
+        i, j = min(i, j), max(i, j)
+        if (i, j) not in owner:
+            moments.append(None)
+            continue
+        group = groups[owner[(i, j)]]
+        C = np.zeros((1 + group.m, 1 + group.m))
+        C[1 + group.pos[i], 1 + group.pos[j]] += 0.5
+        C[1 + group.pos[j], 1 + group.pos[i]] += 0.5
+        coefficients = group.reduce(C)
+        nonzero = np.flatnonzero(np.abs(coefficients) >= ZERO_COEFFICIENT)
+        S = z[group.s_cols()]
+        moments.append((S[nonzero], coefficients[nonzero]))
+    return relaxation, moments
 
 
 class _Rows:
@@ -432,17 +472,20 @@ def pruned_groups(
     index: dict[int, int],
     group_lists: list[list[int]],
     cost_parts: list[QuadraticCostPart],
+    kept_pairs: list[tuple[int, int]],
 ) -> list[list[int]]:
     """Returns group_lists with each variable kept only in the groups that use it.
 
     A group uses a variable if the group owns a quadratic constraint in which the variable has a
-    nonzero quadratic coefficient, or a cost term of cost_parts that holds the variable. A variable
-    that no group uses stays in the first group that holds it. The owner is:
+    nonzero quadratic coefficient, a cost term of cost_parts that holds the variable, or a pair
+    (i, j) of kept_pairs with the variable, of indices in x. A variable that no group uses stays
+    in the first group that holds it. The owner is:
 
     - for a quadratic constraint, the first group that holds all its variables, or if none does, the
       first group that holds its variables with nonzero quadratic coefficients
     - for a cost term, of the groups that hold it, the one that already uses most of its variables,
       the first one on a tie
+    - for a pair of kept_pairs, the first group that holds both its variables
 
     index maps a variable's id to its index in x, and group_lists holds the indices in x of each
     group's variables.
@@ -473,6 +516,10 @@ def pruned_groups(
             )
         owner = max(holding, key=lambda gi: (len(used[gi] & variables), -gi))
         used[owner] |= variables
+    for i, j in kept_pairs:
+        holding = [gi for gi, gs in enumerate(sets) if i in gs and j in gs]
+        if holding:
+            used[holding[0]] |= {i, j}
     anywhere = set().union(*used)
     first = {}
     for gi, g in enumerate(group_lists):
@@ -487,9 +534,19 @@ def pruned_groups(
 def _equalities_have_a_solution(H: npt.NDArray[np.float64]) -> bool:
     """Returns whether aᵀx = b for every row [−b, a] of H has a solution, to within RANK_TOL."""
     A_eq, b_eq = H[:, 1:], -H[:, 0]
-    xstar = np.linalg.lstsq(A_eq, b_eq, rcond=None)[0]
+    xstar = _least_squares(A_eq, b_eq)
     residual = np.abs(A_eq @ xstar - b_eq).max(initial=0.0)
     return bool(residual <= RANK_TOL * max(1.0, np.abs(b_eq).max(initial=0.0)))
+
+
+def _least_squares(A: npt.NDArray[np.float64], b: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Returns a least-squares solution of A x = b, computed with LAPACK's gelsy (QR with column
+    pivoting).
+
+    NOTE: NumPy's lstsq, which uses gelsd, raised "SVD did not converge" on the restriction of a
+    sequence of the card with 6 segments.
+    """
+    return scipy.linalg.lstsq(A, b, lapack_driver="gelsy")[0]
 
 
 def _infeasible_program(x: npt.NDArray[np.object_]) -> MathematicalProgram:
@@ -511,7 +568,7 @@ def affine_set(
     index maps a variable's id to its index in x, and n is the length of x.
     """
     A_eq, b_eq = H[:, 1:], -H[:, 0]
-    xstar = np.linalg.lstsq(A_eq, b_eq, rcond=None)[0]
+    xstar = _least_squares(A_eq, b_eq)
     residual = np.abs(A_eq @ xstar - b_eq).max(initial=0.0)
     if residual > RANK_TOL * max(1.0, np.abs(b_eq).max(initial=0.0)):
         raise ValueError(

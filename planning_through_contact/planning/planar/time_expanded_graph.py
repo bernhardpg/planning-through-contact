@@ -96,7 +96,7 @@ def add_time_expanded_graph_relaxation(
     prog: MathematicalProgram,
     states: list[Hashable],
     num_segments: int,
-    state_programs: dict[Hashable, StateProgram],
+    state_programs: dict[Hashable, StateProgram] | Callable[[int, Hashable], StateProgram],
     next_states: Callable[[Hashable], list[Hashable]],
     initial_states: list[Hashable],
     final_states: list[Hashable],
@@ -107,19 +107,27 @@ def add_time_expanded_graph_relaxation(
 ) -> list[GraphEdge]:
     """Adds the relaxation of the module docstring to prog and returns the edges.
 
+    state_programs gives each state's program, or, if it is a function, the program of state σ in
+    segment s as state_programs(s, σ).
+
     is_vertex(s, σ) says whether the vertex (s, σ) is allowed.
     shared_entries maps a state's variables to (first, last), the entries at the segment's first
     and last instant that must agree across an edge. If given, initial_values fixes the first
     entries on source edges and final_values the last entries on target edges.
     """
-    vertex_sets = {state: Spectrahedron(state_programs[state].convex_program) for state in states}
+    vertex_sets: dict[int, Spectrahedron] = {}
 
     def new_copy(segment: int, state: Hashable, phi: object) -> VertexCopy:
-        state_program = state_programs[state]
-        scaled_variables = prog.NewContinuousVariables(
-            state_program.convex_program.num_vars(), "z"
+        state_program = (
+            state_programs(segment, state) if callable(state_programs) else state_programs[state]
         )
-        vertex_sets[state].AddPointInNonnegativeScalingConstraints(prog, scaled_variables, phi)
+        program = state_program.convex_program
+        if id(program) not in vertex_sets:
+            vertex_sets[id(program)] = Spectrahedron(program)
+        scaled_variables = prog.NewContinuousVariables(program.num_vars(), "z")
+        vertex_sets[id(program)].AddPointInNonnegativeScalingConstraints(
+            prog, scaled_variables, phi
+        )
         return VertexCopy(segment, state, state_program, scaled_variables, phi)
 
     def add_scaled_equalities(copy: VertexCopy, entries, values) -> None:

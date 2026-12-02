@@ -510,6 +510,233 @@ differs between 43.85 and 44.26.
     $U = 0.948$ against 0.935, with 101\,s of building against 512\,s.
 \end{itemize}
 
+\section{A wall}
+\label{sec:wall}
+
+\paragraph{Model.} Optionally, a vertical wall at $x = x_w$ bounds the space on the right. Every
+corner has $x \le x_w$, and every finger has $w_x \le x_w - r$, which is bilinear like the
+finger-table constraint. The object touches the wall with a face $i$ (corners $c_i$ and $c_{i+1}$
+at $x = x_w$), with a corner, or not at all. A corner against the wall gets a force
+$\lambda = (\lambda_x, \lambda_z)$ in W with $\lambda_x \le 0$, and sticks,
+$|\lambda_z| \le -\mu_w \lambda_x$ with the corner's height fixed, or slides in the direction
+$d = \pm 1$ along $z$, $\lambda_z = d \mu_w \lambda_x$. The wall forces enter
+\eqref{eq:force} and \eqref{eq:torque} like the table forces. With face $i$ against the wall, every
+pose has $R n_i = (1, 0)$, so $\cos\theta = n_{i,x}$ and $\sin\theta = -n_{i,z}$, which we add as
+for a face on the table.
+
+\paragraph{States.} Each table state comes with each wall state. A state with both a table and a
+wall contact slides only when it pivots on a corner with a corner against the wall, and then both
+contacts slide. In the other states with both contacts the pose is fixed, so the contacts cannot
+move. Pivoting on one corner with the other corner against the wall, if one contact sticks, the
+other corner turns on a circle about it, so again the contacts cannot move. An edge of the graph
+changes the table contact or the wall contact, not both. For the box this gives 169 states and
+about 1300 edges per segment, against 17 states without the wall.
+
+\paragraph{Task.} The $0.2 \times 0.1$\,m box lies flat with its right face $0.05$\,m from the wall at
+$x_w = 0.2$, and ends standing on its right face with its top face against the wall
+($\theta = -90^\circ$). All friction coefficients are 0.5, and the plans have $n = 3$.
+The other way up, standing on the left face, needs corner 0 to slide up the wall while corner 3
+slides right on the table. That cannot start from flat: about corner 3, the weight, the wall's
+friction and any finger force on the left face have clockwise or zero torque, and nothing has
+counterclockwise torque. The restriction is infeasible there.
+
+\paragraph{Results.} With 2 MOSEK threads:
+\begin{itemize}
+  \item Two fingers, 7 segments. The graph took 606\,s to build and MOSEK 350\,s, and MOSEK did
+    not report optimal, at $L = 24.69$. Of 11 sequences, 2 rounded, the best with $U = 35.88$,
+    from its restriction at 34.90. One finger presses down on the top face's right corner, which
+    raises the table's normal force at corner 0 and so its friction, while the other pushes the top
+    of the left face to the right and up. The box turns on corner 0 until corner 1 meets the wall at
+    $-30^\circ$. The first finger then moves round the left face to the bottom face and pushes it up,
+    while corner 0 slides left and corner 1 slides down the wall. The hand-picked sequence (top face
+    finger, then left face finger) gives $L = 49.29$ and $U = 90.61$. The plan is quasi-static and
+    meets every constraint, but the two fingers come within $0.015$\,m of each other, less than two
+    radii, since finger-finger collisions are left out.
+  \item One finger, 8 segments. The graph took 315\,s to build and MOSEK 102\,s, and MOSEK did not
+    report optimal, at $L = 29.24$. Of 11 sequences, none rounded. Most largest-weight sequences
+    move the box from flat to touching the wall in a sticking state, and their restrictions are
+    infeasible. The hand-picked sequences (top face finger until the box leans on the wall, then
+    the left face finger) have restrictions at $L \approx 59$, but SNOPT fails on all of them, also
+    with friction coefficients up to 1, with the finger pressed into the wall. With the finger on
+    the top face, the normal force about corner 0 turns the box back, so one finger may not be
+    able to push the box past $-63.4^\circ$, where its center of mass passes corner 0.
+\end{itemize}
+
+\section{One graph per contact}
+\label{sec:per_contact}
+
+\paragraph{Question.} The graph of Section~\ref{sec:wall} has one vertex per segment and
+combination of a table state and a wall state, 169 for the box, and its pairs and contact-face sets
+multiply these by the fingers' states. We test whether one graph per contact, coupled through the
+box's pose and the force balance, plans as well. Then the number of vertices per segment grows
+with the sum of the contacts' numbers of states. The code is
+\path{vertical_plane_manipulation_per_contact.py}, and the runs are in
+\path{SCRIPT_OUTPUTS/vertical_plane_manipulation_per_contact/}. This work is exploratory.
+
+\paragraph{Formulation.} The box's pose has a graph with one state, which carries the box's motion
+cost. The table contact has a graph over the table states (17 without a table edge), the wall
+contact a graph over a face or a corner against the wall, sticking or sliding, or no contact (25),
+and each finger its graph as before. An edge of the table's graph or the wall's graph changes only
+that contact, and the two change independently. Let $R$ be the box's rotation. Each contact $c$
+applies a force $G_c$ and a torque $\gamma_c$ about the center of mass, in the box's frame:
+$G_T = R^T(\sum_c \lambda_c + \lambda_e)$ for the table, $G_W = R^T \sum_c \lambda_{w,c}$ for the
+wall and $G_j = f_j$ for finger $j$, with the torques of \eqref{eq:torque}. The weight gives
+$R^T m g = -m g_0 (\sin\theta, \cos\theta)$, which is linear in the pose. So the balance
+\begin{equation}
+  \sum_c G_c + R^T m g = 0, \qquad \sum_c \gamma_c = 0 \label{eq:per_contact_balance}
+\end{equation}
+is linear in the wrenches and the pose. A vertex set holds the poses of its segment, its contact's
+variables, its wrench, its contact's constraints and costs, and the constraints that hold for every
+pose. A finger's set also holds the finger-table and finger-wall constraints.
+
+Every coupling below holds in every plan for one reason. In a plan, each graph has one vertex per
+segment with flow 1 and the plan's point, and every other copy and pair is 0. So a sum over a
+graph's copies of a scaled variable is the plan's value, and a sum of scaled second moments is the
+plan's product. We tested:
+\begin{itemize}
+  \item[(a)] Linear: the poses summed over each graph's copies agree, and
+    \eqref{eq:per_contact_balance} holds on the sums.
+  \item[(c)] (a), and the pose's second moments summed over each graph agree, the balance times
+    each pose entry holds on the summed second moments, and the pose's second moments agree on
+    each edge.
+  \item[(b)] The hill's coupling of run 9 with the table as the box's graph: a set per pair of a
+    table state $t$ and a state of the wall or of a finger, holding the pose with $t$'s pose
+    constraints and that state's program. The pairs' weights and variables sum to the vertices'
+    flows and variables, and \eqref{eq:per_contact_balance} holds per table state $t$, on $t$'s
+    copies and the pairs $(t, \cdot)$.
+  \item[(d)] As (b), but each pair also holds $t$'s program and \eqref{eq:per_contact_balance},
+    with the summed wrench $(H, \eta)$ of the contacts other than the table and the pair's contact
+    as one more bounded variable. For each $t$ and graph $A$, the pairs' $H$ summed over $A$'s
+    states equal the other graphs' wrenches summed over their pairs $(t, \cdot)$. With one finger
+    and no wall, $H = 0$, and (d) has the structure of the pairs of Section~\ref{sec:tightness}.
+\end{itemize}
+Each coupling also has the transition check of Section~\ref{sec:tightness} on the table's edges,
+with a state allowed when its pair set, with the first pose meeting the previous table state's
+constraints, is not infeasible. With pairs, the sets per segment number
+$|T|(1 + |W| + J |\Sigma|)$, where $T$, $W$ and $\Sigma$ are the table's, the wall's and a
+finger's states and $J$ is the number of fingers.
+
+\paragraph{Results.} With 2 Mosek threads on a shared machine (time is Mosek's, memory is the peak
+of the whole run, sets are the most in one segment, and ``rounded'' counts sequences that SNOPT
+rounds):
+\begin{center}
+\small
+\begin{tabular}{llrrlrrrr}
+  case & coupling & sets & $L$ & Mosek & time (s) & memory (GB) & rounded & best $U$ \\
+  \hline
+  pivot, one finger & current & & 55.34 & optimal & 1.1 & 0.3 & 4 of 4 & 65.71 \\
+   & (a) & 25 & 26.39 & optimal & 4.0 & 0.5 & 0 of 4 & -- \\
+   & (c) & 25 & 26.39 & optimal & 16.6 & & 0 of 4 & -- \\
+   & (b) & 123 & 43.23 & not optimal & 7.8 & 0.6 & 1 of 11 & 65.71 \\
+   & (d) & 83 & 54.97 & optimal & 1.0 & 0.4 & 1 of 2 & 65.71 \\
+  \hline
+  slide the box & current & & 1.248 & optimal & & & & 1.279 \\
+   & (a) & 22 & 0.415 & optimal & 2.4 & & 0 of 11 & -- \\
+   & (c) & 22 & 0.541 & not optimal & 10.7 & & 0 of 11 & -- \\
+   & (b) & 94 & 0.616 & optimal & 1.8 & & 2 of 11 & 1.299 \\
+   & (d) & 58 & 1.248 & optimal & 0.4 & & 3 of 11 & 1.299 \\
+  \hline
+  pivot, two fingers & current & & 33.11 & optimal & & & & 33.16 \\
+   & (a) & 32 & 26.29 & optimal & 5.6 & & 0 of 11 & -- \\
+   & (c) & 32 & 26.29 & optimal & 18.9 & & 0 of 11 & -- \\
+   & (b) & 228 & 33.00 & optimal & 7.1 & & 2 of 9 & 33.16 \\
+   & (d) & 228 & 33.00 & optimal & 15.4 & 0.9 & 2 of 9 & 33.16 \\
+  \hline
+  wall, one finger & current & & 29.24 & not optimal & 102 & 6.3 & 0 of 11 & -- \\
+   & (a) & 51 & 17.91 & optimal & 102 & 3.8 & 0 of 11 & -- \\
+   & (c) & 51 & 19.35 & optimal & 1041 & 10.2 & 0 of 11 & -- \\
+   & (b) & 384 & 23.44 & not optimal & 25 & 2.1 & 0 of 11 & -- \\
+   & (d) & 384 & 24.05 & not optimal & 25 & 2.7 & 0 of 11 & -- \\
+  \hline
+  wall, two fingers & current & & 24.69 & not optimal & 350 & 17.1 & 2 of 11 & 35.88 \\
+   & (a) & 59 & 19.72 & optimal & 59 & 3.1 & 0 of 101 & -- \\
+   & (b) & 504 & 23.28 & not optimal & 27 & 2.2 & 0 of 101 & -- \\
+   & (d) & 504 & 24.11 & not optimal & 28 & 2.9 & 0 of 101 & -- \\
+\end{tabular}
+\end{center}
+The rows of the current planner without a wall come from \path{G/2026-12-01_23-29-47} and the
+wall's from Section~\ref{sec:wall}. Rounding tries the sequence of largest flow in each graph and up
+to 10 sampled sequences, or 100 in the rows with 101 tried. The slide's $U = 1.299$ against 1.279 comes from which
+sequences were sampled. With second-moment ties added to (d), across the pairs of one table
+state, the bounds and plans are the same as (d)'s, and on the two-finger pivot Mosek takes 114\,s
+and the run 6.5\,GB.
+
+\paragraph{Where tightness is lost.} On a fixed sequence the split costs nothing. With every graph
+restricted to the hand-picked sequence of the one-finger pivot, even (a) gives $L = 72.64$, the
+restriction's bound. All the loss comes from fractional flows, which mix one contact's states
+against another's.
+\begin{itemize}
+  \item (a) and (c) lack the products of each contact's state with every other contact's
+    variables, such as a finger state's weight times the table forces. The pose's and the wrench's
+    second moments do not replace them, and (c) costs 4 to 10 times the Mosek time of (a).
+  \item (b) lacks the product of the finger's state with the table forces. The table forces sit
+    in $t$'s set, shared by all the finger's pairs $(t, \cdot)$, and the balance holds only on
+    their sum. On the one-finger pivot a few percent of weight on a pair with the finger on the top
+    face lets the finger on the left face tip the box, which no plan can do, and the transition
+    check cannot rule it out since (b)'s pairs hold no forces.
+  \item (d) has that product. The transition check then lifts the one-finger pivot from
+    $L = 43.4$ to 54.97. With two fingers and no wall, $L = 33.00$ against 33.11 comes from the
+    other finger's wrench being one bounded variable $H$, tied to that finger's pairs only through
+    first moments.
+  \item With the wall, $H$ in a finger's pair is the wall's wrench, free within its bounds. So the
+    wall can push the box from any side in that pair, the transition check passes, and the
+    left-face tip comes back. A model of the wall without states in each finger's pair, a force at
+    each corner in the wall's friction cone with $\lambda_x (x_w - (p + R c)_x) = 0$, changed
+    nothing ($L = 24.01$) and took 2.5 times as long to build. The relaxation of that product is
+    weak while the pose has spread.
+\end{itemize}
+\paragraph{A table edge.} With a finite table edge, the table's graph also has the overhanging
+states, with the force at the edge point in their sets, and each finger state comes also past the
+edge (29 table states, 16 finger states). The cases are the card with 6 and with 5 segments, and the
+box of the card's task (\texttt{pick\_up\_box}, a $0.1 \times 0.1$\,m box) with 7 segments.
+Rounding tries 100 sampled sequences, and the current planner runs in the same copy of the code:
+\begin{center}
+\small
+\begin{tabular}{llrrlrrrr}
+  case & coupling & sets & $L$ & Mosek & time (s) & memory (GB) & rounded & best $U$ \\
+  \hline
+  card, 5 segments & current & & 0.860 & optimal & 57 & 1.7 & 17 of 72 & 0.9025 \\
+   & (b) & 494 & 0.696 & not optimal & 14 & 1.2 & 6 of 101 & 1.213 \\
+   & (d) & 494 & 0.799 & optimal & 23 & 1.5 & 13 of 101 & 0.9022 \\
+  \hline
+  card, 6 segments & current & & 0.733 & optimal & 156 & 2.9 & 13 of 101 & 0.8975 \\
+   & (b) & 602 & 0.552 & not optimal & 59 & 2.0 & -- & -- \\
+   & (d) & 602 & 0.690 & not optimal & 56 & 2.3 & 15 of 101 & 0.8975 \\
+   & current, tie & & 0.782 & & & & & 0.797 \\
+   & (d), tie & 602 & 0.749 & not optimal & 48 & 2.5 & 23 of 101 & 0.825 \\
+  \hline
+  box, 7 segments & current & & 3.048 & optimal & 278 & 5.3 & 6 of 101 & 3.721 \\
+   & (b) & 726 & 2.454 & not optimal & 76 & 2.7 & 0 of 101 & -- \\
+   & (d) & 726 & 2.923 & optimal & 72 & 3.4 & 1 of 101 & 3.683 \\
+   & (d), tie & 726 & 3.156 & not optimal & 59 & 3.7 & 8 of 101 & 3.603 \\
+\end{tabular}
+\end{center}
+(d) finds plans as good as the current planner's on all three, in 2.5 to 4 times less Mosek time
+and with less memory, at a bound 4 to 7\,\% lower. On the card with 6 segments Mosek does not reach an optimal status for (d). (b) is worse: it lacks the product of the
+fingers' states with the edge force, as the hill's run 9 does on the card. On the card with 6
+segments, rounding (b)'s sequences crashed in the restriction of one sampled sequence, where
+NumPy's least squares (LAPACK's \texttt{gelsd}) did not converge. The relaxation module now uses
+\texttt{gelsy}, QR with column pivoting. The build of (b) on the box took 1042\,s, against 163\,s for
+(d), most of it in the transition checks.
+
+The rows marked ``tie'' add the tie of second moments across segments of the current planner: for
+each graph, the second moments of the products of the pose's and the finger's position's entries at
+the instant two segments share, summed over that graph's pairs of each segment, agree. In a plan,
+each graph has one pair of weight 1 per segment, so both sums read the plan's products. The current
+planner's row with the tie is from its own run on the branch head, not rerun here. On the card the
+tie raises (d)'s $L$ from 0.690 to 0.749 and lowers $U$ from 0.898 to 0.825, against the current
+planner's 0.782 and 0.797. On the box it raises $L$ from 2.923 to 3.156 and lowers $U$ from 3.683 to
+3.603. On the one-finger pivot it gives $L = 55.24$ and $U = 65.18$.
+
+\paragraph{Conclusion.} Without a wall, (d) finds plans as good as the current planner's on the
+three cases without a table edge and the three with one. With a table edge it takes 2.5 to 4 times
+less Mosek time. Without one it takes about the current planner's time with one finger and three
+times it on the two-finger pivot. With the wall, no per-contact coupling finds a sequence that rounds. With
+two fingers the current planner rounds 2 of 11 sequences ($U = 35.88$), with 350\,s of Mosek time
+and 17.1\,GB, while (d) uses 28\,s and 2.9\,GB. With one finger neither the current planner nor any
+per-contact coupling finds a sequence that rounds. A tight model of the wall's wrench in
+the fingers' pairs, or pairs keyed by a table state and a wall state, is the open step.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions
