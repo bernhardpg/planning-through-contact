@@ -47,8 +47,8 @@ for free fingers. The combinations carry the object's costs and the force costs 
 contact, and the pairs carry only the costs of free fingers.
 """
 
-import heapq
 import itertools
+import logging
 import time
 from concurrent.futures import Executor, ProcessPoolExecutor
 from typing import Callable, Hashable, Iterable, NamedTuple
@@ -123,6 +123,8 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class RoundingCandidate(NamedTuple):
@@ -409,43 +411,61 @@ class ObjectGraphResult(NamedTuple):
     largest_flow_knot_points: list[npt.NDArray[np.float64]]
 
 
-class BranchAndBoundLeaf(NamedTuple):
-    """A full sequence of object states reached by plan_with_branch_and_bound_over_object_states:
-    the object graph's bound with the sequence fixed, and plan's outcome with the object's states
-    fixed to it, or None when no sequence of finger states fits it."""
+class TriedObjectSequence(NamedTuple):
+    """A sequence of object states taken from the object graph's flow by
+    plan_object_states_then_fingers: the object graph's relaxed cost of the solve it was taken
+    from, and plan's outcome with the object's states fixed to it, or None when no sequence of
+    finger states fits it."""
 
     object_states: list[ObjectState]
     object_graph_cost: float
     finger_plan: PlanResult | None
 
+    @property
+    def is_fine_relaxation_infeasible(self) -> bool:
+        """Whether plan's relaxation proves that no plan has these object states."""
+        return self.finger_plan is None or not np.isfinite(self.finger_plan.relaxed_cost)
 
-class BranchAndBoundResult(NamedTuple):
-    """The outcome of plan_with_branch_and_bound_over_object_states.
+    @property
+    def rounded_cost(self) -> float:
+        """The lowest cost of plan's rounded plans, or infinity if none rounded."""
+        if self.finger_plan is None:
+            return np.inf
+        return min(
+            (c.rounded.cost for c in self.finger_plan.candidates if c.rounded.success),
+            default=np.inf,
+        )
 
-    - root is the object graph's relaxation with no state fixed.
-    - best is the rounded plan of lowest cost, or None if no leaf rounded, and best_cost its cost
-      or infinity.
-    - lower_bound is the global lower bound when the search stopped, and stop_reason says why it
-      stopped: "gap", "no open nodes", "node limit" or "time limit".
-    - num_expanded_nodes counts the nodes whose children were made, and num_coarse_solves the
-      solves of the object graph, the root's included.
-    - leaves lists the leaves in the order they were reached. Each has one solve of plan.
-    - coarse_wall_time and fine_wall_time are the wall times spent on the object graph and on plan.
+
+class ObjectStatesThenFingersResult(NamedTuple):
+    """The outcome of plan_object_states_then_fingers.
+
+    - root is the object graph's first relaxation. Its relaxed cost is a lower bound on the cost of
+      every plan.
+    - best is the rounded plan of lowest cost, or None if none rounded, and best_cost its cost or
+      infinity.
+    - tried lists the sequences of object states in the order they were tried.
+    - stop_reason is "first plan", "time after first plan", "time limit", "no new sequence" or
+      "object graph infeasible".
+    - num_coarse_solves counts the solves of the object graph. coarse_mosek_time is MOSEK's
+      reported time summed over them, and fine_mosek_time over plan's relaxations and the
+      restrictions of its rounding. coarse_wall_time and fine_wall_time are the wall times spent
+      on the object graph, its build included, and on plan.
     """
 
     root: ObjectGraphResult
     best: RoundingCandidate | None
     best_cost: float
-    lower_bound: float
+    tried: list[TriedObjectSequence]
     stop_reason: str
-    num_expanded_nodes: int
     num_coarse_solves: int
-    leaves: list[BranchAndBoundLeaf]
+    coarse_mosek_time: float
+    fine_mosek_time: float
     coarse_wall_time: float
     fine_wall_time: float
 
 
-def plan_with_branch_and_bound_over_object_states(
+def plan_object_states_then_fingers(
     problem: VerticalPlaneProblem,
     num_segments: int,
     n: int,
@@ -456,118 +476,160 @@ def plan_with_branch_and_bound_over_object_states(
     num_sampled_paths: int,
     num_mosek_threads: int,
     num_rounding_processes: int,
-    gap_tolerance: float,
-    max_expanded_nodes: int,
+    seconds_after_first_plan: float,
     max_seconds: float,
-) -> BranchAndBoundResult:
-    """Searches the sequences of object states best first, bounding each set of sequences with the
-    object graph's relaxation of _object_graph_relaxation and placing the fingers with plan.
+) -> ObjectStatesThenFingersResult:
+    """Takes sequences of object states from the flow of the object graph's relaxation of
+    _object_graph_relaxation, and places the fingers on each with plan.
 
-    A node is a prefix of object states for segments 0, …, k − 1. Its bound is the object graph's
-    relaxed cost with the flow into the vertex of each state of the prefix fixed to 1, or infinity
-    if MOSEK does not succeed. Every plan uses one vertex per segment, so each plan whose object
-    states start with the prefix is feasible for that program, and the bound is at most its cost.
+    Each step solves the object graph, takes the sequence of its largest flow when every edge's
+    flow is 0 or 1, and otherwise samples one with sample_path, with the random seed 0, skipping
+    sequences already tried. plan then runs with the object's states fixed to the sequence, with
+    pairs, contact face sets when there are several fingers, and num_sampled_paths sampled
+    sequences. The sequences tried share one program cache, so a program that several of them need
+    is built once, and round in a pool of num_rounding_processes processes, each solving its
+    restrictions with num_mosek_threads MOSEK threads. The best rounded plan sets the upper bound.
 
-    - The open node of lowest bound is taken next. Its children add, for segment k, each state of
-      an edge of the object graph from the prefix's last vertex, or of a source edge when k = 0.
-      The children's plans partition the node's plans. A child with an infinite bound is dropped.
-    - A node with all num_segments states is a leaf: plan runs with the object's states fixed to
-      them, with pairs, contact face sets when there are several fingers, and num_sampled_paths
-      sampled sequences. The leaves share one program cache, so a program that several leaves
-      need is built once, and round in a pool of num_rounding_processes processes, each solving
-      its restrictions with num_mosek_threads MOSEK threads. The best rounded plan sets the
-      upper bound U.
-    - A node or leaf whose bound is at least U is dropped, since it holds no cheaper plan.
-    - The global lower bound is the lowest bound of the open nodes and of plan's relaxed cost of
-      the leaves, when below U. It is at most the cost of every plan cheaper than U.
+    After each sequence, the object graph gets the constraint Σₑ φₑ ≤ T, over the T + 1 edges e of
+    the sequence's path from the source to the target. It holds for every plan with other object
+    states, since such a plan leaves the path at some edge, and fails only for plans with exactly
+    these states. So the constraint removes only the tried sequence.
 
-    The search stops when (U − global lower bound) / U ≤ gap_tolerance, when no node is open, after
-    max_expanded_nodes expanded nodes, or after max_seconds.
+    The search stops at the first rounded plan if seconds_after_first_plan is 0, and otherwise
+    seconds_after_first_plan after it. It also stops after max_seconds, when the object graph
+    becomes infeasible, or when 100 samples give no new sequence. The object graph's first relaxed
+    cost is a lower bound on every plan's cost. The later ones are not, when a removed sequence
+    has plans that rounding missed.
     """
     start = time.time()
     relaxation = _object_graph_relaxation(
-        problem, num_segments, n, initial_pose, initial_finger_positions, target_pose,
-        allow_sliding, num_mosek_threads,
+        problem,
+        num_segments,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        allow_sliding,
+        num_mosek_threads,
     )
     coarse_wall_time = relaxation.build_wall_time
-    root_start = time.time()
-    root_result = MosekSolver().Solve(relaxation.prog, solver_options=relaxation.options)
-    coarse_wall_time += time.time() - root_start
-    root = _object_graph_result(relaxation, root_result)
-    num_coarse_solves = 1
-    next_states = _next_object_states_in_graph(relaxation.object_edges)
-    open_nodes: list[tuple[float, int, tuple[ObjectState, ...]]] = []
-    if root.relaxed_success:
-        open_nodes.append((root.relaxed_cost, 0, ()))
-    leaves: list[BranchAndBoundLeaf] = []
+    coarse_mosek_time = fine_mosek_time = fine_wall_time = 0.0
+    num_coarse_solves = 0
+    edges_by_vertices = {
+        (_vertex_key(edge.u), _vertex_key(edge.v)): edge for edge in relaxation.object_edges
+    }
+    rng = np.random.default_rng(0)
+    tried: list[TriedObjectSequence] = []
     best: RoundingCandidate | None = None
     best_cost = np.inf
-    num_expanded_nodes = 0
-    fine_wall_time = 0.0
+    first_plan_time: float | None = None
+    root: ObjectGraphResult | None = None
     program_cache: dict = {}
-
-    def lower_bound() -> float:
-        leaf_bounds = [
-            leaf.finger_plan.relaxed_cost
-            for leaf in leaves
-            if leaf.finger_plan is not None and leaf.finger_plan.relaxed_cost < best_cost
-        ]
-        return min([bound for bound, _, _ in open_nodes] + leaf_bounds, default=best_cost)
-
     with ProcessPoolExecutor(num_rounding_processes) as rounding_executor:
         while True:
-            open_nodes = [node for node in open_nodes if node[0] < best_cost]
-            heapq.heapify(open_nodes)
-            if not open_nodes:
-                stop_reason = "no open nodes"
+            coarse_start = time.time()
+            result = MosekSolver().Solve(relaxation.prog, solver_options=relaxation.options)
+            coarse_wall_time += time.time() - coarse_start
+            coarse_mosek_time += result.get_solver_details().optimizer_time
+            num_coarse_solves += 1
+            if root is None:
+                root = _object_graph_result(relaxation, result)
+            if not result.is_success():
+                stop_reason = "object graph infeasible"
                 break
-            if np.isfinite(best_cost) and (best_cost - lower_bound()) / best_cost <= gap_tolerance:
-                stop_reason = "gap"
+            sequence = _new_object_state_sequence(
+                relaxation.object_edges, result, rng, [t.object_states for t in tried]
+            )
+            if sequence is None:
+                stop_reason = "no new sequence"
                 break
-            if num_expanded_nodes >= max_expanded_nodes:
-                stop_reason = "node limit"
+            fine_start = time.time()
+            finger_plan = _plan_fingers(
+                problem,
+                sequence,
+                n,
+                initial_pose,
+                initial_finger_positions,
+                target_pose,
+                allow_sliding,
+                num_sampled_paths,
+                num_mosek_threads,
+                program_cache,
+                rounding_executor,
+            )
+            fine_wall_time += time.time() - fine_start
+            if finger_plan is not None:
+                fine_mosek_time += finger_plan.relaxed_mosek_time + sum(
+                    c.restriction.mosek_time for c in finger_plan.candidates
+                )
+            sequence_tried = TriedObjectSequence(sequence, result.get_optimal_cost(), finger_plan)
+            tried.append(sequence_tried)
+            _logger.info(
+                f"{time.time() - start:.0f}s: object L {result.get_optimal_cost():.4g}, "
+                f"fine relaxation infeasible {sequence_tried.is_fine_relaxation_infeasible}, "
+                f"rounded U {sequence_tried.rounded_cost:.4g} | {[s.name() for s in sequence]}"
+            )
+            if sequence_tried.rounded_cost < best_cost:
+                assert finger_plan is not None
+                best = min(
+                    (c for c in finger_plan.candidates if c.rounded.success),
+                    key=lambda c: c.rounded.cost,
+                )
+                best_cost = best.rounded.cost
+                first_plan_time = first_plan_time or time.time()
+            if first_plan_time is not None and (
+                time.time() - first_plan_time >= seconds_after_first_plan
+            ):
+                stop_reason = (
+                    "first plan" if seconds_after_first_plan == 0 else "time after first plan"
+                )
                 break
             if time.time() - start >= max_seconds:
                 stop_reason = "time limit"
                 break
-            bound, _, prefix = heapq.heappop(open_nodes)
-            if len(prefix) == num_segments:
-                fine_start = time.time()
-                finger_plan = _plan_fingers(
-                    problem, list(prefix), n, initial_pose, initial_finger_positions, target_pose,
-                    allow_sliding, num_sampled_paths, num_mosek_threads, program_cache,
-                    rounding_executor,
-                )
-                fine_wall_time += time.time() - fine_start
-                leaves.append(BranchAndBoundLeaf(list(prefix), bound, finger_plan))
-                if finger_plan is not None:
-                    rounded = [c for c in finger_plan.candidates if c.rounded.success]
-                    if rounded and min(c.rounded.cost for c in rounded) < best_cost:
-                        best = min(rounded, key=lambda c: c.rounded.cost)
-                        best_cost = best.rounded.cost
-                continue
-            num_expanded_nodes += 1
-            previous = prefix[-1] if prefix else None
-            for state in next_states[(len(prefix), previous)]:
-                child = prefix + (state,)
-                coarse_start = time.time()
-                child_bound = _cost_with_prefix_fixed(relaxation, child)
-                coarse_wall_time += time.time() - coarse_start
-                num_coarse_solves += 1
-                if child_bound < best_cost:
-                    heapq.heappush(open_nodes, (child_bound, num_coarse_solves, child))
-    return BranchAndBoundResult(
+            path = [None, *enumerate(sequence), None]
+            path_edges = [edges_by_vertices[(u, v)] for u, v in zip(path[:-1], path[1:])]
+            relaxation.prog.AddLinearConstraint(
+                sum(edge.phi for edge in path_edges) <= len(path_edges) - 1
+            )
+    assert root is not None
+    return ObjectStatesThenFingersResult(
         root=root,
         best=best,
         best_cost=best_cost,
-        lower_bound=lower_bound(),
+        tried=tried,
         stop_reason=stop_reason,
-        num_expanded_nodes=num_expanded_nodes,
         num_coarse_solves=num_coarse_solves,
-        leaves=leaves,
+        coarse_mosek_time=coarse_mosek_time,
+        fine_mosek_time=fine_mosek_time,
         coarse_wall_time=coarse_wall_time,
         fine_wall_time=fine_wall_time,
     )
+
+
+def _vertex_key(copy: VertexCopy | None) -> tuple[int, ObjectState] | None:
+    return None if copy is None else (copy.segment, copy.state)
+
+
+def _new_object_state_sequence(
+    object_edges: list[GraphEdge],
+    result: MathematicalProgramResult,
+    rng: np.random.Generator,
+    tried: list[list[ObjectState]],
+) -> list[ObjectState] | None:
+    """Returns the sequence of the largest flow if every edge's flow is within 1e-6 of 0 or 1 and
+    the sequence is not in tried. Otherwise returns the first of up to 100 sequences of
+    sample_path that is not in tried, or None."""
+    flows = np.array([result.GetSolution(edge.phi) for edge in object_edges])
+    if np.all(np.minimum(np.abs(flows), np.abs(flows - 1)) < 1e-6):
+        sequence = [copy.state for copy in follow_largest_flow(object_edges, result)]
+        if sequence not in tried:
+            return sequence
+    for _ in range(100):
+        sequence = [copy.state for copy in sample_path(object_edges, result, rng)]
+        if sequence not in tried:
+            return sequence
+    return None
 
 
 def plan_object_states(
@@ -584,8 +646,14 @@ def plan_object_states(
     """Solves the object graph's relaxation of _object_graph_relaxation, with the flow into the
     vertex of each state of object_state_sequence fixed to 1 if it is given."""
     relaxation = _object_graph_relaxation(
-        problem, num_segments, n, initial_pose, initial_finger_positions, target_pose,
-        allow_sliding, num_mosek_threads,
+        problem,
+        num_segments,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        allow_sliding,
+        num_mosek_threads,
     )
     _fix_prefix(relaxation, tuple(object_state_sequence or ()))
     return _object_graph_result(
@@ -627,8 +695,9 @@ def _object_graph_relaxation(
     _every_plan_slides_or_lifts. A vertex whose set MOSEK reports infeasible is left out.
 
     Argument for the bound. Take a plan of plan. Its object's states form a path of the object's
-    graph. In each segment s, every finger is in a state of its graph's segment s, so its wrench is
-    in the set of _summed_finger_wrench_sets_by_segment, and the plan's object point is feasible
+    graph. In each segment s, every finger is in a state of its graph's segment s and touches no
+    face on the table or against the wall, so the summed wrench is in the set of
+    _object_set_programs_by_segment for the vertex, and the plan's object point is feasible
     for the program of its vertex. The lift of the plan, with weight 1 on the sets of its vertices,
     is then feasible for the relaxation, and every added constraint holds for it, as the cited
     functions argue. Its flow into each vertex is 0 or 1. Its cost is the object's cost of the
@@ -646,7 +715,7 @@ def _object_graph_relaxation(
         object_states,
         num_segments,
         n,
-        _summed_finger_wrench_sets_by_segment(problem, num_segments, n, initial_finger_positions),
+        _contact_faces_by_segment(problem, num_segments, n, initial_finger_positions),
         initial_pose_values,
         target_pose_values,
         num_mosek_threads,
@@ -707,17 +776,6 @@ def _fix_prefix(relaxation: _ObjectGraphRelaxation, prefix: tuple[ObjectState, .
     return True
 
 
-def _cost_with_prefix_fixed(
-    relaxation: _ObjectGraphRelaxation, prefix: tuple[ObjectState, ...]
-) -> float:
-    """Returns the relaxed cost with the prefix fixed as _fix_prefix fixes it, or infinity if MOSEK
-    does not succeed."""
-    if not _fix_prefix(relaxation, prefix):
-        return np.inf
-    result = MosekSolver().Solve(relaxation.prog, solver_options=relaxation.options)
-    return result.get_optimal_cost() if result.is_success() else np.inf
-
-
 def _object_graph_result(
     relaxation: _ObjectGraphRelaxation, result: MathematicalProgramResult
 ) -> ObjectGraphResult:
@@ -738,20 +796,6 @@ def _object_graph_result(
             _knot_points_of_sets(result, relaxation.sets_by_segment, sequence) if sequence else []
         ),
     )
-
-
-def _next_object_states_in_graph(
-    object_edges: list[GraphEdge],
-) -> dict[tuple[int, ObjectState | None], list[ObjectState]]:
-    """Returns, for each segment s and state o, the states o′ of the edges from (s − 1, o) to
-    (s, o′), and for (0, None) the states of the source edges."""
-    next_states: dict[tuple[int, ObjectState | None], list[ObjectState]] = {}
-    for edge in object_edges:
-        if edge.v is None:
-            continue
-        previous = None if edge.u is None else edge.u.state
-        next_states.setdefault((edge.v.segment, previous), []).append(edge.v.state)
-    return next_states
 
 
 def _plan_fingers(
@@ -805,22 +849,16 @@ class _ObjectSetVariables(NamedTuple):
 _WrenchSet = tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]] | None
 
 
-def _summed_finger_wrench_sets_by_segment(
+def _contact_faces_by_segment(
     problem: VerticalPlaneProblem,
     num_segments: int,
     n: int,
     initial_finger_positions: npt.NDArray[np.float64],
-) -> list[_WrenchSet]:
-    """Returns, per segment, the convex hull of the summed force and torque, in B, that the
-    fingers can apply in that segment.
+) -> list[list[list[int]]]:
+    """Returns, per segment and finger, the faces of the contact states in the finger's graph in
+    that segment."""
 
-    Finger j can be in contact in segment s with the faces of the contact states in its graph's
-    segment s. The finger's set is the hull of _finger_wrench_points over those faces, which
-    contains 0, the wrench of a free finger. The fingers' summed wrench lies in the Minkowski sum
-    of their sets, which is the hull of the sums of one point per finger.
-    """
-
-    def contact_faces_by_segment(j: int) -> list[list[int]]:
+    def faces_by_segment(j: int) -> list[list[int]]:
         states, initial_states = _finger_graph_states_with_beyond_table_edge(
             problem, n, initial_finger_positions[j]
         )
@@ -834,21 +872,30 @@ def _summed_finger_wrench_sets_by_segment(
         )
         return [sorted({s.face_idx for s in segment if s.is_contact}) for segment in vertices]
 
-    faces = [contact_faces_by_segment(j) for j in range(problem.num_fingers)]
-    wrench_sets: list[_WrenchSet] = []
-    for segment in range(num_segments):
-        sums = np.zeros((1, 3))
-        for j in range(problem.num_fingers):
-            points = _finger_wrench_points(problem, faces[j][segment])
-            sums = (sums[:, None, :] + points[None, :, :]).reshape(-1, 3)
-            if len(sums) > 3 and np.linalg.matrix_rank(sums) == 3:
-                sums = sums[scipy.spatial.ConvexHull(sums).vertices]
-        if np.allclose(sums, 0):
-            wrench_sets.append(None)
-            continue
-        hull = scipy.spatial.ConvexHull(sums)
-        wrench_sets.append((hull.equations[:, :3], -hull.equations[:, 3]))
-    return wrench_sets
+    by_finger = [faces_by_segment(j) for j in range(problem.num_fingers)]
+    return [[faces[segment] for faces in by_finger] for segment in range(num_segments)]
+
+
+def _summed_finger_wrench_set(
+    problem: VerticalPlaneProblem, faces_by_finger: list[list[int]]
+) -> _WrenchSet:
+    """Returns the convex hull of the summed force and torque, in B, of the fingers when finger j
+    is free or touches one of faces_by_finger[j].
+
+    Each finger's set is the hull of _finger_wrench_points over its faces, which contains 0, the
+    wrench of a free finger. The summed wrench lies in the Minkowski sum of the fingers' sets,
+    which is the hull of the sums of one point per finger.
+    """
+    sums = np.zeros((1, 3))
+    for faces in faces_by_finger:
+        points = _finger_wrench_points(problem, faces)
+        sums = (sums[:, None, :] + points[None, :, :]).reshape(-1, 3)
+        if len(sums) > 3 and np.linalg.matrix_rank(sums) == 3:
+            sums = sums[scipy.spatial.ConvexHull(sums).vertices]
+    if np.allclose(sums, 0):
+        return None
+    hull = scipy.spatial.ConvexHull(sums)
+    return hull.equations[:, :3], -hull.equations[:, 3]
 
 
 def _finger_wrench_points(
@@ -902,36 +949,50 @@ def _object_set_programs_by_segment(
     object_states: list[ObjectState],
     num_segments: int,
     n: int,
-    wrench_sets: list[_WrenchSet],
+    contact_faces_by_segment: list[list[list[int]]],
     initial_pose_values: npt.NDArray[np.float64],
     target_pose_values: npt.NDArray[np.float64],
     num_mosek_threads: int,
 ) -> list[dict[ObjectState, StateProgram]]:
     """Returns, per segment, the program of _object_set_program of each object state whose set
-    MOSEK does not report infeasible, with the segment's wrench set.
+    MOSEK does not report infeasible.
 
+    - The wrench set of state o in segment s is _summed_finger_wrench_set over each finger's faces
+      of contact_faces_by_segment[s], without the faces that lie on the table or against the wall
+      in o. A finger touches no such face, since the finger-table and finger-wall constraints
+      keep it out of the table and the wall.
     - In the first segment, initial_pose_values fixes the pose at the first knot point.
     - In the last segment, target_pose_values fixes the pose at the last knot point.
     - When the linear equalities of every program of a segment fix the pose at the last knot point
       to one value, the next segment's programs fix it at their first knot point to that value.
 
-    Segments with the same fixed values and wrench set share one dict.
+    Segments with the same fixed values and contact faces share one dict.
     """
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
+    wrench_sets: dict[tuple, _WrenchSet] = {}
+
+    def wrench_set(faces_by_finger: list[list[int]], state: ObjectState) -> _WrenchSet:
+        excluded = _faces_on_table_or_wall(state)
+        reachable = tuple(tuple(f for f in faces if f not in excluded) for faces in faces_by_finger)
+        if reachable not in wrench_sets:
+            wrench_sets[reachable] = _summed_finger_wrench_set(problem, [list(f) for f in reachable])
+        return wrench_sets[reachable]
+
     first_pose = initial_pose_values
     cache: dict[tuple, dict[ObjectState, StateProgram]] = {}
     by_segment = []
     for segment in range(num_segments):
         last_pose = target_pose_values if segment == num_segments - 1 else None
-        wrench_set = wrench_sets[segment]
-        key = tuple(
-            None if values is None else tuple(np.round(values, 9))
-            for values in (first_pose, last_pose)
-        ) + (None if wrench_set is None else tuple(np.round(np.column_stack(wrench_set), 9).ravel()),)
+        faces_by_finger = contact_faces_by_segment[segment]
+        key = _round_values((first_pose, last_pose)) + (
+            tuple(tuple(faces) for faces in faces_by_finger),
+        )
         if key not in cache:
             programs = {
-                state: _object_set_program(problem, state, n, wrench_set, first_pose, last_pose)
+                state: _object_set_program(
+                    problem, state, n, wrench_set(faces_by_finger, state), first_pose, last_pose
+                )
                 for state in object_states
             }
             cache[key] = {

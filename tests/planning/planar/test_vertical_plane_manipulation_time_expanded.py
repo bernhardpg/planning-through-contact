@@ -19,7 +19,8 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation_time_e
     _contact_face_program,
     _every_plan_slides_or_lifts,
     _pose_values,
-    _summed_finger_wrench_sets_by_segment,
+    _contact_faces_by_segment,
+    _summed_finger_wrench_set,
     plan,
 )
 from planning_through_contact.planning.planar.multi_finger_pushing_time_expanded import (
@@ -292,19 +293,19 @@ def test_cut_on_paths_without_sliding_or_lifting_keeps_a_sliding_plan() -> None:
 
 def test_summed_finger_wrench_sets_hold_every_finger_wrench() -> None:
     """In the first segment every finger is free, so the set is {0}. In the third segment, two
-    fingers in contact with any faces, at any points, with forces in their friction cones, apply a
+    fingers in contact with faces their graphs allow, at any points, with forces in their friction cones, apply a
     summed wrench in the set."""
     problem = _box(num_fingers=2)
-    wrench_sets = _summed_finger_wrench_sets_by_segment(
-        problem, 3, 3, np.array([[0.0, 0.3], [-0.3, 0.05]])
-    )
-    assert wrench_sets[0] is None
-    A, b = wrench_sets[2]
+    faces = _contact_faces_by_segment(problem, 3, 3, np.array([[0.0, 0.3], [-0.3, 0.05]]))
+    assert _summed_finger_wrench_set(problem, faces[0]) is None
+    assert all(faces[2])
+    A, b = _summed_finger_wrench_set(problem, faces[2])
     rng = np.random.default_rng(0)
     for _ in range(1000):
         wrench = np.zeros(3)
-        for _ in range(2):
-            start, end, normal = problem.face(int(rng.integers(problem.num_faces)))
+        for finger_faces in faces[2]:
+            face = finger_faces[int(rng.integers(len(finger_faces)))]
+            start, end, normal = problem.face(face)
             tangent = np.array([-normal[1], normal[0]])
             point = start + rng.random() * (end - start)
             normal_force = rng.random() * FORCE_COMPONENT_BOUND / 2

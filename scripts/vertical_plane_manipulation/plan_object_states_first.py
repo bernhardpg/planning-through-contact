@@ -1,6 +1,6 @@
-"""Plans test cases of cases.py with plan_with_branch_and_bound_over_object_states: a best-first
-search over sequences of object states, bounded by the graph over the object's states only, with
-plan placing the fingers at each full sequence.
+"""Plans test cases of cases.py with plan_object_states_then_fingers: takes sequences of object
+states from the flow of the graph over the object's states only, places the fingers on each with
+plan, and removes a sequence from the graph when that fails.
 
 With --reference-run, the script first checks the bound: for every object sequence that plan
 rounded in that run of plan_cases_with_graph.py, it solves the object graph restricted to that
@@ -9,12 +9,13 @@ sequence and prints its bound L next to the rounded cost U. L ≤ U must hold.
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_object_states_first.py [--threads T] \
-        [--rounding-processes P] [--gap-tolerance G] [--max-nodes N] [--max-seconds S] \
+        [--rounding-processes P] [--seconds-after-first-plan T] [--max-seconds S] \
         [--reference-run RUN_FOLDER] [--only-check] [case ...]
 """
 
 import argparse
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
     plan_object_states,
-    plan_with_branch_and_bound_over_object_states,
+    plan_object_states_then_fingers,
 )
 
 ALLOW_SLIDING = True
@@ -48,12 +49,17 @@ def main() -> None:
         default=1,
         help="Worker processes that round the finger sequences, each with --threads MOSEK threads.",
     )
-    parser.add_argument("--gap-tolerance", type=float, default=0.01, help="Relative gap to stop at.")
-    parser.add_argument("--max-nodes", type=int, default=1000, help="Expanded nodes to stop at.")
-    parser.add_argument("--max-seconds", type=float, default=3600.0, help="Seconds to stop at.")
+    parser.add_argument(
+        "--seconds-after-first-plan",
+        type=float,
+        default=0.0,
+        help="Seconds to keep searching after the first rounded plan.",
+    )
+    parser.add_argument("--max-seconds", type=float, default=600.0, help="Seconds to stop at.")
     parser.add_argument("--reference-run", type=Path, help="A run folder of plan_cases_with_graph.py.")
     parser.add_argument("--only-check", action="store_true", help="Only check the bound.")
     arguments = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     cases = [c for c in all_cases() if not arguments.cases or c.name in arguments.cases]
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
@@ -111,8 +117,8 @@ def _check_bound(case: Case, reference_run: Path, threads: int) -> list[dict]:
 
 
 def _plan(case: Case, arguments: argparse.Namespace) -> dict:
-    """Plans the case by branch-and-bound and returns its run.json fields."""
-    result = plan_with_branch_and_bound_over_object_states(
+    """Plans the case and returns its run.json fields."""
+    result = plan_object_states_then_fingers(
         case.problem,
         len(case.object_states),
         NUM_KNOT_POINTS_PER_SEGMENT,
@@ -123,40 +129,31 @@ def _plan(case: Case, arguments: argparse.Namespace) -> dict:
         NUM_SAMPLED_PATHS,
         arguments.threads,
         arguments.rounding_processes,
-        arguments.gap_tolerance,
-        arguments.max_nodes,
+        arguments.seconds_after_first_plan,
         arguments.max_seconds,
     )
     root = result.root
-    gap = (result.best_cost - result.lower_bound) / result.best_cost
-    num_fine_solves = sum(leaf.finger_plan is not None for leaf in result.leaves)
+    gap = (result.best_cost - root.relaxed_cost) / result.best_cost
+    num_fine_solves = sum(t.finger_plan is not None for t in result.tried)
     print(
-        f"{case.name}: root L={root.relaxed_cost:.4g} mosek={root.relaxed_mosek_time:.2f}s "
-        f"vertices={root.num_vertices} edges={root.num_edges} | best U={result.best_cost:.4g} "
-        f"bound={result.lower_bound:.4g} gap={100 * gap:.2f}% stop={result.stop_reason} | "
-        f"expanded={result.num_expanded_nodes} coarse_solves={result.num_coarse_solves} "
-        f"leaves={len(result.leaves)} fine_solves={num_fine_solves} | "
-        f"coarse={result.coarse_wall_time:.1f}s fine={result.fine_wall_time:.1f}s",
+        f"{case.name}: U={result.best_cost:.4g} bound={root.relaxed_cost:.4g} gap={100 * gap:.1f}% "
+        f"stop={result.stop_reason} | coarse_solves={result.num_coarse_solves} "
+        f"fine_solves={num_fine_solves} | coarse_mosek={result.coarse_mosek_time:.1f}s "
+        f"fine_mosek={result.fine_mosek_time:.1f}s | coarse_wall={result.coarse_wall_time:.1f}s "
+        f"fine_wall={result.fine_wall_time:.1f}s | vertices={root.num_vertices} "
+        f"edges={root.num_edges}",
         flush=True,
     )
-    for leaf in result.leaves:
-        plan_result = leaf.finger_plan
-        rounded = [] if plan_result is None else [c for c in plan_result.candidates if c.rounded.success]
+    for tried in result.tried:
         print(
-            f"  leaf object L={leaf.object_graph_cost:.4g} "
-            + (
-                "no path through the graphs"
-                if plan_result is None
-                else f"fingers L={plan_result.relaxed_cost:.4g} rounded {len(rounded)} of "
-                f"{len(plan_result.candidates)} best U="
-                f"{min((c.rounded.cost for c in rounded), default=float('inf')):.4g}"
-            )
-            + f" | {_names(leaf.object_states)}",
+            f"  tried object L={tried.object_graph_cost:.4g} fine relaxation "
+            f"{'infeasible' if tried.is_fine_relaxation_infeasible else 'feasible'} "
+            f"U={tried.rounded_cost:.4g} | {_names(tried.object_states)}",
             flush=True,
         )
     best = result.best
     if best is None:
-        raise ValueError(f"No leaf of {case.name} rounded.")
+        raise ValueError(f"No sequence of {case.name} rounded.")
     n = NUM_KNOT_POINTS_PER_SEGMENT
     return {
         "problem": _problem_data(case),
@@ -193,34 +190,25 @@ def _plan(case: Case, arguments: argparse.Namespace) -> dict:
             "num_vertices": root.num_vertices,
             "num_edges": root.num_edges,
         },
-        "branch_and_bound": {
+        "search": {
             "best_U": _finite_or_none(result.best_cost),
-            "lower_bound": result.lower_bound,
+            "bound": root.relaxed_cost,
             "gap": gap,
             "stop_reason": result.stop_reason,
-            "num_expanded_nodes": result.num_expanded_nodes,
             "num_coarse_solves": result.num_coarse_solves,
-            "num_leaves": len(result.leaves),
             "num_fine_solves": num_fine_solves,
+            "coarse_mosek_time": result.coarse_mosek_time,
+            "fine_mosek_time": result.fine_mosek_time,
             "coarse_wall_time": result.coarse_wall_time,
             "fine_wall_time": result.fine_wall_time,
-            "leaves": [
+            "tried": [
                 {
-                    "object_states": _names(leaf.object_states),
-                    "object_L": leaf.object_graph_cost,
-                    "fingers_L": None
-                    if leaf.finger_plan is None
-                    else _finite_or_none(leaf.finger_plan.relaxed_cost),
-                    "best_U": None
-                    if leaf.finger_plan is None
-                    else _finite_or_none(
-                        min(
-                            (c.rounded.cost for c in leaf.finger_plan.candidates if c.rounded.success),
-                            default=float("inf"),
-                        )
-                    ),
+                    "object_states": _names(tried.object_states),
+                    "object_L": tried.object_graph_cost,
+                    "fine_relaxation_infeasible": tried.is_fine_relaxation_infeasible,
+                    "best_U": _finite_or_none(tried.rounded_cost),
                 }
-                for leaf in result.leaves
+                for tried in result.tried
             ],
         },
     }
