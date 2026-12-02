@@ -23,8 +23,8 @@ the object and each finger can keep their own time-expanded graph of states, as 
 relaxation (the convex restriction) solved all five test cases, and SNOPT rounded all of them,
 with gaps from 0 to 16.5 \%. The relaxation needs the products of linear constraints: without them
 it tips the box with no finger force, and SNOPT fails. The graph over states, with sliding and
-several fingers, chooses its own sequences and finds plans on all five cases, with gaps of 0 to
-15.8\,\% where Mosek converges (Section~\ref{sec:tightness}).
+several fingers, chooses its own sequences and finds plans on all five cases. Mosek reports
+optimal on all five, and the gaps are 0 to 18.6\,\% (Section~\ref{sec:tightness}).
 
 \section{Model}
 
@@ -337,16 +337,19 @@ on a shared machine. Paths are relative to \path{SCRIPT_OUTPUTS/}, and $G$ stand
   \hline
   pivot, one finger & 55.34 & optimal & 65.71 & 4 of 4 & 80.94 \\
   pivot, two fingers & 33.11 & optimal & 33.16 & 2 of 2 & 63.08 \\
-  slide the box & 1.248 & optimal & 1.279 & 9 of 11 & \\
+  slide the box & 1.248 & optimal & 1.279 & 8 of 11 & \\
   grasp and lift & 5.25 & optimal & 5.25 & 4 of 4 & \\
-  pick up the card & 1.012 & not optimal & 0.948 & 1 of 11 & 1.228
+  pick up the card & 0.733 & optimal & 0.901 & 2 of 11 & 1.228
 \end{tabular}
 \end{center}
 
-The run is \path{G/2026-12-01_21-36-45}. Mosek takes 0.4 to 24\,s, and building the program
-7 to 101\,s, most of it in the solves that drop infeasible pairs and sets. The card's $L$ is not
-a bound, since Mosek did not converge (below). On the other four cases the gap $(U - L)/U$ is
-15.8\,\%, 0.15\,\%, 2.4\,\% and 0\,\%.
+The run is \path{G/2026-12-01_23-29-47}. Mosek takes 0.35 to 56\,s, and building the program
+7 to 105\,s, most of it in the solves that drop infeasible pairs and sets. The gap $(U - L)/U$ is
+15.8\,\%, 0.16\,\%, 2.4\,\%, 0\,\% and 18.6\,\%. We made the runs in the paragraphs on the
+orientation of a face on the table, the transition check, one finger per pair and the bounds on the
+second moments, and in the list of what did not help, without the cap $D_{\max}$ of the paragraph
+on small entries in the moment matrices. In those runs Mosek did not reach an optimal status on the
+card, so the card's $L$ there is not a bound.
 
 \paragraph{The orientation of a face on the table.} With sliding, the one-finger pivot had
 $L = 43.85$ and no sampled sequence rounded (0 of 3). The largest flow pressed the left face with
@@ -403,24 +406,52 @@ Mosek not optimal, and no sequence rounded (0 of 11)
 \begin{tabular}{rrlrr}
   segments & graph $L$ & Mosek & best $U$ & sequences rounded \\
   \hline
-  4 & 55.43 & not optimal & -- & 0 of 11 \\
-  5 & 0.863 & not optimal & 0.902 & 5 of 11 \\
-  6 & 1.012 & not optimal & 0.948 & 1 of 11
+  4 & 55.42 & optimal & -- & 0 of 11 \\
+  5 & 0.860 & optimal & 0.902 & 4 of 11 \\
+  6 & 0.733 & optimal & 0.901 & 2 of 11
 \end{tabular}
 \end{center}
-The runs are \path{V/card_4_segments/2026-12-01_21-42-51},
-\path{V/card_5_segments/2026-12-01_21-36-45} and \path{G/2026-12-01_21-36-45}. With 5 segments the
-best plan follows the largest pair weights: finger 0 drags the card by its top face until it
-overhangs the edge, finger 1 moves past the edge under the card, and the two fingers pinch and
-lift it, at $U = 0.902$. The hand-picked plan with 6 segments costs 1.228. With 4 segments no
-sequence rounds.
+The runs are \path{V/card_4_segments/2026-12-01_23-42-16},
+\path{V/card_5_segments/2026-12-01_23-34-16} and \path{G/2026-12-01_23-29-47}. With 5 and 6
+segments the best plan follows the largest pair weights: finger 0 drags the card by its top face
+until it overhangs the edge, finger 1 moves past the edge under the card, and the two fingers pinch
+and lift it, at $U = 0.902$ and $U = 0.901$. The gaps are 4.6\,\% and 18.6\,\%, from the
+unrounded values. The hand-picked
+plan with 6 segments costs 1.228. With 4 segments no sequence rounds.
 
-\paragraph{Mosek on the card.} With 6 segments the program has 123{,}483 scalar variables,
-3{,}575 positive semidefinite matrices and 467{,}835 constraints. Mosek stops after 35 iterations
-and 23.8\,s with status unknown, at a primal objective of 1.012 with constraint violation
-$7 \times 10^{-3}$, and a dual objective of 0.589 with a dual norm of $6 \times 10^5$
-(\path{G/2026-12-01_21-42-10/mosek.log}). Neither number is a certified bound. We have not found
-what keeps Mosek from converging.
+\paragraph{Small entries in the moment matrices.} With 6 segments the card's program has
+123{,}483 scalar variables, 3{,}575 positive semidefinite matrices and 467{,}835 constraints.
+Without the cap $D_{\max}$ below, Mosek stopped after 35 iterations and 23.8\,s with status
+unknown, at a primal objective of 1.012 with constraint violation $7 \times 10^{-3}$, and a dual
+objective of 0.589 with a dual norm of $6 \times 10^5$ (\path{G/2026-12-01_21-42-10/mosek.log}).
+That run's best plan cost $U = 0.948$, so the primal objective was not a lower bound.
+
+The relaxation writes the variables $x_g$ of a group as $x_g = x^*_g + N_g u + V_g v$, where the
+columns of $N_g$ span the rows of $N$ for $x_g$, and $S_g \succeq 0$ is the moment matrix of
+$(1, u)$. Here $N$ is a basis of the affine set of the linear equalities, scaled so that the
+columns of $\mathrm{diag}(D)^{-1} N$ are orthonormal. For each variable $x_i$, let $m_i$ be the
+smallest, over the bounding boxes on $x_i$, of the largest absolute finite bound. Without a cap,
+$D_i = m_i$. The force components are bounded by 20 or 40\,N, but the card weighs 0.196\,N. The
+coordinates of $u$ along the card's forces are then near $5 \times 10^{-3}$, and their second
+moments near $3 \times 10^{-5}$, beside $S_g[0, 0] = 1$. We take these small entries to be why
+Mosek stopped with status unknown. The relaxation sets $D_i = \min(m_i, D_{\max})$, with
+$D_{\max} = 1$. The cap only changes the bases $N$ and $N_g$, whose columns span the same spaces
+for every $D$. In exact arithmetic, the set of $x$ and of moments of $x$ that the relaxation allows,
+and so $L$, do not depend on $D$. In floating point, the rank decisions of the relaxation's
+construction can depend on $D$.
+
+With the cap, Mosek reports optimal on all five cases and on the card with 4, 5 and 6 segments. On
+the four cases other than the card, $L$ and $U$ are the same with and without the cap (without it:
+\path{G/2026-12-01_21-36-45}). On the card with 6 segments, Mosek takes 55.9\,s and gives
+$L = 0.733$ with the cap, and takes 24.3\,s and gives 1.012 (not optimal) without it, in
+\path{G/2026-12-01_21-36-45}. With 5 segments, Mosek takes 11.0\,s and gives $L = 0.860$ with the
+cap, and takes 15.5\,s and gives 0.863 (not optimal) without it, in
+\path{V/card_5_segments/2026-12-01_21-36-45}. With 4 segments, Mosek gives $L = 55.42$ (optimal)
+with the cap, and 55.43 (not optimal) without it, in \path{V/card_4_segments/2026-12-01_21-42-51}.
+On the five cases and the card with 5 segments, placing each group's row $S_g[0, 0] = 1$ next to
+its first-moment rows, instead of all rows $S_g[0, 0] = 1$ first, gives the same $L$, statuses and
+best $U$ with the cap (\path{V/rows_of_each_group_together/2026-12-01_23-36-09},
+\path{V/rows_of_each_group_together/2026-12-01_23-40-26}).
 
 \paragraph{What did not help.} The runs on the one-finger pivot from before the orientation fix
 also predate the transition check, and some tied second moments across segments, so their $L$

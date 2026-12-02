@@ -4,6 +4,7 @@ import pytest
 from pydrake.solvers import MathematicalProgram, MosekSolver, SolutionResult
 from pydrake.symbolic import Variables
 
+from planning_through_contact.convex_relaxation import equality_coordinate_moment_relaxation
 from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
     make_relaxation,
 )
@@ -70,6 +71,19 @@ def test_bound_is_below_the_optimal_cost():
     assert result.is_success()
     costs = [_cost(xbar) for xbar in _feasible_points(200)]
     assert result.get_optimal_cost() <= min(costs) + 1e-6
+
+
+def test_capping_D_leaves_the_optimal_cost_unchanged(monkeypatch: pytest.MonkeyPatch):
+    """The relaxation's optimal cost is the same with D_i = min(m_i, D_MAX) and with D_i = m_i, where
+    m_i is the smallest nonzero magnitude of a bounding box on x_i. The cap changes D_i for a, b, c
+    and e, whose bounding boxes have magnitude above 1. D only picks the basis of the affine set, so
+    in exact arithmetic the optimal cost does not depend on D."""
+    prog, groups = _bilinear_program()
+    capped = MosekSolver().Solve(make_relaxation(prog, groups, "pivot"))
+    monkeypatch.setattr(equality_coordinate_moment_relaxation, "D_MAX", np.inf)
+    uncapped = MosekSolver().Solve(make_relaxation(prog, groups, "pivot"))
+    assert capped.is_success() and uncapped.is_success()
+    assert capped.get_optimal_cost() == pytest.approx(uncapped.get_optimal_cost(), abs=1e-6)
 
 
 def test_unsupported_constraint_raises():

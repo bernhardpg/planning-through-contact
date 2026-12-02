@@ -6,8 +6,14 @@ Let x ∈ Rⁿ be the program's variables. The linear equalities define the affi
     {x : the linear equalities hold} = {x* + N w}
 
 where N has full column rank. For a bounding box on x_i, let its magnitude be the largest absolute
-value of its finite bounds. Let D_i be the smallest nonzero magnitude of a bounding box on x_i, or 1
-if there is none. The columns of diag(D)⁻¹ N are orthonormal.
+value of its finite bounds. Let m_i be the smallest nonzero magnitude of a bounding box on x_i, or 1
+if there is none, and let
+
+    D_i = min(m_i, D_MAX)
+
+The columns of diag(D)⁻¹ N are orthonormal. D only picks the bases N and N_g below, whose columns
+span the same spaces for every D. In exact arithmetic, the set of x and of moment matrices
+T_g S_g T_gᵀ below that the relaxation allows is then the same for every D.
 
 Let B be the set of pairs (i, j) such that x_i x_j appears in a quadratic constraint. A cost term is
 a set of variables connected by the nonzero entries of the Hessian of one quadratic cost. A variable
@@ -64,6 +70,13 @@ RANK_TOL = 1e-9
 ZERO_COEFFICIENT = 1e-12
 # A convex quadratic cost ½ xᵀQx gets Q + RIDGE · max(1, maxᵢⱼ |Qᵢⱼ|) I.
 RIDGE = 1e-10
+# The cap D_MAX on every D_i of the module docstring.
+#
+# NOTE: A variable near 0.2 whose bounding box has magnitude 40 has a coordinate near 0.2 / 40 = 5e-3
+# when D_i = 40, and a second moment near 3e-5 in S_g, beside S_g[0, 0] = 1. MOSEK can stop with
+# status unknown on programs with such entries. With D_i ≤ 1, the coordinate is at least the
+# variable's value.
+D_MAX = 1.0
 
 
 class QuadraticCostPart(NamedTuple):
@@ -129,9 +142,6 @@ def make_relaxation(
     num_z = offset
     rows = _Rows(num_z)
 
-    # NOTE: MOSEK's solution status depends on the order of the rows. The rows S_g[0, 0] = 1 of all
-    # groups come before the first-moment rows. With each group's rows together, MOSEK stops short
-    # of an optimal status on some programs.
     for group in groups:
         rows.add(np.eye(1, group.num_s), np.ones(1), group.s_cols(), equality=True)
     for group in groups:
@@ -496,8 +506,9 @@ def affine_set(
     """Returns (x*, N, D) with {x : aᵀx = b for every row [−b, a] of H} = {x* + N w}.
 
     For a bounding box of prog on x_i, let its magnitude be the largest absolute value of its finite
-    bounds. D_i is the smallest nonzero magnitude of a bounding box on x_i, or 1 if there is none. The columns of diag(D)⁻¹ N are orthonormal. index maps a
-    variable's id to its index in x, and n is the length of x.
+    bounds. Let m_i be the smallest nonzero magnitude of a bounding box on x_i, or 1 if there is
+    none. Then D_i = min(m_i, D_MAX), and the columns of diag(D)⁻¹ N are orthonormal. The argument
+    index maps a variable's id to its index in x, and n is the length of x.
     """
     A_eq, b_eq = H[:, 1:], -H[:, 0]
     xstar = np.linalg.lstsq(A_eq, b_eq, rcond=None)[0]
@@ -518,6 +529,7 @@ def affine_set(
             if magnitude > 0:
                 D[i] = min(D[i], magnitude) if has_bound[i] else magnitude
                 has_bound[i] = True
+    D = np.minimum(D, D_MAX)
     return xstar, D[:, None] * scipy.linalg.null_space(A_eq * D[None, :], rcond=RANK_TOL), D
 
 
