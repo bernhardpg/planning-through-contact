@@ -74,7 +74,8 @@ TABLE_FORCE_COMPONENT_BOUND = 20.0
 class VerticalPlaneProblem:
     """A convex polygon on a table in a vertical plane, with fingers and quasi-static balance.
 
-    Forces are in newtons, so force_scale is 1. Positions are bounded by workspace_half_width in
+    object_vertices are the polygon's vertices in the object frame B, counterclockwise. The origin
+    of B is the center of mass, which may be anywhere inside the polygon. Forces are in newtons, so force_scale is 1. Positions are bounded by workspace_half_width in
     each coordinate. The table ends at x = table_edge_x, which may be infinite. The cost weights
     multiply the squared terms of the cost between consecutive knot points: the object's
     displacement and change in (cos θ, sin θ), each finger's displacement in B, and the finger and
@@ -96,6 +97,31 @@ class VerticalPlaneProblem:
     force_weight: float
     table_force_weight: float
     force_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        """Raises unless the vertices c₀, …, c_{F−1} are counterclockwise, the polygon is strictly
+        convex, and the center of mass, the origin of B, is strictly inside it.
+
+        With dᵢ = cᵢ₊₁ − cᵢ, the polygon is counterclockwise and strictly convex if and only if
+        dᵢ × dᵢ₊₁ > 0 for every i and the dᵢ turn once around. The origin is strictly inside if
+        and only if nᵢᵀcᵢ > 0 for every face i, where nᵢ is the outward unit normal of face i.
+        """
+        directions = np.roll(self.object_vertices, -1, axis=0) - self.object_vertices
+        next_directions = np.roll(directions, -1, axis=0)
+        turns = directions[:, 0] * next_directions[:, 1] - directions[:, 1] * next_directions[:, 0]
+        # The sum of the turning angles is 2π for a convex polygon traced once counterclockwise.
+        angles = np.arctan2(turns, np.sum(directions * next_directions, axis=1))
+        if np.any(turns <= 0) or not np.isclose(np.sum(angles), 2 * np.pi):
+            raise ValueError(
+                "object_vertices must be the vertices of a strictly convex polygon, in "
+                f"counterclockwise order. Got {self.object_vertices.tolist()}."
+            )
+        if any(self.face(i)[2] @ self.face(i)[0] <= 0 for i in range(self.num_faces)):
+            raise ValueError(
+                "The center of mass, the origin of the object frame, must be strictly inside the "
+                f"polygon. Shift object_vertices by the center of mass. Got "
+                f"{self.object_vertices.tolist()}."
+            )
 
     @property
     def num_faces(self) -> int:

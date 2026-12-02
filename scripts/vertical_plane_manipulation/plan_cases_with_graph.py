@@ -43,6 +43,9 @@ CASES_IN_GRAPH = [
     "slide_box",
     "grasp_and_lift_box",
     "pick_up_card",
+    "tip_triangle",
+    "roll_hexagon",
+    "tip_trapezoid",
 ]
 ALLOW_SLIDING = True
 PAIRWISE_COUPLING_SETTINGS = [True]

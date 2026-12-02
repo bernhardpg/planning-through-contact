@@ -33,7 +33,8 @@ From the repo root, with `.venv/bin/python` and `PYTHONPATH=.`:
   sequence of states, with three relaxations. Add `scripts/vertical_plane_manipulation` to
   `PYTHONPATH`.
 - `scripts/vertical_plane_manipulation/plan_cases_with_graph.py`: the graph over states, which
-  chooses the sequences itself, on the five test cases.
+  chooses the sequences itself, on the test cases of `cases.py`, a box, a card, a
+  triangle, a hexagon and a trapezoid.
 - `scripts/spatial_manipulation/plan_with_graph.py [--two-fingers] [case[=T] ...]`: the graph over
   the cube's states on the 3D cases. Add `scripts/spatial_manipulation` to `PYTHONPATH`.
 - `scripts/vertical_plane_manipulation/make_eval_page.py <run folder>`: an interactive page of a
