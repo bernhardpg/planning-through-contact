@@ -664,6 +664,125 @@ changes $L$ by at most $10^{-4}$, since every path there already ends off the ta
 no sequence rounds, and the restriction to the sequence of largest flow has no solution. Building the program takes 69 to 77\,s on the
 variants with the cut and 77 to 102\,s without it, on a shared machine.
 
+\section{Planning the object first}
+\label{sec:object_first}
+
+\paragraph{Method.} \texttt{plan\_object\_states} solves the relaxation of the object's graph
+alone, without the fingers' graphs and without pairs. Each object vertex has one set, as a pair
+of \texttt{plan} has, holding the object's program. The fingers enter only through $F$ and $\tau$
+at each knot point, which must lie in a convex set $\mathcal{W}_s$ that holds every summed wrench
+the fingers can apply in segment $s$. \texttt{plan\_object\_states\_then\_fingers} then runs
+\texttt{plan} with the object's states fixed to each of up to 5 of the object graph's sequences:
+the one of largest flow, those sampled from the flows, and, since the flows were integral in every
+case, the sequences one segment away from the first, in increasing order of the object graph's
+bound with the object's states fixed to them. \texttt{plan} with the object's states fixed has a
+graph over the fingers' states only, and rounds with SNOPT as usual, with up to 10 sampled
+sequences. The script is \path{scripts/vertical_plane_manipulation/plan_object_states_first.py}.
+
+\paragraph{The set of the fingers' wrenches.} Let $w = (f, \tau) \in \mathbb{R}^3$ be the force and
+torque, in B, of one finger. In contact with face $i$ at the point $c$ on the face, $f$ lies in the
+friction cone of face $i$ with $|f_r| \le 20$ for each entry $r$, a polygon $C_i$, and
+$\tau = c \times f$. For a fixed $f$, $\tau$ is linear in $c$, so it lies between $c_i \times f$
+and $c_{i+1} \times f$. So the wrenches of face $i$ lie in the convex hull of the points
+$(g, c_i \times g)$ and $(g, c_{i+1} \times g)$ over the vertices $g$ of $C_i$. Let $\Phi_{j,s}$ be
+the faces of the contact states in finger $j$'s graph in segment $s$, and $W_{j,s}$ the convex hull
+of these points over $i \in \Phi_{j,s}$ and of $0$, the wrench of a free finger. Then
+$\mathcal{W}_s = W_{0,s} + \dots + W_{J-1,s}$, the Minkowski sum, which is the convex hull of the
+sums of one point per finger. Since every finger starts free, $\mathcal{W}_0 = \{0\}$. Each vertex
+set also holds $F$ and $\tau$ in $\mathcal{W}_s$ at every knot point, as linear inequalities from
+the hull's facets.
+
+\paragraph{Why it is a relaxation of \texttt{plan}.} Take a plan of \texttt{plan}. Its object's
+states form a path of the object's graph, and in each segment $s$ each finger $j$ is in a state of
+its graph's segment $s$, so its wrench lies in $W_{j,s}$ and the summed wrench in $\mathcal{W}_s$.
+The plan's object point in each segment is then feasible for its vertex's set, and its lift is
+feasible for the relaxation. The other constraints, the orientation of a face on the table, the
+fixed poses carried forward, the ties of the pose's second moments across segments and the cut of
+Section~\ref{sec:slide_cut}, hold for every plan, as for \texttt{plan}. The finger-table
+constraint and the finger's fixed contact point within a segment are left out, which only enlarges
+the set. The fingers' displacement costs are nonnegative and are left out. Their force costs are
+replaced by $(w/J) \|F_k\|^2$, where $w$ is the force weight, since
+$\sum_j w \|f_{jk}\|^2 \ge (w/J) \|\sum_j f_{jk}\|^2$ by the Cauchy--Schwarz inequality. So the
+object graph's bound $L$ is at most the cost of every plan. As a check, the object graph restricted
+to the object sequence of each plan rounded by the current planner gave $L \le U$: $42.12 \le 65.71$
+and $62.29 \le 80.84$ for the pivot with one finger, $32.10 \le 33.16$ with two, $0.5917 \le 0.7972$,
+$0.6826 \le 0.8735$, $0.6230 \le 0.8495$ and $0.6666 \le 1.213$ for the card, and
+$32.17 \le 35.88$ and $24.25 \le 47.96$ for the wall with two fingers.
+
+\paragraph{Results.} With Mosek on 4 threads, run one at a time
+(\path{SCRIPT_OUTPUTS/vertical_plane_manipulation_object_states_first/2026-12-02_12-49-59} to
+\path{2026-12-02_12-54-24}). $L$ is the object graph's bound and $L_{\text{cur}}$ that of
+\texttt{plan}, the current planner. ``Fingers'' is the wall time of \texttt{plan} with the object's
+states fixed, summed over the 5 sequences, and ``rounded'' counts the sequences with at least one
+rounded plan. $U$ is the best rounded cost, and $U_{\text{cur}}$ and ``Mosek cur'' are the current
+planner's.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrrr}
+  case & $L$ & $L_{\text{cur}}$ & Mosek & Mosek cur & graph & fingers & rounded & $U$ & $U_{\text{cur}}$ \\
+  \hline
+  pivot, 1 finger & 42.12 & 55.49 & 0.37\,s & 1.4\,s & 29 / 103 & 17\,s & 4 of 5 & 65.71 & 65.71 \\
+  pivot, 2 fingers & 32.10 & 33.11 & 0.55\,s & 11.6\,s & 38 / 153 & 69\,s & 5 of 5 & 33.16 & 33.16 \\
+  card & 0.5732 & 0.7814 & 1.87\,s & 46.7\,s & 73 / 386 & 162\,s & 4 of 5 & 0.7972 & 0.7972 \\
+  wall, 2 fingers & 21.99 & 24.69\textsuperscript{*} & 44.3\,s & 350\,s & 393 / 3006 & 114\,s & 4 of 5 & 27.45 & 35.88
+\end{tabular}
+\end{center}
+\textsuperscript{*}Mosek did not report optimal. ``Graph'' gives the object graph's vertices and
+edges. The best $U$ came from the first sequence, except on the card, where it came from the
+third. The whole run took 21, 74, 171 and 258\,s of wall time, including building the programs
+and ranking the neighbours (1 to 77\,s). On the wall case the run's peak memory was 3.6\,GB,
+against 17.1\,GB for the current planner, and its plan costs 23\% less than the current
+planner's, since the current planner's relaxation did not converge and its 11 sampled sequences
+did not include this one. On the card, one infeasible sequence took 47\,s of Mosek time with 4
+threads, against 3\,s with 1.
+
+\paragraph{Where the object graph misleads.} Three of the 20 object sequences gave no plan. The
+second sequence of the one-finger pivot slides the box in segment 1 ($L = 42.49$ against $42.12$
+for the first), and the second of the card lifts it off the table in segment 3, one segment
+early. For both, Mosek reported the relaxation with the fingers infeasible. The third sequence
+of the wall case slides the box in segment 1. Its relaxation with the fingers gave $L = 31.01$,
+but none of its 11 finger sequences rounded. In each, the object graph lets the summed wrench do
+what one or two fingers at fixed contact points, above the table, cannot. On the card, the
+largest flow of the object graph rounds to $U = 0.898$, and the plan of the current planner,
+$U = 0.7972$, came from the third sequence, so the object graph's ranking is not reliable when the
+bounds of the sequences differ by a few percent.
+
+\paragraph{One face per finger.} With $\mathcal{W}_s$ the hull over all faces, the relaxed plans
+of the one-finger pivot and the wall case apply about 0.1\,N with $\tau \approx -0.075$\,N\,m, a
+torque that one finger cannot apply with that force: the hull mixes pushes on opposite faces. To
+remove the mixing, each finger $j$ gets, at each object vertex $(s, o)$, one set per pair
+$(o, \varphi)$, where $\varphi$ is a face finger $j$ can touch in segment $s$ or free. The set
+holds the object's program with $(F, \tau)$ in the hull of the sums of finger $j$'s points on face
+$\varphi$ alone (or 0) and every other finger's points over all its faces. For each finger, the
+pairs of $o$ have weights and points that sum to the flows and copies of $o$'s incoming edges, as
+the pairs of \texttt{plan} do, and the first finger's pairs carry the costs. A plan puts weight 1
+on the pair of each finger's face, so this is still a relaxation, and the $L \le U$ check held on
+all 10 sequences. The number of sets grows as $J (F + 1)$ times the number of object vertices,
+linear in the number of fingers $J$, where $F$ is the number of faces: 72, 279, 602 and 3{,}496
+sets on the four cases, against 28, 38, 73 and 393 vertices. The bound barely moved: 42.54 against
+42.12 on the one-finger pivot, and unchanged at 32.10, 0.5732 and 21.99 on the others, while Mosek
+took 0.37, 1.33, 3.07 and 92.1\,s instead of 0.25, 0.37, 1.15 and 27.1\,s, and ranking the
+wall case's neighbours took 397\,s instead of 77\,s. The relaxed one-finger plan now pushes the box
+up from its bottom face, which the finger-table constraint forbids while the box pivots on a
+corner, as in Figure~\ref{fig:under}. Leaving the bottom face out of the pivoting states on that
+case, a diagnosis and not a valid constraint, raises $L$ from 42.54 to 52.01, against 55.49 for
+\texttt{plan}. So most of the remaining gap comes from the finger-table constraint, not from
+mixing faces. \texttt{plan\_object\_states} therefore keeps the hull over all faces,
+which gives the same bound on three of the four cases at a third to a quarter of the Mosek time. The runs are \path{SCRIPT_OUTPUTS/vertical_plane_manipulation_object_states_first/2026-12-02_13-19-37},
+\path{_13-20-01}, \path{_13-21-10} and \path{_13-24-08}.
+
+\paragraph{Limitations.} The object graph's bound is lower than the current planner's: 42.12
+against 55.49 with one finger, where the finger has to reach the left face and press it from a
+fixed point. The set $\mathcal{W}_s$ is per knot point and so does not see that a finger's contact
+point is fixed within a segment, or which faces the fingers can reach without entering the table.
+The flows were integral in every case, so the further sequences come from the neighbours of the
+first, not from the flows, and a plan two segments away from the first sequence is never tried.
+The ranking of the neighbours solves the object graph once per neighbour, which took 77\,s of the
+wall case's run. The wall case uses the wall model of the branch
+\texttt{experimental/contact-wall}, merged into this branch's working tree.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions

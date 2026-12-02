@@ -6,6 +6,8 @@ object's center of mass. The object has vertices c₀, …, c_{F−1} in B, coun
 goes from cᵢ to cᵢ₊₁. Its pose is (p, cos θ, sin θ) with rotation R, so corner c is at p + R c,
 which is linear in (p, cos θ, sin θ).
 
+Optionally, a vertical wall at x = x_w bounds the space on the right, so every corner has x ≤ x_w.
+
 Object states. The object touches the table in one of four ways:
 - flat on face i: the corners cᵢ and cᵢ₊₁ are on the table
 - pivoting on corner i: the corner cᵢ is on the table
@@ -15,23 +17,33 @@ Object states. The object touches the table in one of four ways:
 and the contacts stick (the contact points keep their x) or slide in the direction ±x. A corner on
 the table is at height 0 with x ≤ x_e. Every corner stays at or above height 0.
 
+With a wall, the object also touches the wall in one of three ways:
+- a face i against the wall: the corners cᵢ and cᵢ₊₁ are at x = x_w
+- a corner i against the wall: the corner cᵢ is at x = x_w
+- not touching the wall
+and the wall contacts stick (the contact points keep their height) or slide in the direction ±z.
+
 Table forces. Each contact gets a force λ = (λ_t, λ_n) in W with λ_n ≥ 0. Sticking,
 |λ_t| ≤ μ_T λ_n. Sliding in the direction d = ±1, λ_t = −d μ_T λ_n, where μ_T is the friction
-coefficient of the table.
+coefficient of the table. A corner against the wall gets a force λ = (λ_x, λ_z) in W with
+λ_x ≤ 0. Sticking, |λ_z| ≤ −μ_w λ_x. Sliding in the direction d = ±1 along z, λ_z = d μ_w λ_x,
+where μ_w is the friction coefficient of the wall.
 
 Force balance. With F and τ the summed force and torque of the fingers on the object, in B,
 
-    F + Rᵀ(Σ_c λ_c + λ_e + m g) = 0
-    τ + Σ_c c × (Rᵀ λ_c) + (e − p) × λ_e = 0
+    F + Rᵀ(Σ_c λ_c + Σ_c λ_w,c + λ_e + m g) = 0
+    τ + Σ_c c × (Rᵀ λ_c) + Σ_c c × (Rᵀ λ_w,c) + (e − p) × λ_e = 0
 
-where λ_c are the forces at the corners on the table, λ_e the force at the edge point, and
+where λ_c are the forces at the corners on the table, λ_w,c the forces at the corners against the
+wall, λ_e the force at the edge point, and
 m g = (0, −m g₀) the weight, which acts at the origin of B. The torques use that a cross product in
 the plane does not change under rotation. Every product is of two of the object's variables, and F
 and τ enter linearly.
 
 Fingers. Each finger is in contact with a face or free beyond it, in B, as in multi_finger_pushing,
 and only sticks. A finger at w = p + R x in W stays above the table top, w_z ≥ r, or, when its state
-says it is past the edge, beyond it, w_x ≥ x_e + r. Both are bilinear in the object's pose and the
+says it is past the edge, beyond it, w_x ≥ x_e + r. With a wall, it also stays out of the wall,
+w_x ≤ x_w − r. All are bilinear in the object's pose and the
 finger's position.
 
 A trajectory has segments of n knot points, and consecutive segments share their boundary instant.
@@ -70,6 +82,14 @@ from planning_through_contact.planning.planar.multi_finger_pushing import (
 TABLE_FORCE_COMPONENT_BOUND = 20.0
 
 
+class Wall(NamedTuple):
+    """A vertical wall at x = x, with the object and the fingers at x ≤ x, and its friction
+    coefficient with the object."""
+
+    x: float
+    friction_coeff: float
+
+
 @dataclass(frozen=True)
 class VerticalPlaneProblem:
     """A convex polygon on a table in a vertical plane, with fingers and quasi-static balance.
@@ -78,7 +98,7 @@ class VerticalPlaneProblem:
     each coordinate. The table ends at x = table_edge_x, which may be infinite. The cost weights
     multiply the squared terms of the cost between consecutive knot points: the object's
     displacement and change in (cos θ, sin θ), each finger's displacement in B, and the finger and
-    table forces.
+    table forces. The wall, if given, bounds the space on the right.
     """
 
     object_vertices: npt.NDArray[np.float64]
@@ -96,6 +116,7 @@ class VerticalPlaneProblem:
     force_weight: float
     table_force_weight: float
     force_scale: float = 1.0
+    wall: Wall | None = None
 
     @property
     def num_faces(self) -> int:
@@ -115,14 +136,25 @@ class TableContact(Enum):
     NONE = "none"
 
 
+class WallContact(Enum):
+    FACE = "face"
+    CORNER = "corner"
+    NONE = "none"
+
+
 class ObjectState(NamedTuple):
     """How the object touches the table: flat on face index, pivoting on corner index, overhanging
     on face index, or not at all (index unused), with the contacts sticking (sliding = 0) or sliding
-    in the direction sliding = ±1 along x."""
+    in the direction sliding = ±1 along x. And how it touches the wall: with face wall_index, with
+    corner wall_index, or not at all, with the contacts sticking (wall_sliding = 0) or sliding in
+    the direction wall_sliding = ±1 along z."""
 
     contact: TableContact
     index: int
     sliding: int
+    wall_contact: WallContact = WallContact.NONE
+    wall_index: int = 0
+    wall_sliding: int = 0
 
     def corners_on_table(self, num_corners: int) -> list[int]:
         """Returns the corners that rest on the table and carry a table force."""
@@ -138,11 +170,28 @@ class ObjectState(NamedTuple):
             return [self.index, (self.index + 1) % num_corners]
         return self.corners_on_table(num_corners)
 
+    def corners_against_wall(self, num_corners: int) -> list[int]:
+        """Returns the corners at x = x_w, which carry a wall force."""
+        if self.wall_contact == WallContact.FACE:
+            return [self.wall_index, (self.wall_index + 1) % num_corners]
+        if self.wall_contact == WallContact.CORNER:
+            return [self.wall_index]
+        return []
+
     def name(self) -> str:
-        motion = {0: "stick", 1: "slide+", -1: "slide-"}[self.sliding]
         if self.contact == TableContact.NONE:
-            return "no_table_contact"
-        return f"{self.contact.value}_{self.index}_{motion}"
+            name = "no_table_contact"
+        else:
+            name = f"{self.contact.value}_{self.index}_{_MOTION_NAMES[self.sliding]}"
+        if self.wall_contact == WallContact.NONE:
+            return name
+        return (
+            f"{name}_wall_{self.wall_contact.value}_{self.wall_index}_"
+            f"{_MOTION_NAMES[self.wall_sliding]}"
+        )
+
+
+_MOTION_NAMES = {0: "stick", 1: "slide+", -1: "slide-"}
 
 
 class ObjectSegmentVariables(NamedTuple):
@@ -150,13 +199,15 @@ class ObjectSegmentVariables(NamedTuple):
 
     poses has rows (p, cos θ, sin θ). table_forces[k, c] is the force of corner c, or 0 when the
     corner is not on the table or k = n − 1. edge_forces[k] is the force at the table's edge point,
-    or 0 when not overhanging or k = n − 1. finger_forces and finger_torques hold F and τ, or 0 at
-    k = n − 1.
+    or 0 when not overhanging or k = n − 1. wall_forces[k, c] is the force of corner c on the wall,
+    or 0 when the corner is not against the wall or k = n − 1, and has no entries without a wall.
+    finger_forces and finger_torques hold F and τ, or 0 at k = n − 1.
     """
 
     poses: npt.NDArray[np.object_]
     table_forces: npt.NDArray[np.object_]
     edge_forces: npt.NDArray[np.object_]
+    wall_forces: npt.NDArray[np.object_]
     finger_forces: npt.NDArray[np.object_]
     finger_torques: npt.NDArray[np.object_]
 
@@ -166,11 +217,25 @@ def all_object_states(problem: VerticalPlaneProblem, allow_sliding: bool) -> lis
     table has a finite edge, overhanging it on every face.
 
     Pivoting sticks. Flat and overhanging stick, and also slide both ways if allow_sliding.
+
+    With a wall, each of these table states also comes with each face and each corner against the
+    wall, with these slidings:
+
+    - Not touching the table, the wall contact sticks and, if allow_sliding, slides both ways.
+    - Pivoting with a corner against the wall, both contacts stick or, if allow_sliding, both slide,
+      in any pair of directions.
+    - Flat or overhanging, or pivoting with a face against the wall, both contacts stick.
+
+    In the last case, the pose is fixed: the face on the table or against the wall fixes θ, and
+    then the two contacts fix p. So the contacts cannot move, and a sliding variant would only
+    have smaller friction cones than the sticking one. Pivoting with a corner against the wall,
+    when one contact sticks, the other corner turns on a circle about it, which meets the table top
+    or the wall at isolated points. So again the contacts cannot move.
     """
     sliding_contacts = [TableContact.FLAT]
     if np.isfinite(problem.table_edge_x):
         sliding_contacts.append(TableContact.OVERHANG)
-    return (
+    table_states = (
         [
             ObjectState(contact, index, sliding)
             for contact in sliding_contacts
@@ -180,6 +245,33 @@ def all_object_states(problem: VerticalPlaneProblem, allow_sliding: bool) -> lis
         + [ObjectState(TableContact.PIVOT, index, 0) for index in range(problem.num_faces)]
         + [ObjectState(TableContact.NONE, 0, 0)]
     )
+    if problem.wall is None:
+        return table_states
+    wall_contacts = [
+        (contact, index)
+        for contact in (WallContact.FACE, WallContact.CORNER)
+        for index in range(problem.num_faces)
+    ]
+    not_touching_table = [
+        ObjectState(TableContact.NONE, 0, 0, contact, index, wall_sliding)
+        for contact, index in wall_contacts
+        for wall_sliding in _sliding_directions(allow_sliding)
+    ]
+    sticking = [
+        ObjectState(contact, index, 0, wall_contact, wall_index)
+        for contact in [*sliding_contacts, TableContact.PIVOT]
+        for index in range(problem.num_faces)
+        for wall_contact, wall_index in wall_contacts
+    ]
+    pivoting_and_sliding = [
+        ObjectState(TableContact.PIVOT, index, sliding, WallContact.CORNER, wall_index, wall_sliding)
+        for index in range(problem.num_faces)
+        for wall_index in range(problem.num_faces)
+        for sliding in _sliding_directions(allow_sliding)
+        for wall_sliding in _sliding_directions(allow_sliding)
+        if sliding != 0 and wall_sliding != 0
+    ]
+    return table_states + not_touching_table + sticking + pivoting_and_sliding
 
 
 def _sliding_directions(allow_sliding: bool) -> tuple[int, ...]:
@@ -197,6 +289,13 @@ def object_next_states(
     - Not touching the table goes to itself and to flat on any face.
     - Overhanging on face i goes to overhanging on face i, flat on face i, and not touching the
       table.
+
+    With a wall, either the table contact changes in this way and the wall contact stays, or the
+    wall contact changes in this way and the table contact stays:
+
+    - A face i against the wall goes to face i, either corner of face i, and no wall contact.
+    - A corner i against the wall goes to corner i, either face of corner i, and no wall contact.
+    - No wall contact goes to itself and to any face or corner against the wall.
 
     Each next state comes with every sliding that all_object_states holds for it.
     """
@@ -226,12 +325,42 @@ def object_next_states(
             (TableContact.FLAT, i),
             (TableContact.NONE, 0),
         ]
+    w = state.wall_index
+    if state.wall_contact == WallContact.FACE:
+        wall_contacts = [
+            (WallContact.FACE, w),
+            (WallContact.CORNER, w),
+            (WallContact.CORNER, (w + 1) % num_corners),
+            (WallContact.NONE, 0),
+        ]
+    elif state.wall_contact == WallContact.CORNER:
+        wall_contacts = [
+            (WallContact.CORNER, w),
+            (WallContact.FACE, w),
+            (WallContact.FACE, (w - 1) % num_corners),
+            (WallContact.NONE, 0),
+        ]
+    else:
+        wall_contacts = [(WallContact.NONE, 0)] + [
+            (contact, index)
+            for contact in (WallContact.FACE, WallContact.CORNER)
+            for index in range(num_corners)
+        ]
+    contact_pairs = [(table, (state.wall_contact, w)) for table in contacts] + [
+        ((state.contact, i), wall) for wall in wall_contacts
+    ]
     states = set(all_object_states(problem, allow_sliding))
     return [
         next_state
-        for contact, index in contacts
+        for (contact, index), (wall_contact, wall_index) in dict.fromkeys(contact_pairs)
         for sliding in (0, 1, -1)
-        if (next_state := ObjectState(contact, index, sliding)) in states
+        for wall_sliding in (0, 1, -1)
+        if (
+            next_state := ObjectState(
+                contact, index, sliding, wall_contact, wall_index, wall_sliding
+            )
+        )
+        in states
     ]
 
 
@@ -241,15 +370,20 @@ def add_object_segment_variables(
     """Returns new variables for the object over a segment of n knot points, with F and τ."""
     table_forces = np.zeros((n, problem.num_faces, 2), dtype=object)
     edge_forces = np.zeros((n, 2), dtype=object)
+    num_wall_corners = 0 if problem.wall is None else problem.num_faces
+    wall_forces = np.zeros((n, num_wall_corners, 2), dtype=object)
     for k in range(n - 1):
         for c in state.corners_on_table(problem.num_faces):
             table_forces[k, c] = prog.NewContinuousVariables(2, f"lambda_{k}_{c}")
         if state.contact == TableContact.OVERHANG:
             edge_forces[k] = prog.NewContinuousVariables(2, f"lambda_edge_{k}")
+        for c in state.corners_against_wall(problem.num_faces):
+            wall_forces[k, c] = prog.NewContinuousVariables(2, f"lambda_wall_{k}_{c}")
     return ObjectSegmentVariables(
         poses=prog.NewContinuousVariables(n, 4, "pose"),
         table_forces=table_forces,
         edge_forces=edge_forces,
+        wall_forces=wall_forces,
         finger_forces=np.vstack([prog.NewContinuousVariables(n - 1, 2, "F"), np.zeros((1, 2))]),
         finger_torques=np.concatenate([prog.NewContinuousVariables(n - 1, "tau"), [0.0]]),
     )
@@ -265,6 +399,7 @@ def add_object_segment_constraints(
     n = len(variables.poses)
     num_corners = problem.num_faces
     on_table = state.corners_on_table(num_corners)
+    against_wall = state.corners_against_wall(num_corners)
     has_edge_contact = state.contact == TableContact.OVERHANG
     bound = problem.workspace_half_width
     mu = problem.table_friction_coeff
@@ -280,12 +415,16 @@ def add_object_segment_constraints(
             continue
         R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
         total_table_force = sum(variables.table_forces[k, c] for c in on_table) + variables.edge_forces[k]
-        balance = variables.finger_forces[k] + R.T @ (total_table_force + weight)
+        total_wall_force = sum(variables.wall_forces[k, c] for c in against_wall)
+        balance = variables.finger_forces[k] + R.T @ (total_table_force + total_wall_force + weight)
         for row in balance:
             prog.AddConstraint(row == 0)
         table_torque = 0
-        for c in on_table:
-            force_B = R.T @ variables.table_forces[k, c]
+        corner_forces = [variables.table_forces[k, c] for c in on_table] + [
+            variables.wall_forces[k, c] for c in against_wall
+        ]
+        for c, force in zip(on_table + against_wall, corner_forces):
+            force_B = R.T @ force
             corner = problem.object_vertices[c]
             table_torque = table_torque + corner[0] * force_B[1] - corner[1] * force_B[0]
         if has_edge_contact:
@@ -296,6 +435,10 @@ def add_object_segment_constraints(
         prog.AddConstraint(variables.finger_torques[k] + table_torque == 0)
         for c in on_table:
             _add_table_force_constraints(prog, mu, state.sliding, variables.table_forces[k, c])
+        for c in against_wall:
+            _add_wall_force_constraints(
+                prog, problem.wall.friction_coeff, state.wall_sliding, variables.wall_forces[k, c]
+            )
 
     for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
         for c in on_table:
@@ -305,6 +448,13 @@ def add_object_segment_constraints(
                 prog.AddLinearEqualityConstraint(change == 0)
             else:
                 prog.AddLinearConstraint(state.sliding * change >= 0)
+        for c in against_wall:
+            corner = problem.object_vertices[c]
+            change = _corner_in_world(next_pose, corner)[1] - _corner_in_world(pose, corner)[1]
+            if state.wall_sliding == 0:
+                prog.AddLinearEqualityConstraint(change == 0)
+            else:
+                prog.AddLinearConstraint(state.wall_sliding * change >= 0)
         displacement = next_pose[:2] - pose[:2]
         rotation_change = next_pose[2:] - pose[2:]
         prog.AddQuadraticCost(
@@ -315,7 +465,11 @@ def add_object_segment_constraints(
     table_forces = [
         f
         for k in range(n - 1)
-        for force in [*(variables.table_forces[k, c] for c in on_table), variables.edge_forces[k]]
+        for force in [
+            *(variables.table_forces[k, c] for c in on_table),
+            variables.edge_forces[k],
+            *(variables.wall_forces[k, c] for c in against_wall),
+        ]
         for f in force
         if isinstance(f, Variable)
     ]
@@ -337,10 +491,13 @@ def add_object_pose_constraints(
     - the corners of corners_at_zero_height at height 0, and the other corners at height ≥ 0
     - the corners of corners_on_table at x ≤ x_e, where x_e is the x of the table's edge
     - when overhanging on face i, corner i + 1 at x ≥ x_e
+    - with a wall at x = x_w, the corners of corners_against_wall at x = x_w, and the other corners
+      at x ≤ x_w
     """
     num_corners = problem.num_faces
     on_table = state.corners_on_table(num_corners)
     at_zero_height = state.corners_at_zero_height(num_corners)
+    against_wall = state.corners_against_wall(num_corners)
     for c, corner in enumerate(problem.object_vertices):
         corner_W = _corner_in_world(pose, corner)
         if c in at_zero_height:
@@ -349,6 +506,10 @@ def add_object_pose_constraints(
             prog.AddLinearConstraint(corner_W[1] >= 0)
         if c in on_table and np.isfinite(problem.table_edge_x):
             prog.AddLinearConstraint(corner_W[0] <= problem.table_edge_x)
+        if c in against_wall:
+            prog.AddLinearEqualityConstraint(corner_W[0] == problem.wall.x)
+        elif problem.wall is not None:
+            prog.AddLinearConstraint(corner_W[0] <= problem.wall.x)
     if state.contact == TableContact.OVERHANG:
         far_corner = _corner_in_world(pose, problem.object_vertices[(state.index + 1) % num_corners])
         prog.AddLinearConstraint(far_corner[0] >= problem.table_edge_x)
@@ -380,6 +541,41 @@ def add_orientation_of_face_on_table(
         prog.AddLinearEqualityConstraint(np.eye(2), -np.array([normal[1], normal[0]]), pose[2:])
 
 
+def add_orientation_of_face_against_wall(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    face: int,
+    poses: Iterable[npt.NDArray[np.object_]],
+) -> None:
+    """Adds cos θ = n_x and sin θ = −n_z for each pose (x, z, cos θ, sin θ) in poses, where θ is
+    the object's angle and n = (n_x, n_z) the outward normal of the face in the object's frame B.
+
+    With these values, R(θ) is the one rotation from B to the world frame W with R n = (1, 0).
+    Every pose of a convex object with both corners of the face at x = x_w and the other corners at
+    x ≤ x_w has this rotation, by the argument of add_orientation_of_face_on_table with the wall in
+    place of the table.
+    """
+    _, _, normal = problem.face(face)
+    for pose in poses:
+        prog.AddLinearEqualityConstraint(np.eye(2), np.array([normal[0], -normal[1]]), pose[2:])
+
+
+def add_orientation_of_faces_in_contact(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    state: ObjectState,
+    poses: Iterable[npt.NDArray[np.object_]],
+) -> None:
+    """Adds, for each pose in poses, add_orientation_of_face_on_table for face i when the state is
+    flat or overhanging on face i, and add_orientation_of_face_against_wall for face i when face i
+    is against the wall."""
+    poses = list(poses)
+    if state.contact in (TableContact.FLAT, TableContact.OVERHANG):
+        add_orientation_of_face_on_table(prog, problem, state.index, poses)
+    if state.wall_contact == WallContact.FACE:
+        add_orientation_of_face_against_wall(prog, problem, state.wall_index, poses)
+
+
 class SnoptSolution(NamedTuple):
     """SNOPT's verdict, cost and wall time, and the knot points ordered as in knot_point_values."""
 
@@ -395,11 +591,20 @@ def knot_point_values(
     finger_forces: npt.NDArray[np.float64],
     table_forces: npt.NDArray[np.float64],
     edge_force: npt.NDArray[np.float64],
+    wall_forces: npt.NDArray[np.float64],
 ) -> npt.NDArray[np.float64]:
-    """Returns (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e), with one λ per corner and the force λ_e
-    at the table's edge point, each 0 when not in contact."""
+    """Returns (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …), with one λ per corner, the
+    force λ_e at the table's edge point, and, with a wall, one λ_w per corner on the wall, each 0
+    when not in contact. Without a wall, wall_forces has no entries."""
     return np.concatenate(
-        [pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten(), edge_force]
+        [
+            pose,
+            finger_positions.flatten(),
+            finger_forces.flatten(),
+            table_forces.flatten(),
+            edge_force,
+            wall_forces.flatten(),
+        ]
     )
 
 
@@ -458,7 +663,12 @@ def solve_state_sequence_restriction(
         knot_entries = np.concatenate(
             [
                 knot_point_values(
-                    obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], obj.edge_forces[k]
+                    obj.poses[k],
+                    xs[:, k],
+                    fs[:, k],
+                    obj.table_forces[k],
+                    obj.edge_forces[k],
+                    obj.wall_forces[k],
                 ),
                 obj.finger_forces[k],
                 [obj.finger_torques[k]],
@@ -553,7 +763,14 @@ def _build_state_sequence_program(
         prog.AddLinearEqualityConstraint(x[0], initial_x)
     prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
     entries = [
-        knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], obj.edge_forces[k])
+        knot_point_values(
+            obj.poses[k],
+            xs[:, k],
+            fs[:, k],
+            obj.table_forces[k],
+            obj.edge_forces[k],
+            obj.wall_forces[k],
+        )
         for obj, xs, fs in segments
         for k in range(n)
     ]
@@ -574,9 +791,8 @@ def _add_segment(
     """Adds one segment of the nonconvex program and returns the object's variables and the
     fingers' positions and forces, indexed [finger, knot point].
 
-    When the object is flat or overhanging on face i = object_state.index, every pose also meets the
-    constraints of add_orientation_of_face_on_table for face i. Every pose that meets the object
-    state's constraints meets these too.
+    Every pose also meets the constraints of add_orientation_of_faces_in_contact. Every pose that
+    meets the object state's constraints meets these too.
     """
     obj = add_object_segment_variables(prog, problem, object_state, n)
     xs = np.zeros((problem.num_fingers, n, 2), dtype=object)
@@ -601,6 +817,8 @@ def _add_segment(
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
         for k in range(n):
             add_finger_table_constraint(prog, problem, obj.poses[k], xs[j, k], state.beyond_table_edge)
+            if problem.wall is not None:
+                add_finger_wall_constraint(prog, problem, obj.poses[k], xs[j, k])
         for k in range(n - 1):
             step = xs[j, k + 1] - xs[j, k]
             prog.AddQuadraticCost(
@@ -614,8 +832,7 @@ def _add_segment(
             prog.AddConstraint(obj.finger_forces[k][row] - total[row] == 0)
         prog.AddConstraint(obj.finger_torques[k] - torque[k] == 0)
     add_object_segment_constraints(prog, problem, object_state, obj)
-    if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-        add_orientation_of_face_on_table(prog, problem, object_state.index, obj.poses)
+    add_orientation_of_faces_in_contact(prog, problem, object_state, obj.poses)
     return obj, xs, fs
 
 
@@ -634,6 +851,18 @@ def add_finger_table_constraint(
         prog.AddConstraint(finger_W[1] >= problem.finger_radius)
 
 
+def add_finger_wall_constraint(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    pose: npt.NDArray[np.object_],
+    x: npt.NDArray[np.object_],
+) -> None:
+    """Adds w_x ≤ x_w − r for the finger at w = p + R x, where x_w is the wall's x and r the
+    finger's radius."""
+    finger_W = _corner_in_world(pose, x)
+    prog.AddConstraint(finger_W[0] <= problem.wall.x - problem.finger_radius)
+
+
 def _add_table_force_constraints(
     prog: MathematicalProgram, mu: float, sliding: int, force: npt.NDArray[np.object_]
 ) -> None:
@@ -648,6 +877,21 @@ def _add_table_force_constraints(
         prog.AddLinearConstraint(-mu * normal <= tangential)
     else:
         prog.AddLinearEqualityConstraint(tangential + sliding * mu * normal == 0)
+
+
+def _add_wall_force_constraints(
+    prog: MathematicalProgram, mu: float, sliding: int, force: npt.NDArray[np.object_]
+) -> None:
+    """Adds λ_x ≤ 0 and |λ_z| ≤ −μ λ_x when sticking, or λ_z = d μ λ_x when sliding in direction d
+    along z, for the force λ = (λ_x, λ_z) of the wall on a corner."""
+    normal_component, tangential = force
+    prog.AddLinearConstraint(normal_component <= 0)
+    prog.AddBoundingBoxConstraint(-TABLE_FORCE_COMPONENT_BOUND, TABLE_FORCE_COMPONENT_BOUND, force)
+    if sliding == 0:
+        prog.AddLinearConstraint(tangential <= -mu * normal_component)
+        prog.AddLinearConstraint(mu * normal_component <= tangential)
+    else:
+        prog.AddLinearEqualityConstraint(tangential - sliding * mu * normal_component == 0)
 
 
 def _corner_in_world(pose: npt.NDArray[np.object_], corner: npt.NDArray) -> npt.NDArray[np.object_]:
