@@ -41,7 +41,7 @@ Forces act at the first n − 1 knot points of a segment.
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import NamedTuple
+from typing import Iterable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -354,6 +354,32 @@ def add_object_pose_constraints(
         prog.AddLinearConstraint(far_corner[0] >= problem.table_edge_x)
 
 
+def add_orientation_of_face_on_table(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    face: int,
+    poses: Iterable[npt.NDArray[np.object_]],
+) -> None:
+    """Adds cos θ = −n_z and sin θ = −n_x for each pose (x, z, cos θ, sin θ) in poses, where θ is
+    the object's angle and n = (n_x, n_z) the outward normal of the face in the object's frame B.
+
+    With these values, R(θ) is the one rotation from B to the world frame W with R n = (0, −1).
+    Every pose of a convex object with both corners of the face at height 0 and the other corners
+    at or above height 0 has this rotation. The two corners fix the face's direction in W up to its
+    sign. The object lies on the inner side of the face, so the face's inner side points up. That
+    fixes the sign.
+
+    NOTE: The semidefinite relaxation of the constraints that both corners are at height 0 and
+    cos² θ + sin² θ = 1 does not imply this constraint. The height constraints put (cos θ, sin θ) on
+    the ray from the origin through (−n_z, −n_x). The relaxation imposes cos² θ + sin² θ = 1 only on
+    the second moments. So the first moments, the relaxation's values of cos θ and sin θ, can lie
+    inside the unit disk.
+    """
+    _, _, normal = problem.face(face)
+    for pose in poses:
+        prog.AddLinearEqualityConstraint(np.eye(2), -np.array([normal[1], normal[0]]), pose[2:])
+
+
 class SnoptSolution(NamedTuple):
     """SNOPT's verdict, cost and wall time, and the knot points ordered as in knot_point_values."""
 
@@ -546,7 +572,12 @@ def _add_segment(
     n: int,
 ) -> tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]:
     """Adds one segment of the nonconvex program and returns the object's variables and the
-    fingers' positions and forces, indexed [finger, knot point]."""
+    fingers' positions and forces, indexed [finger, knot point].
+
+    When the object is flat or overhanging on face i = object_state.index, every pose also meets the
+    constraints of add_orientation_of_face_on_table for face i. Every pose that meets the object
+    state's constraints meets these too.
+    """
     obj = add_object_segment_variables(prog, problem, object_state, n)
     xs = np.zeros((problem.num_fingers, n, 2), dtype=object)
     fs = np.zeros((problem.num_fingers, n, 2), dtype=object)
@@ -583,6 +614,8 @@ def _add_segment(
             prog.AddConstraint(obj.finger_forces[k][row] - total[row] == 0)
         prog.AddConstraint(obj.finger_torques[k] - torque[k] == 0)
     add_object_segment_constraints(prog, problem, object_state, obj)
+    if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
+        add_orientation_of_face_on_table(prog, problem, object_state.index, obj.poses)
     return obj, xs, fs
 
 

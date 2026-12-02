@@ -9,11 +9,11 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RelaxationMethod,
     TableContact,
     VerticalPlaneProblem,
+    add_orientation_of_face_on_table,
     all_object_states,
     object_next_states,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
-    _add_orientation_of_face_on_table,
     _allows_transition,
     _contact_face_program,
     _is_infeasible,
@@ -54,7 +54,7 @@ def test_orientation_of_face_on_table_turns_the_face_down(face: int) -> None:
     problem = _box()
     prog = MathematicalProgram()
     pose = prog.NewContinuousVariables(4, "pose")
-    _add_orientation_of_face_on_table(prog, problem, face, pose)
+    add_orientation_of_face_on_table(prog, problem, face, [pose])
     cos_th, sin_th = MosekSolver().Solve(prog).GetSolution(pose)[2:]
     R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
     _, _, normal = problem.face(face)

@@ -103,6 +103,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
+    add_orientation_of_face_on_table,
     all_object_states,
     knot_point_values,
     object_next_states,
@@ -946,10 +947,10 @@ def _pair_program(
     - If given, first_pose fixes the object's pose and first_finger_position fixes x at the first
       knot point, and last_pose fixes the object's pose at the last knot point.
     - If given, the object's pose at the first knot point also meets the constraints of
-      add_object_pose_constraints for previous_object_state, and _add_orientation_of_face_on_table
+      add_object_pose_constraints for previous_object_state, and add_orientation_of_face_on_table
       when previous_object_state is flat or overhanging.
     - If the object is flat or overhanging on face i, every pose meets
-      _add_orientation_of_face_on_table for face i.
+      add_orientation_of_face_on_table for face i.
 
     Its costs are the finger's, and the object's if with_object_cost.
 
@@ -987,12 +988,11 @@ def _pair_program(
     if previous_object_state is not None:
         add_object_pose_constraints(pair_prog, problem, previous_object_state, obj.poses[0])
         if previous_object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-            _add_orientation_of_face_on_table(
-                pair_prog, problem, previous_object_state.index, obj.poses[0]
+            add_orientation_of_face_on_table(
+                pair_prog, problem, previous_object_state.index, obj.poses[:1]
             )
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-        for pose in obj.poses:
-            _add_orientation_of_face_on_table(pair_prog, problem, object_state.index, pose)
+        add_orientation_of_face_on_table(pair_prog, problem, object_state.index, obj.poses)
     return _relaxed_state_program(
         pair_prog,
         _PairVariables(obj, finger),
@@ -1130,7 +1130,7 @@ def _contact_face_program(
     contact face of σⱼ. The plan meets the object's constraints and each contact finger's
     constraints. The coupling of the graphs gives F = Σⱼ fⱼ and τ = Σⱼ τⱼ over all fingers, and a
     free finger has fⱼ = 0 and τⱼ = 0, so the sums over the fingers in contact hold. The plan meets
-    the orientation, as the argument of _add_orientation_of_face_on_table shows, and the fixed
+    the orientation, as the argument of add_orientation_of_face_on_table shows, and the fixed
     poses, since every plan does. So the plan's point is feasible for the joint program of o and c,
     and its lift, the moment matrices of the point, is in the relaxation.
     """
@@ -1153,8 +1153,7 @@ def _contact_face_program(
     if last_pose is not None:
         prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
     if object_state.contact in (TableContact.FLAT, TableContact.OVERHANG):
-        for pose in obj.poses:
-            _add_orientation_of_face_on_table(prog, problem, object_state.index, pose)
+        add_orientation_of_face_on_table(prog, problem, object_state.index, obj.poses)
     contact_fingers = iter(fingers)
     variables = _ContactFaceSetVariables(
         obj, tuple(None if face is None else next(contact_fingers) for face in contact_faces)
@@ -1258,12 +1257,12 @@ def _add_transition_constraints(
     A(o, o′) is the set of finger states σ that allow the transition from o to o′. σ allows it when
     MOSEK does not report infeasible the set of _pair_program for (o′, σ), without costs, with the
     pose at the first knot point also meeting o's pose constraints and, when o is flat or
-    overhanging on face i, the orientation of _add_orientation_of_face_on_table for face i.
+    overhanging on face i, the orientation of add_orientation_of_face_on_table for face i.
     transition_verdicts holds MOSEK's earlier answers for this problem, and gets each new answer.
 
     Argument. Take a plan with object state o in segment − 1, o′ in the segment, and finger state σ
     in the segment. Consecutive segments share the boundary pose. So the first pose of the segment
-    meets o's pose constraints and, by the argument of _add_orientation_of_face_on_table, the
+    meets o's pose constraints and, by the argument of add_orientation_of_face_on_table, the
     orientation of o's face. The forces of o′ act at that pose. So the plan's point in the segment
     is feasible for the program of the check, its lift is in that program's relaxation, and
     σ ∈ A(o, o′). The plan uses one edge into o′, the one from o, with flow 1, and its pair (o′, σ)
@@ -1314,28 +1313,6 @@ def _add_transition_constraints(
             - sum(segment_pairs[(next_o, f)].flow for f in allowed)
             <= 0
         )
-
-
-def _add_orientation_of_face_on_table(
-    prog: MathematicalProgram,
-    problem: VerticalPlaneProblem,
-    face: int,
-    pose: npt.NDArray[np.object_],
-) -> None:
-    """Adds cos θ = −n_z and sin θ = −n_x for the pose (x, z, cos θ, sin θ), where θ is the
-    object's angle and n = (n_x, n_z) the outward normal of the face in the object's frame B.
-
-    This is the one rotation R(θ) from B to the world frame W with R n = (0, −1). Every pose of a
-    convex object with both corners of the face at height 0 and the other corners at or above
-    height 0 has this rotation. The two corners fix the face's direction in W up to its sign. The
-    object lies on the inner side of the face, which is above it, and that fixes the sign.
-
-    NOTE: The relaxation does not imply this constraint. The corners' heights only put
-    (cos θ, sin θ) on the ray through that rotation, and the relaxation keeps cos² θ + sin² θ = 1
-    only on the second moments, so the first moments can lie inside the unit disk.
-    """
-    _, _, normal = problem.face(face)
-    prog.AddLinearEqualityConstraint(np.eye(2), -np.array([normal[1], normal[0]]), pose[2:])
 
 
 def _allows_transition(

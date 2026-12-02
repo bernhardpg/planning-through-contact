@@ -370,7 +370,12 @@ one segment to the next fixed the orientation too. With sliding, $x$ is free, an
 orientation. Each pair set now fixes $\cos\theta$ and $\sin\theta$ in flat and overhanging states.
 This raised $L$ from 43.85 to 55.34, with 4 of 4 sequences rounding to $U = 65.71$
 (\path{V/without_orientation_of_face_on_table/2026-12-01_21-43-42}). The slide case did not
-change ($L = 1.248$).
+change ($L = 1.248$). The restriction to a fixed sequence and SNOPT's program fix $\cos\theta$ and
+$\sin\theta$ in the same way. Without this, the restriction to a sequence in which the one finger
+on the left face slides the box and then pivots it on corner 0 had $L = 44.28$, although no plan
+can follow that sequence, and SNOPT failed on it. With it, that restriction is infeasible, and the
+five cases keep the $L$ and $U$ of the table above, except the card's $U = 0.898$
+(\path{G/2026-12-02_05-00-42}).
 
 \paragraph{The transition check at the first knot point.} In a plan that goes from object state
 $o$ to $o'$, the first pose of the segment of $o'$ meets the pose constraints of $o$, and the forces
