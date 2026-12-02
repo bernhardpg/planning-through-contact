@@ -1,6 +1,8 @@
-"""Writes one MP4 per case of a run of plan_object_states_first.py, with the object graph's plan
-(the object and the summed finger force F at its center, with τ as text) next to the best rounded
-plan, drawn by the flat renderer of the experimental/contact-animation branch.
+"""Writes one MP4 per case of a run of plan_object_states_first.py with three panels, drawn by the
+flat renderer of the experimental/contact-animation branch: the object graph's relaxation (the
+object and the summed finger force F at its center, with τ as text), the first moments of plan's
+relaxation with the object's states fixed, and the best rounded plan. The renderer draws a
+relaxed rotation (cos θ, sin θ) as its nearest rotation, the angle atan2(sin θ, cos θ).
 
 Run from the root of a checkout of experimental/contact-animation, so that its renderer is
 imported:
@@ -8,6 +10,7 @@ imported:
 """
 
 import argparse
+import copy
 import json
 from pathlib import Path
 
@@ -52,37 +55,49 @@ def main() -> None:
 
 
 def _save_video(case: dict, n: int, path: Path) -> None:
-    """Saves the object graph's plan and the rounded plan side by side, frame by frame."""
+    """Saves the three panels side by side, frame by frame."""
     scene = make_scene_from_run_case(case, KNOT_INTERVAL_DURATION, FRAMES_PER_SECOND)
+    relaxation = case["results"]["object_first"]["relaxation"]
+    relaxed_case = copy.deepcopy(case)
+    relaxed_case["results"]["object_first"]["rounding"] = relaxation | {"success": True}
+    relaxed_scene = make_scene_from_run_case(relaxed_case, KNOT_INTERVAL_DURATION, FRAMES_PER_SECOND)
     coarse = _coarse_frames(np.array(case["object_graph"]["knot_points"]), n, scene)
     rounded_cost = case["results"]["object_first"]["rounding"]["cost"]
     coarse_fig, coarse_ax = _make_axes(scene, STYLE)
+    relaxed_fig, relaxed_ax = _make_axes(scene, STYLE)
     full_fig, full_ax = _make_axes(scene, STYLE)
-    _add_title(coarse_ax, f"object first (coarse), L = {case['object_graph']['L']:.4g}")
-    _add_title(full_ax, f"full plan (rounded), U = {rounded_cost:.4g}")
+    _add_title(coarse_ax, f"coarse relaxation (box only), L = {case['object_graph']['L']:.4g}")
+    _add_title(relaxed_ax, f"fine relaxation (first moments), L = {relaxation['cost']:.4g}")
+    _add_title(full_ax, f"rounded plan, U = {rounded_cost:.4g}")
     torque_text = coarse_ax.text(
         0.02, 0.86, "", transform=coarse_ax.transAxes, fontsize=13, color="0.2"
     )
     force_color = _darker(STYLE.finger_colors[0], STYLE)
     width, height = STYLE.image_size_px
-    writer = imageio_ffmpeg.write_frames(str(path), (2 * width, height), fps=FRAMES_PER_SECOND)
+    writer = imageio_ffmpeg.write_frames(str(path), (3 * width, height), fps=FRAMES_PER_SECOND)
     writer.send(None)
-    for k, (frame, (coarse_frame, force, torque)) in enumerate(zip(scene.frames, coarse)):
+    for k, (frame, relaxed_frame, (coarse_frame, force, torque)) in enumerate(
+        zip(scene.frames, relaxed_scene.frames, coarse)
+    ):
         _clear_moving_artists(coarse_ax)
         _draw_bodies(coarse_ax, scene, coarse_frame, STYLE, alpha=1.0)
         _draw_force(coarse_ax, force, force_color, STYLE)
         torque_text.set_text(f"τ = {torque:+.3f} N·m")
+        _clear_moving_artists(relaxed_ax)
+        _draw_finger_paths(relaxed_ax, relaxed_scene, STYLE, k)
+        _draw_bodies(relaxed_ax, relaxed_scene, relaxed_frame, STYLE, alpha=1.0)
+        _draw_forces(relaxed_ax, relaxed_frame, STYLE)
         _clear_moving_artists(full_ax)
         _draw_finger_paths(full_ax, scene, STYLE, k)
         _draw_bodies(full_ax, scene, frame, STYLE, alpha=1.0)
         _draw_forces(full_ax, frame, STYLE)
-        image = np.hstack([_pixels(coarse_fig), _pixels(full_fig)])
+        image = np.hstack([_pixels(coarse_fig), _pixels(relaxed_fig), _pixels(full_fig)])
         writer.send(np.ascontiguousarray(image))
         if k == len(scene.frames) // 2:
             plt.imsave(path.with_suffix(".png"), image)
     writer.close()
-    plt.close(coarse_fig)
-    plt.close(full_fig)
+    for fig in (coarse_fig, relaxed_fig, full_fig):
+        plt.close(fig)
 
 
 def _coarse_frames(

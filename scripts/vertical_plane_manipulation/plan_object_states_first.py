@@ -154,6 +154,11 @@ def _plan(case: Case, arguments: argparse.Namespace) -> dict:
     best = result.best
     if best is None:
         raise ValueError(f"No sequence of {case.name} rounded.")
+    (best_plan,) = [
+        tried.finger_plan
+        for tried in result.tried
+        if tried.finger_plan is not None and best in tried.finger_plan.candidates
+    ]
     n = NUM_KNOT_POINTS_PER_SEGMENT
     return {
         "problem": _problem_data(case),
@@ -162,11 +167,13 @@ def _plan(case: Case, arguments: argparse.Namespace) -> dict:
         "segments": _segments_data(case, best.object_states, best.finger_states),
         "results": {
             "object_first": {
+                # plan's relaxation with the object's states fixed, and its first moments on the
+                # sequence of the rounded plan.
                 "relaxation": {
-                    "success": best.restriction.success,
-                    "cost": _finite_or_none(best.restriction.cost),
+                    "success": best_plan.relaxed_success,
+                    "cost": _finite_or_none(best_plan.relaxed_cost),
                     "knot_points": [
-                        z.tolist() for z in drop_repeated_knot_points(best.restriction.knot_points, n)
+                        z.tolist() for z in drop_repeated_knot_points(best.relaxed_knot_points, n)
                     ],
                 },
                 "rounding": {
