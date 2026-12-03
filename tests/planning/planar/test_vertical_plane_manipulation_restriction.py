@@ -4,7 +4,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from pydrake.solvers import MathematicalProgram
+from pydrake.autodiffutils import ExtractGradient, InitializeAutoDiff
+from pydrake.solvers import IpoptSolver, LinearConstraint, MathematicalProgram, SnoptSolver
+from pydrake.symbolic import Variable
 
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -14,10 +16,11 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RelaxationMethod,
     RestrictionSolution,
     RoundingOptions,
-    SnoptSolution,
+    RoundingSolution,
     TableContact,
     TwoLinkArm,
     VerticalPlaneProblem,
+    _build_state_sequence_program,
     add_arm_constraints,
     add_finger_positions_in_world,
     add_object_segment_constraints,
@@ -28,6 +31,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     point_in_world,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
+    solve_with_snopt_and_ipopt,
 )
 
 ARM = TwoLinkArm(base=(-0.2, 0.0), link_lengths=(0.25, 0.25), elbow_sign=-1)
@@ -597,7 +601,7 @@ def test_arm_configurations_from_inverse_kinematics_are_continuous_on_a_smooth_t
     assert steps.max() < 0.1
 
 
-def _round_pivot_with_arm(rounding_options: RoundingOptions) -> SnoptSolution:
+def _round_pivot_with_arm(rounding_options: RoundingOptions) -> RoundingSolution:
     """Returns SNOPT's solution of the one-finger pivot of
     _solve_restriction_of_pivot_with_one_finger with ARM, from the restriction's first moments,
     with rounding_options."""
@@ -690,3 +694,137 @@ def test_rounding_options_reject_a_problem_without_arms(rounding_options: Roundi
             [np.zeros(4 + 4 + 8 + 2)] * 3,
             rounding_options=rounding_options,
         )
+
+
+def _pivot_with_arm() -> tuple[
+    tuple[
+        VerticalPlaneProblem,
+        list[ObjectState],
+        list[tuple[FingerState, ...]],
+        int,
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+    ],
+    list[npt.NDArray[np.float64]],
+]:
+    """Returns the arguments of solve_state_sequence_with_snopt before initial_guess for the
+    one-finger pivot of _round_pivot_with_arm, and the restriction's first moments."""
+    problem = dataclasses.replace(_box(), arms=(ARM,))
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    pivot = ObjectState(TableContact.PIVOT, 0, 0)
+    arguments = (
+        problem,
+        [flat, flat, pivot, pivot, pivot],
+        [
+            (FingerState(2, False),),
+            (FingerState(1, False),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+        ],
+        3,  # knot points per segment
+        np.array([0.0, 0.05, 1.0, 0.0]),
+        np.array([[-0.2, 0.0]]),
+        np.array([0.15, 0.1, np.cos(-np.pi / 2), np.sin(-np.pi / 2)]),
+    )
+    return arguments, restriction.knot_points
+
+
+def _guess(prog: MathematicalProgram, entries: list, knot_points: list) -> npt.NDArray[np.float64]:
+    """Returns the vector of prog's variables with each entry's value from knot_points and 0
+    elsewhere."""
+    guess = np.zeros(prog.num_vars())
+    for knot_entries, values in zip(entries, knot_points):
+        for entry, value in zip(knot_entries, values):
+            if isinstance(entry, Variable):
+                guess[prog.FindDecisionVariableIndex(entry)] = value
+    return guess
+
+
+def _equality_jacobian(prog: MathematicalProgram, x: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Returns the gradients at x of the rows of prog's constraints with equal bounds, one per row."""
+    rows = []
+    for binding in prog.GetAllConstraints():
+        evaluator = binding.evaluator()
+        equal = np.flatnonzero(evaluator.lower_bound() == evaluator.upper_bound())
+        if not len(equal):
+            continue
+        indices = prog.FindDecisionVariableIndices(binding.variables())
+        if isinstance(evaluator, LinearConstraint):
+            gradient = evaluator.GetDenseA()
+        else:
+            # Drake's type stubs reject float arrays where they accept them at run time.
+            gradient = ExtractGradient(evaluator.Eval(InitializeAutoDiff(x[indices])))  # pyright: ignore[reportArgumentType]
+        for r in equal:
+            row = np.zeros(len(x))
+            np.add.at(row, indices, gradient[r])
+            rows.append(row)
+    return np.array(rows)
+
+
+@pytest.mark.parametrize("with_arm", [False, True])
+def test_rounding_program_without_redundant_equalities_has_independent_rows_and_the_same_solutions(
+    with_arm: bool,
+) -> None:
+    """Checks, for the one-finger pivot with or without an arm, that the rounding program without
+    redundant equalities has fewer equality rows than the full program, that its equality rows have
+    linearly independent gradients at the solutions of SNOPT and Ipopt that succeed, and that every
+    constraint of the full program, including the omitted equalities, holds at those solutions.
+    Without the arm both solvers succeed. With the arm, SNOPT fails and Ipopt succeeds."""
+    arguments, knot_points = _pivot_with_arm()
+    if not with_arm:
+        arguments = (_box(),) + arguments[1:]
+    full, _, full_entries = _build_state_sequence_program(*arguments)
+    reduced, _, entries = _build_state_sequence_program(*arguments, omit_redundant_equalities=True)
+    guess = _guess(reduced, entries, knot_points)
+    assert len(_equality_jacobian(reduced, guess)) < len(_equality_jacobian(full, _guess(full, full_entries, knot_points)))
+    results = [solver.Solve(reduced, guess) for solver in [SnoptSolver(), IpoptSolver()]]
+    assert [result.is_success() for result in results] == [not with_arm, True]
+    for result in (result for result in results if result.is_success()):
+        jacobian = _equality_jacobian(reduced, result.GetSolution())
+        assert np.linalg.matrix_rank(jacobian, tol=1e-9 * np.linalg.norm(jacobian, 2)) == len(jacobian)
+        # Both programs add their variables in the same order, so a value of the variables of the
+        # program without redundant equalities is one of the full program's.
+        assert full.CheckSatisfied(full.GetAllConstraints(), result.GetSolution(), 1e-6)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def test_rounding_with_options_off_is_snopt_on_the_full_program() -> None:
+    """Checks that, with both options off, the rounding runs SNOPT alone, on the program the
+    restriction relaxes, from the restriction's first moments."""
+    arguments, knot_points = _pivot_with_arm()
+    rounded = solve_state_sequence_with_snopt(
+        *arguments, knot_points, omit_redundant_equalities=False, with_ipopt=False
+    )
+    full, _, entries = _build_state_sequence_program(*arguments)
+    # Drake's type stubs reject float arrays where they accept them at run time.
+    result = SnoptSolver().Solve(full, _guess(full, entries, knot_points))  # pyright: ignore[reportArgumentType]
+    assert rounded.solver == "SNOPT" and [run.solver for run in rounded.solver_runs] == ["SNOPT"]
+    assert rounded.success == result.is_success() and rounded.cost == result.get_optimal_cost()
+
+
+def test_rounding_with_both_solvers_keeps_the_cheaper_plan() -> None:
+    """Checks that the rounding runs SNOPT and Ipopt, and that its plan has the lowest cost among
+    the runs that succeed and is from the solver of that run."""
+    arguments, knot_points = _pivot_with_arm()
+    rounded = solve_state_sequence_with_snopt(*arguments, knot_points)
+    runs = rounded.solver_runs
+    assert [run.solver for run in runs] == ["SNOPT", "Ipopt"]
+    best = min((run for run in runs if run.success), key=lambda run: run.cost)
+    assert rounded.success and rounded.cost == best.cost and rounded.solver == best.solver
+    assert rounded.wall_time == pytest.approx(sum(run.wall_time for run in runs))
+
+
+def test_rounding_runs_ipopt_only_when_the_linear_constraints_have_a_solution() -> None:
+    """Checks that with x = 1, both solvers run, and that with x = 1 and x = 2, which no point
+    meets, SNOPT runs alone and fails."""
+    prog = MathematicalProgram()
+    x = prog.NewContinuousVariables(1, "x")
+    prog.AddLinearEqualityConstraint(x[0] == 1)
+    prog.AddCost(x[0] ** 2)
+    result, runs = solve_with_snopt_and_ipopt(prog, np.zeros(1), with_ipopt=True)
+    assert [run.solver for run in runs] == ["SNOPT", "Ipopt"] and result.is_success()
+    prog.AddLinearEqualityConstraint(x[0] == 2)
+    result, runs = solve_with_snopt_and_ipopt(prog, np.zeros(1), with_ipopt=True)
+    assert [run.solver for run in runs] == ["SNOPT"] and not result.is_success()

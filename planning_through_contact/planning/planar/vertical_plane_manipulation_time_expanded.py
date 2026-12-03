@@ -114,7 +114,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RelaxationMethod,
     RestrictionSolution,
     RoundingOptions,
-    SnoptSolution,
+    RoundingSolution,
     TableContact,
     TwoLinkArm,
     VerticalPlaneProblem,
@@ -157,7 +157,7 @@ class RoundingCandidate(NamedTuple):
     finger_states: list[tuple[FingerState, ...]]
     relaxed_knot_points: list[npt.NDArray[np.float64]]
     restriction: RestrictionSolution
-    rounded: SnoptSolution
+    rounded: RoundingSolution
 
 
 class PlanResult(NamedTuple):
@@ -1586,7 +1586,7 @@ def _restriction_and_rounding(
     target_pose: PlanarPose,
     num_mosek_threads: int,
     rounding_options: RoundingOptions,
-) -> tuple[RestrictionSolution, SnoptSolution]:
+) -> tuple[RestrictionSolution, RoundingSolution]:
     """Solves the restriction to the states, then SNOPT from its first moments with
     rounding_options."""
     restriction = solve_state_sequence_restriction(

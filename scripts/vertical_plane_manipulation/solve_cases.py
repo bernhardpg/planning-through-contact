@@ -125,7 +125,7 @@ def _solve_and_save(case: Case, output_dir: Path) -> dict:
             "rounding": {
                 "success": rounded.success,
                 "cost": _finite_or_none(rounded.cost),
-                "snopt_wall_time": rounded.wall_time,
+                "rounding_wall_time": rounded.wall_time,
                 "knot_points": [z.tolist() for z in rounded_knot_points],
             },
         }

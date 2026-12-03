@@ -195,7 +195,7 @@ const KIND_LABEL = { relaxation: "relaxed (first moments)", rounding: "rounded (
 const TIME_PARTS = [
   { key: "t_build", label: "build relaxation, wall", value: (r) => r.relaxation.build_wall_time, opacity: 0.35 },
   { key: "t_solve", label: "solve relaxation, wall", value: (r) => r.relaxation.solve_wall_time, opacity: 0.75 },
-  { key: "t_snopt", label: "SNOPT rounding, wall", value: (r) => r.rounding.snopt_wall_time, opacity: 1.0 },
+  { key: "t_snopt", label: "rounding, wall", value: (r) => r.rounding.rounding_wall_time, opacity: 1.0 },
 ]
 // Widths in px of the readout's label column and of one column of values.
 const READOUT_LABEL_WIDTH = 150
@@ -514,7 +514,7 @@ function renderSummaryTable() {
       + `<td>${row.num_relaxations_solved} of ${row.num_cases}</td>`
       + `<td class="${row.num_roundings_succeeded < row.num_cases ? "no" : ""}">${row.num_roundings_succeeded} of ${row.num_cases}</td>`
       + `<td>${fmtPct(row.median_gap)}</td><td>${fmtS(row.median_build_wall_time)}</td><td>${fmtS(row.median_solve_wall_time)}</td>`
-      + `<td>${fmtS(row.median_mosek_reported_solve_time)}</td><td>${fmtS(row.median_snopt_wall_time)}</td>`)
+      + `<td>${fmtS(row.median_mosek_reported_solve_time)}</td><td>${fmtS(row.median_rounding_wall_time)}</td>`)
   })
 }
 function renderCaseTable() {
@@ -537,7 +537,7 @@ function renderCaseTable() {
       row += `<td${r.relaxation.success ? "" : " class=\"no\""}>${fmt(r.relaxation.cost)}</td>`
         + `<td${failU}>${r.rounding.success ? fmt(r.rounding.cost) : "failed"}</td>`
         + `<td>${fmtPct(r.gap)}</td><td>${fmtS(r.relaxation.build_wall_time + r.relaxation.solve_wall_time)}</td>`
-        + `<td>${fmtS(r.relaxation.mosek_reported_solve_time)}</td><td>${fmtS(r.rounding.snopt_wall_time)}</td>`
+        + `<td>${fmtS(r.relaxation.mosek_reported_solve_time)}</td><td>${fmtS(r.rounding.rounding_wall_time)}</td>`
     })
     const tr = h("tr", { class: "click" + (ci === caseIdx ? " cur" : "") }, t, row)
     tr.addEventListener("click", () => openCase(ci))
@@ -676,7 +676,7 @@ function renderTimeChart() {
         el("rect", { x: x + 15.5, y: Y(m), width: 7, height: Math.max(0.5, Y(lo) - Y(m)), fill: "none", stroke: colour(si), "stroke-width": 1.3 }, g0)
       }
       const hit = el("rect", { x: x - 2, y: top, width: 28, height: H - top - bottom, fill: "transparent" }, g0)
-      hover(hit, `<b>${c.name}, ${s}</b><br>build relaxation, wall ${fmtS(r.relaxation.build_wall_time)}<br>solve relaxation, wall ${fmtS(r.relaxation.solve_wall_time)}<br>SNOPT rounding, wall ${fmtS(r.rounding.snopt_wall_time)}<br>total wall ${fmtS(r.relaxation.build_wall_time + r.relaxation.solve_wall_time + r.rounding.snopt_wall_time)}<br>MOSEK reported solve time ${fmtS(r.relaxation.mosek_reported_solve_time)}`)
+      hover(hit, `<b>${c.name}, ${s}</b><br>build relaxation, wall ${fmtS(r.relaxation.build_wall_time)}<br>solve relaxation, wall ${fmtS(r.relaxation.solve_wall_time)}<br>rounding, wall ${fmtS(r.rounding.rounding_wall_time)}<br>total wall ${fmtS(r.relaxation.build_wall_time + r.relaxation.solve_wall_time + r.rounding.rounding_wall_time)}<br>MOSEK reported solve time ${fmtS(r.relaxation.mosek_reported_solve_time)}`)
     })
     const t = el("text", { x: gx + 15 * on.length - 2, y: H - bottom + 14, "font-size": 10, "text-anchor": "middle", fill: "var(--fg)" }, g0)
     t.textContent = c.name.length > 16 ? c.name.slice(0, 15) + "…" : c.name
@@ -721,7 +721,7 @@ function renderThumbs() {
     SETTINGS.forEach((s, si) => {
       if (!settingOn(s)) return
       const r = c.results[s]
-      const tot = r.relaxation.build_wall_time + r.relaxation.solve_wall_time + r.rounding.snopt_wall_time
+      const tot = r.relaxation.build_wall_time + r.relaxation.solve_wall_time + r.rounding.rounding_wall_time
       h("div", { style: `color:${colour(si)}` }, nums,
         `L ${fmt(r.relaxation.cost)} · U ${r.rounding.success ? fmt(r.rounding.cost) : "failed"} · gap ${fmtPct(r.gap)} · wall ${fmtS(tot)}`)
     })

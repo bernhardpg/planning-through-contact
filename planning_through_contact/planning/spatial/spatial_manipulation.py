@@ -81,7 +81,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     TABLE_FORCE_COMPONENT_BOUND,
     RelaxationMethod,
     RestrictionSolution,
-    SnoptSolution,
+    RoundingSolution,
 )
 
 # The corners (±1, ±1, ±1), to be scaled by the half extents.
@@ -459,7 +459,7 @@ def solve_state_sequence_with_snopt(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     initial_guess: list[npt.NDArray[np.float64]],
-) -> SnoptSolution:
+) -> RoundingSolution:
     """Solves the nonconvex program of one object state and one state per finger per segment.
 
     Consecutive segments share the pose and finger positions at their shared instant. The first
@@ -487,7 +487,7 @@ def solve_state_sequence_with_snopt(
     result = SnoptSolver().Solve(prog, guess)
     wall_time = time.time() - start
     knot_points = [_evaluate(result, knot) for knot in entries]
-    return SnoptSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
+    return RoundingSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
 
 
 def _build_state_sequence_program(

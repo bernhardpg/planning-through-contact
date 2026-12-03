@@ -89,7 +89,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     ObjectState,
     RelaxationMethod,
     RestrictionSolution,
-    SnoptSolution,
+    RoundingSolution,
     TableContact,
     VerticalPlaneProblem,
     add_finger_table_constraint,
@@ -304,7 +304,7 @@ def solve_state_sequence_with_snopt(
     initial_finger_positions: npt.NDArray[np.float64],
     target_poses: npt.NDArray[np.float64],
     initial_guess: list[npt.NDArray[np.float64]],
-) -> SnoptSolution:
+) -> RoundingSolution:
     """Solves the nonconvex program of one state per object and per finger per segment.
 
     The arguments must satisfy:
@@ -331,7 +331,7 @@ def solve_state_sequence_with_snopt(
     result = SnoptSolver().Solve(prog, guess)
     wall_time = time.time() - start
     knot_points = [_evaluate(result, knot) for knot in entries]
-    return SnoptSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
+    return RoundingSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
 
 
 def _build_state_sequence_program(

@@ -93,7 +93,7 @@ from planning_through_contact.planning.planar.time_expanded_graph import (
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     RelaxationMethod,
     RestrictionSolution,
-    SnoptSolution,
+    RoundingSolution,
 )
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     ObjectSegmentVariables,
@@ -134,7 +134,7 @@ class RoundingCandidate(NamedTuple):
     finger_states: list[tuple[FingerState, ...]]
     relaxed_knot_points: list[npt.NDArray[np.float64]]
     restriction: RestrictionSolution
-    rounded: SnoptSolution
+    rounded: RoundingSolution
 
 
 class PlanResult(NamedTuple):
@@ -1281,7 +1281,7 @@ def _restriction_and_rounding(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     num_mosek_threads: int,
-) -> tuple[RestrictionSolution, SnoptSolution]:
+) -> tuple[RestrictionSolution, RoundingSolution]:
     """Solves the restriction to the states, then SNOPT from its first moments."""
     arguments = (problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose)
     restriction, _, _ = solve_state_sequence_restriction(

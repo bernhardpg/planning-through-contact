@@ -54,7 +54,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RelaxationMethod,
     RestrictionSolution,
     RoundingOptions,
-    SnoptSolution,
+    RoundingSolution,
     all_object_states,
     arm_configurations_at_knot_points,
     point_in_world,
@@ -76,8 +76,8 @@ class Sequence(NamedTuple):
     object_states: list[ObjectState]
     finger_states: list[tuple[FingerState, ...]]
     restriction: RestrictionSolution
-    options_off: SnoptSolution
-    options_on: SnoptSolution
+    options_off: RoundingSolution
+    options_on: RoundingSolution
 
 
 def main() -> None:
@@ -211,7 +211,7 @@ def _round_sequence(
     return Sequence(object_states, finger_states, restriction, options_off, options_on)
 
 
-def _best(sequences: list[Sequence], rounding: Callable[[Sequence], SnoptSolution]) -> Sequence:
+def _best(sequences: list[Sequence], rounding: Callable[[Sequence], RoundingSolution]) -> Sequence:
     """Returns the sequence whose rounding succeeds at the lowest cost, or the first if none
     succeeds."""
     succeeded = [s for s in sequences if rounding(s).success]
@@ -224,7 +224,7 @@ def _rounding_summary(
     case: Case,
     sequences: list[Sequence],
     best: Sequence,
-    rounding: Callable[[Sequence], SnoptSolution],
+    rounding: Callable[[Sequence], RoundingSolution],
 ) -> dict:
     """Returns the summary.json entry of the rounding that rounding selects, whose best plan is
     best's."""
@@ -234,8 +234,8 @@ def _rounding_summary(
         "success": solution.success,
         "num_sequences_rounded": sum(rounding(s).success for s in sequences),
         "best_sequence_index": sequences.index(best),
-        "best_snopt_wall_time": solution.wall_time,
-        "total_snopt_wall_time": sum(rounding(s).wall_time for s in sequences),
+        "best_rounding_wall_time": solution.wall_time,
+        "total_rounding_wall_time": sum(rounding(s).wall_time for s in sequences),
         "largest_joint_turn_degrees": _largest_joint_turn(case, solution.knot_points),
         "largest_free_finger_move": _largest_free_finger_move(case, best, solution.knot_points),
     }

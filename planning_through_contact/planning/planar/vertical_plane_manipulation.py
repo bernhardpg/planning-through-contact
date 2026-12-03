@@ -76,11 +76,18 @@ from typing import Iterable, NamedTuple
 import numpy as np
 import numpy.typing as npt
 from pydrake.solvers import (
+    # Drake's type stubs leave out Binding, which Drake has at run time.
+    Binding,  # pyright: ignore[reportAttributeAccessIssue]
+    ClpSolver,
+    IpoptSolver,
     MakeSemidefiniteRelaxation,
     MathematicalProgram,
+    LinearEqualityConstraint,
+    MathematicalProgramResult,
     MosekSolver,
     SemidefiniteRelaxationOptions,
     SnoptSolver,
+    SolutionResult,
     SolverOptions,
 )
 from pydrake.symbolic import Expression, Variable, Variables
@@ -103,6 +110,14 @@ TABLE_FORCE_COMPONENT_BOUND = 20.0
 # returns per arm and knot point.
 NUM_ARM_ANGLE_VALUES = 8
 _MOTION_NAMES = {0: "stick", 1: "slide+", -1: "slide-"}
+# Relative tolerance of remove_dependent_linear_equalities, on ‖residual in a‖ / ‖a‖ and on
+# |residual in b| / max(1, |b|).
+LINEAR_DEPENDENCE_TOLERANCE = 1e-9
+# Largest constraint violation of a point at which a solver may stop with success. It is SNOPT's
+# default major feasibility tolerance.
+FEASIBILITY_TOLERANCE = 1e-6
+# Largest deviation of cos² θ + sin² θ from 1 of a fixed pose (p, cos θ, sin θ) on the unit circle.
+UNIT_CIRCLE_TOLERANCE = 1e-9
 
 
 class Wall(NamedTuple):
@@ -643,8 +658,11 @@ def add_object_segment_constraints(
     problem: VerticalPlaneProblem,
     state: ObjectState,
     variables: ObjectSegmentVariables,
+    omit_redundant_equalities: bool = False,
 ) -> None:
     """Adds the object's constraints and cost of the state, with F and τ as given in variables.
+    Unless omit_redundant_equalities, every pose has cos² θ + sin² θ = 1 and, with a hand, every
+    hand pose has cos² ψ + sin² ψ = 1.
 
     - The force balance holds at each knot point k of variables.knot_points_with_forces, with table
       forces at the corners that variables.corners_with_table_forces(k) returns.
@@ -663,7 +681,8 @@ def add_object_segment_constraints(
     weight = np.array([0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
         p, cos_th, sin_th = pose[:2], pose[2], pose[3]
-        prog.AddConstraint(cos_th**2 + sin_th**2 == 1)
+        if not omit_redundant_equalities:
+            prog.AddConstraint(cos_th**2 + sin_th**2 == 1)
         prog.AddBoundingBoxConstraint(-1, 1, pose[2:])
         prog.AddBoundingBoxConstraint(-bound, bound, p)
         add_object_pose_constraints(prog, problem, state, pose)
@@ -740,7 +759,10 @@ def add_object_segment_constraints(
             problem.table_force_weight * (table_forces @ table_forces), is_convex=True
         )
     if problem.hand is not None:
-        _add_hand_constraints_and_cost(prog, problem, problem.hand, variables.hand_poses)
+        _add_hand_constraints_and_cost(
+            prog, problem, problem.hand, variables.hand_poses,
+            with_unit_circle_constraints=not omit_redundant_equalities,
+        )
 
 
 def _add_hand_constraints_and_cost(
@@ -748,6 +770,7 @@ def _add_hand_constraints_and_cost(
     problem: VerticalPlaneProblem,
     hand: Hand,
     hand_poses: npt.NDArray[np.object_],
+    with_unit_circle_constraints: bool,
 ) -> None:
     """Adds the hand's constraints and costs for a segment with the hand's poses (h, cos ψ, sin ψ)
     at the knot points k = 0, …, n − 1. Here h is the hand's center in W, ψ its angle, R(ψ) the
@@ -755,7 +778,7 @@ def _add_hand_constraints_and_cost(
 
     At every knot point it adds
 
-        cos² ψ + sin² ψ = 1
+        cos² ψ + sin² ψ = 1                 if with_unit_circle_constraints
         (h + R(ψ) c)_z ≥ 0                  for every corner c of the hand
         −b_W ≤ h ≤ b_W,  −1 ≤ cos ψ, sin ψ ≤ 1
 
@@ -769,7 +792,8 @@ def _add_hand_constraints_and_cost(
     """
     bound = problem.workspace_half_width
     for hand_pose in hand_poses:
-        prog.AddConstraint(hand_pose[2] ** 2 + hand_pose[3] ** 2 == 1)
+        if with_unit_circle_constraints:
+            prog.AddConstraint(hand_pose[2] ** 2 + hand_pose[3] ** 2 == 1)
         prog.AddBoundingBoxConstraint(-1, 1, hand_pose[2:])
         prog.AddBoundingBoxConstraint(-bound, bound, hand_pose[:2])
         for corner in hand.corners():
@@ -899,12 +923,24 @@ def add_orientation_of_faces_in_contact(
         add_orientation_of_face_against_wall(prog, problem, state.wall_index, poses)
 
 
-class SnoptSolution(NamedTuple):
-    """SNOPT's verdict, cost and wall time, and the knot points ordered as in knot_point_values.
+class SolverRun(NamedTuple):
+    """One solver's name, verdict, cost and wall time on a program."""
+
+    solver: str
+    success: bool
+    cost: float
+    wall_time: float
+
+
+class RoundingSolution(NamedTuple):
+    """The rounded plan's verdict, the summed wall time of the solves of the rounding, and the knot
+    points ordered as in knot_point_values.
 
     - cost: the problem's cost of the plan, without the costs that RoundingOptions add
-    - rounding_options_cost: the value of the costs that RoundingOptions add, so that SNOPT's
+    - rounding_options_cost: the value of the costs that RoundingOptions add, so that the solver's
       objective is cost + rounding_options_cost
+    - solver: the name of the solver whose solution is the plan
+    - solver_runs: the run of every solver that solved the rounding program, the plan's among them
     """
 
     cost: float
@@ -912,6 +948,106 @@ class SnoptSolution(NamedTuple):
     wall_time: float
     knot_points: list[npt.NDArray[np.float64]]
     rounding_options_cost: float = 0.0
+    solver: str = "SNOPT"
+    solver_runs: tuple[SolverRun, ...] = ()
+
+
+def solve_with_snopt_and_ipopt(
+    prog: MathematicalProgram, guess: npt.NDArray[np.float64], with_ipopt: bool
+) -> tuple[MathematicalProgramResult, tuple[SolverRun, ...]]:
+    """Solves prog with SNOPT from guess and, if with_ipopt and _has_feasible_linear_constraints,
+    with Ipopt from the same guess. Returns the result of lowest cost among the solves that report
+    success, or SNOPT's when none does, and the run of every solve.
+
+    Ipopt stops with success only at a point that violates no constraint by more than
+    FEASIBILITY_TOLERANCE, as SNOPT does with its default options.
+    """
+    solvers: list[SnoptSolver | IpoptSolver] = [SnoptSolver()]
+    if with_ipopt and _has_feasible_linear_constraints(prog):
+        solvers.append(IpoptSolver())
+    options = SolverOptions()
+    options.SetOption(IpoptSolver.id(), "constr_viol_tol", FEASIBILITY_TOLERANCE)
+    options.SetOption(IpoptSolver.id(), "acceptable_constr_viol_tol", FEASIBILITY_TOLERANCE)
+    results, runs = [], []
+    for solver in solvers:
+        start = time.time()
+        result = solver.Solve(prog, guess, options)  # pyright: ignore[reportArgumentType]
+        runs.append(
+            SolverRun(
+                solver.solver_id().name(),
+                result.is_success(),
+                result.get_optimal_cost(),
+                time.time() - start,
+            )
+        )
+        results.append(result)
+    successful = [i for i, run in enumerate(runs) if run.success]
+    best = min(successful, key=lambda i: runs[i].cost) if successful else 0
+    return results[best], tuple(runs)
+
+
+def _has_feasible_linear_constraints(prog: MathematicalProgram) -> bool:
+    """Returns False if CLP finds that no point meets every linear constraint, linear equality
+    constraint and bound of prog, and True otherwise, also when CLP stops without deciding."""
+    linear_program = MathematicalProgram()
+    linear_program.AddDecisionVariables(prog.decision_variables())
+    for binding in (
+        prog.linear_constraints()
+        + prog.linear_equality_constraints()
+        + prog.bounding_box_constraints()
+    ):
+        # Drake's type stubs reject bindings of subclasses of Constraint, which Drake accepts at
+        # run time.
+        linear_program.AddConstraint(binding)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    result = ClpSolver().Solve(linear_program)
+    return result.get_solution_result() != SolutionResult.kInfeasibleConstraints
+
+
+def remove_dependent_linear_equalities(
+    prog: MathematicalProgram, bindings: list[Binding[LinearEqualityConstraint]]
+) -> None:
+    """Removes from prog every row aᵀz = b of the linear equality constraints bindings, with z the
+    program's variables, for which the rows kept before it, in the order of bindings, have
+    coefficients cⱼ with
+
+        a = Σⱼ cⱼ aⱼ,   b = Σⱼ cⱼ bⱼ
+
+    so the kept rows define the same affine set as all the rows. A row whose a is such a
+    combination and whose b is not is kept, since the rows then have no solution.
+
+    Gram–Schmidt on the kept rows a, with the same steps applied to b, removes a row when its
+    residual in a is at most LINEAR_DEPENDENCE_TOLERANCE · ‖a‖ and its residual in b is at most
+    LINEAR_DEPENDENCE_TOLERANCE · max(1, |b|).
+    """
+    num_vars = prog.num_vars()
+    # Q holds orthonormal rows qₖ that span the kept rows aⱼ, and beta the same combinations of
+    # their bⱼ.
+    Q = np.zeros((0, num_vars))
+    beta = np.zeros(0)
+    for binding in bindings:
+        evaluator = binding.evaluator()
+        indices = prog.FindDecisionVariableIndices(binding.variables())
+        A, b = evaluator.GetDenseA(), evaluator.lower_bound()
+        kept_rows = []
+        for r in range(len(b)):
+            a = np.zeros(num_vars)
+            np.add.at(a, indices, A[r])
+            residual_a, residual_b = a.copy(), b[r]
+            for _ in range(2):
+                coefficients = Q @ residual_a
+                residual_a -= Q.T @ coefficients
+                residual_b -= coefficients @ beta
+            norm = np.linalg.norm(residual_a)
+            if norm > LINEAR_DEPENDENCE_TOLERANCE * np.linalg.norm(a):
+                Q = np.vstack([Q, residual_a / norm])
+                beta = np.append(beta, residual_b / norm)
+                kept_rows.append(r)
+            elif abs(residual_b) > LINEAR_DEPENDENCE_TOLERANCE * max(1.0, abs(b[r])):
+                kept_rows.append(r)
+        if len(kept_rows) < len(b):
+            prog.RemoveConstraint(binding)
+            if kept_rows:
+                prog.AddLinearEqualityConstraint(A[kept_rows], b[kept_rows], binding.variables())
 
 
 @dataclass(frozen=True)
@@ -936,6 +1072,25 @@ class RoundingOptions:
     arm_guess_from_inverse_kinematics: bool = False
     joint_angle_change_weight: float = 0.0
     max_joint_angle_change: float | None = None
+
+
+def knot_points_equal_to_first(
+    knot_points: list[tuple[int, int]], is_equal_to_previous: list[list[bool]]
+) -> set[tuple[int, int]]:
+    """Returns the longest prefix of knot_points, a list of knot points (s, k) of segment s and knot
+    point k in time order or in reverse time order, in which each knot point and the one before it
+    in the list are equal. A knot point (s, k) equals the knot point before it in time
+
+    - when k = 0 and s ≥ 1, by the joint of segments s − 1 and s
+    - when is_equal_to_previous[s][k]
+    """
+    equal = {knot_points[0]}
+    for previous, knot_point in zip(knot_points[:-1], knot_points[1:]):
+        s, k = max(previous, knot_point)
+        if previous not in equal or not (k == 0 or is_equal_to_previous[s][k]):
+            break
+        equal.add(knot_point)
+    return equal
 
 
 def knot_point_values(
@@ -1100,7 +1255,9 @@ def solve_state_sequence_with_snopt(
     target_pose: npt.NDArray[np.float64],
     initial_guess: list[npt.NDArray[np.float64]],
     rounding_options: RoundingOptions = RoundingOptions(),
-) -> SnoptSolution:
+    omit_redundant_equalities: bool = True,
+    with_ipopt: bool = True,
+) -> RoundingSolution:
     """Solves the nonconvex program of one object state and one state per finger per segment.
 
     Consecutive segments share the object pose, finger positions and, with a hand, the hand's pose
@@ -1112,6 +1269,10 @@ def solve_state_sequence_with_snopt(
     guessed pose (p, R) and finger position x. rounding_options changes the guess and adds costs
     and constraints as RoundingOptions says.
 
+    With omit_redundant_equalities, the program leaves out the equality constraints that its other
+    constraints imply. With with_ipopt, Ipopt also solves it from the same guess, and the plan is
+    the solution of lowest cost among the solvers that succeed, or SNOPT's when none does.
+
     Raises ValueError if rounding_options is not RoundingOptions() and the problem has no arms.
     """
     if problem.arms is None and rounding_options != RoundingOptions():
@@ -1120,7 +1281,14 @@ def solve_state_sequence_with_snopt(
             "RoundingOptions()."
         )
     prog, segments, entries = _build_state_sequence_program(
-        problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose
+        problem,
+        object_states,
+        finger_states,
+        n,
+        initial_pose,
+        initial_finger_positions,
+        target_pose,
+        omit_redundant_equalities=omit_redundant_equalities,
     )
     joint_angle_change_costs = _add_joint_angle_change_costs_and_constraints(
         prog, segments, rounding_options
@@ -1141,19 +1309,19 @@ def solve_state_sequence_with_snopt(
             for w, x in zip(segment.finger_positions_W[:, k], finger_positions):
                 for entry, value in zip(w, point_in_world(values[:4], x)):
                     guess[prog.FindDecisionVariableIndex(entry)] = value
-    start = time.time()
-    result = SnoptSolver().Solve(prog, guess)
-    wall_time = time.time() - start
+    result, runs = solve_with_snopt_and_ipopt(prog, guess, with_ipopt)
     knot_points = [_evaluate(result, knot) for knot in entries]
     rounding_options_cost = sum(
         result.GetSolution(cost).Evaluate() for cost in joint_angle_change_costs
     )
-    return SnoptSolution(
+    return RoundingSolution(
         result.get_optimal_cost() - rounding_options_cost,
         result.is_success(),
-        wall_time,
+        sum(run.wall_time for run in runs),
         knot_points,
         rounding_options_cost,
+        result.get_solver_id().name(),
+        runs,
     )
 
 
@@ -1203,11 +1371,19 @@ def _build_state_sequence_program(
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
+    omit_redundant_equalities: bool = False,
 ) -> tuple[MathematicalProgram, list[_SegmentVariables], list[npt.NDArray[np.object_]]]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
     ordered as knot_point_values, one per segment and knot point. In the last segment, forces act
     at every knot point. At its last knot point, table forces act at the corners that
     corners_on_table_at_pose gives for target_pose.
+
+    With omit_redundant_equalities, the program has the same feasible set without the equality
+    constraints that its other constraints imply. The unit circle constraints of the object's and
+    the hand's poses are those of _add_unit_circle_constraints_without_redundant_equalities, and
+    remove_dependent_linear_equalities removes the linear equality rows that the rows before them
+    imply, taking first the rows that join consecutive segments and fix the first and last
+    instants, then those of the segments in the order they are added.
 
     Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
     as VerticalPlaneProblem.allows_contact_faces says.
@@ -1232,9 +1408,15 @@ def _build_state_sequence_program(
                 if segment == len(object_states) - 1
                 else None
             ),
+            omit_redundant_equalities=omit_redundant_equalities,
         )
         for segment, (object_state, fingers) in enumerate(zip(object_states, finger_states))
     ]
+    if omit_redundant_equalities:
+        _add_unit_circle_constraints_without_redundant_equalities(
+            prog, problem, segments, object_states, initial_pose, target_pose
+        )
+    num_segment_linear_equalities = len(prog.linear_equality_constraints())
     for segment, next_segment in zip(segments[:-1], segments[1:]):
         obj, next_obj = segment.object_variables, next_segment.object_variables
         prog.AddLinearEqualityConstraint(next_obj.poses[0] - obj.poses[-1], np.zeros(4))
@@ -1251,8 +1433,86 @@ def _build_state_sequence_program(
         for entry, value in zip(first_obj.hand_poses[0], pose_values(problem.hand.initial_pose)):
             prog.AddLinearEqualityConstraint(entry == value)
     prog.AddLinearEqualityConstraint(segments[-1].object_variables.poses[-1], target_pose)
+    if omit_redundant_equalities:
+        linear = list(prog.linear_equality_constraints())
+        remove_dependent_linear_equalities(
+            prog, linear[num_segment_linear_equalities:] + linear[:num_segment_linear_equalities]
+        )
     entries = [_knot_point_entries(segment, k) for segment in segments for k in range(n)]
     return prog, segments, entries
+
+
+def _add_unit_circle_constraints_without_redundant_equalities(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    segments: list[_SegmentVariables],
+    object_states: list[ObjectState],
+    initial_pose: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+) -> None:
+    """Adds cos² θ + sin² θ = 1 on the object's poses (p, cos θ, sin θ), and cos² ψ + sin² ψ = 1
+    on the hand's poses (h, cos ψ, sin ψ) with a hand, at the knot points where the program's other
+    constraints do not imply them. Let (s, k) be knot point k of segment s, of n knot points. A
+    pose gets no such constraint
+
+    - when k = 0 and s ≥ 1, since the joint of the segments makes it the pose at (s − 1, n − 1)
+    - for the hand, at (0, 0) when the hand's initial_pose is on the unit circle
+    - for the object, when the joints and the states that keep the object's pose constant make it
+      equal to initial_pose or target_pose, and that pose is on the unit circle
+    - for the object, when k ≥ 1 and the state of segment s has a constant pose
+    - for the object, when add_orientation_of_faces_in_contact fixes (cos θ, sin θ) to a unit
+      vector for the state of segment s or, at k = n − 1, of segment s + 1
+    """
+    n = len(segments[0].object_variables.poses)
+    # has_previous_pose[s][k] says whether the object's pose at (s, k) equals that at (s, k − 1).
+    has_previous_pose = [[k >= 1 and _has_constant_pose(problem, state) for k in range(n)] for state in object_states]
+    knot_points = [(s, k) for s in range(len(segments)) for k in range(n)]
+    fixed = set()
+    if _is_on_unit_circle(initial_pose):
+        fixed |= knot_points_equal_to_first(knot_points, has_previous_pose)
+    if _is_on_unit_circle(target_pose):
+        fixed |= knot_points_equal_to_first(knot_points[::-1], has_previous_pose)
+    for s, (segment, state) in enumerate(zip(segments, object_states)):
+        obj = segment.object_variables
+        for k, pose in enumerate(obj.poses):
+            if k == 0 and s >= 1:
+                continue
+            states_at_pose = [state] + ([object_states[s + 1]] if k == n - 1 and s + 1 < len(segments) else [])
+            has_fixed_orientation = any(_has_fixed_orientation(state_at_pose) for state_at_pose in states_at_pose)
+            if not ((s, k) in fixed or has_previous_pose[s][k] or has_fixed_orientation):
+                prog.AddConstraint(pose[2] ** 2 + pose[3] ** 2 == 1)
+            if problem.hand is None:
+                continue
+            hand_pose = obj.hand_poses[k]
+            if not ((s, k) == (0, 0) and _is_on_unit_circle(pose_values(problem.hand.initial_pose))):
+                prog.AddConstraint(hand_pose[2] ** 2 + hand_pose[3] ** 2 == 1)
+
+
+def _has_fixed_orientation(state: ObjectState) -> bool:
+    """Returns whether add_orientation_of_faces_in_contact fixes the orientation of every pose of
+    the state."""
+    return state.contact in (TableContact.FLAT, TableContact.OVERHANG) or state.wall_contact == WallContact.FACE
+
+
+def _has_constant_pose(problem: VerticalPlaneProblem, state: ObjectState) -> bool:
+    """Returns True exactly when the contacts with the table and the wall stick and two corners, or
+    one corner and the orientation, are fixed. The object's constraints of the state then keep its
+    pose the same at every knot point of a segment. A sticking corner on the table keeps its x and
+    its height 0, and a sticking corner against the wall keeps its height and its x = x_w, the
+    wall's x.
+    The positions of two corners in W fix the pose linearly, since p + R c is linear in
+    (p, cos θ, sin θ)."""
+    if state.sliding != 0 or state.wall_sliding != 0:
+        return False
+    num_corners = problem.num_faces
+    fixed_corners = set(state.corners_on_table(num_corners)) | set(state.corners_against_wall(num_corners))
+    return len(fixed_corners) >= 2 or (len(fixed_corners) == 1 and _has_fixed_orientation(state))
+
+
+def _is_on_unit_circle(pose: npt.NDArray[np.float64]) -> bool:
+    """Returns whether the pose (p, cos θ, sin θ) has cos² θ + sin² θ = 1 to within
+    UNIT_CIRCLE_TOLERANCE."""
+    return bool(abs(pose[2] ** 2 + pose[3] ** 2 - 1) <= UNIT_CIRCLE_TOLERANCE)
 
 
 def _knot_point_entries(segment: _SegmentVariables, k: int) -> npt.NDArray[np.object_]:
@@ -1281,6 +1541,7 @@ def _add_segment(
     finger_states: tuple[FingerState, ...],
     n: int,
     corners_on_table_at_last_knot_point: list[int] | None,
+    omit_redundant_equalities: bool,
 ) -> _SegmentVariables:
     """Adds one segment of the nonconvex program and returns its variables. Forces act at the
     first n − 1 knot points, and also at the last if corners_on_table_at_last_knot_point is
@@ -1344,7 +1605,11 @@ def _add_segment(
                     else point_in_world(obj.poses[k], xs[j, k])
                 )
                 arm_cos_sin[j, k] = add_arm_constraints(
-                    prog, problem.arms[j], finger_W, obj.hand_pose(k)
+                    prog,
+                    problem.arms[j],
+                    finger_W,
+                    obj.hand_pose(k),
+                    omit_redundant_equalities=omit_redundant_equalities,
                 )
         add_displacement_cost(
             prog,
@@ -1360,7 +1625,9 @@ def _add_segment(
         for row in range(2):
             prog.AddConstraint(obj.finger_forces[k][row] - total[row] == 0)
         prog.AddConstraint(obj.finger_torques[k] - torque[k] == 0)
-    add_object_segment_constraints(prog, problem, object_state, obj)
+    add_object_segment_constraints(
+        prog, problem, object_state, obj, omit_redundant_equalities=omit_redundant_equalities
+    )
     add_orientation_of_faces_in_contact(prog, problem, object_state, obj.poses)
     return _SegmentVariables(obj, xs, fs, arm_cos_sin, finger_positions_W)
 
@@ -1418,6 +1685,7 @@ def add_arm_constraints(
     arm: TwoLinkArm,
     finger_W: npt.NDArray[np.object_],
     hand_pose: npt.NDArray[np.object_] | None = None,
+    omit_redundant_equalities: bool = False,
 ) -> npt.NDArray[np.object_]:
     """Adds the constraints that put the arm's tip at the finger's center, keep its elbow at or
     above the table top, and keep its joint angles in their ranges, at one knot point. Returns
@@ -1446,6 +1714,12 @@ def add_arm_constraints(
     They are quadratic in a and bilinear in a and the hand's pose. With finger_W = p + R x, the tip
     equality is also bilinear in the object's pose (p, R) and x.
 
+    With omit_redundant_equalities, it leaves out cos² qᵢ + sin² qᵢ = 1 for i = 1, 2, and of the
+    constraints that make qᵢ the angle from a unit vector u to a unit vector v it keeps only
+    v = R(qᵢ) u. With ‖u‖ = ‖v‖ = 1 this equation gives cos² qᵢ + sin² qᵢ = 1, cos qᵢ = uᵀv and
+    sin qᵢ = u_x v_z − u_z v_x. The vectors u and v are among (cos ψ, sin ψ), (c₁, s₁) and
+    (c₂, s₂), which have unit norm.
+
     NOTE: The unit circle equalities imply the bounds on a. A semidefinite relaxation imposes
     these equalities only on the second moments, and the bounds then also bound the first moments
     of a.
@@ -1459,14 +1733,19 @@ def add_arm_constraints(
     hand_cos_sin = np.array([1.0, 0.0]) if hand_pose is None else hand_pose[2:]
     elbow = np.array([b_x, b_z]) + l_1 * link_1
     tip = elbow + l_2 * link_2
-    for cos_sin in (link_1, link_2, joint_1, joint_2):
+    unit_vectors = (link_1, link_2) if omit_redundant_equalities else (link_1, link_2, joint_1, joint_2)
+    for cos_sin in unit_vectors:
         prog.AddConstraint(cos_sin[0] ** 2 + cos_sin[1] ** 2 == 1)
     prog.AddBoundingBoxConstraint(-1, 1, angle_cos_sin)
     for row in range(2):
         prog.AddConstraint(tip[row] - finger_W[row] == 0)
     prog.AddLinearConstraint(elbow[1] >= 0)
-    _add_rotation_constraints(prog, hand_cos_sin, link_1, joint_1)
-    _add_rotation_constraints(prog, link_1, link_2, joint_2)
+    _add_rotation_constraints(
+        prog, hand_cos_sin, link_1, joint_1, with_second_equation=not omit_redundant_equalities
+    )
+    _add_rotation_constraints(
+        prog, link_1, link_2, joint_2, with_second_equation=not omit_redundant_equalities
+    )
     _add_joint_angle_range(prog, joint_2, arm.elbow_angle_range())
     if arm.shoulder_angle_range is not None:
         _add_joint_angle_range(prog, joint_1, arm.shoulder_angle_range)
@@ -1478,6 +1757,7 @@ def _add_rotation_constraints(
     u: npt.NDArray[np.object_] | npt.NDArray[np.float64],
     v: npt.NDArray[np.object_],
     r: npt.NDArray[np.object_],
+    with_second_equation: bool,
 ) -> None:
     """Adds the constraints that make r = (cos φ, sin φ) the rotation from the unit vector u to the
     unit vector v:
@@ -1487,11 +1767,11 @@ def _add_rotation_constraints(
 
     where R(φ) is the rotation by φ. For unit vectors u, v and r, each equation implies the other.
     When u is a constant, the second equation is linear and equivalent to the first, so only the
-    first is added.
+    first is added. The second is added only if with_second_equation.
     """
     prog.AddConstraint(v[0] - (u[0] * r[0] - u[1] * r[1]) == 0)
     prog.AddConstraint(v[1] - (u[1] * r[0] + u[0] * r[1]) == 0)
-    if isinstance(u[0], float):
+    if isinstance(u[0], float) or not with_second_equation:
         return
     prog.AddConstraint(r[0] - (u[0] * v[0] + u[1] * v[1]) == 0)
     prog.AddConstraint(r[1] - (u[0] * v[1] - u[1] * v[0]) == 0)

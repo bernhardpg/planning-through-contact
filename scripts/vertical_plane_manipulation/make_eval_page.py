@@ -288,7 +288,7 @@ def _setting_summary(cases: list[dict], setting: str) -> dict:
         "median_mosek_reported_solve_time": statistics.median(
             r["relaxation"]["mosek_reported_solve_time"] for r in results
         ),
-        "median_snopt_wall_time": statistics.median(r["rounding"]["snopt_wall_time"] for r in results),
+        "median_rounding_wall_time": statistics.median(r["rounding"]["rounding_wall_time"] for r in results),
     }
 
 
