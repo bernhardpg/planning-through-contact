@@ -1,6 +1,7 @@
 import dataclasses
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
 from pydrake.symbolic import Variable
@@ -13,6 +14,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     add_contact_position_constraints,
     add_object_segment_variables,
     add_rotation_constraints,
+    corners_on_table_at_pose,
     distance_to_rotation,
     pose_values,
     solve_state_sequence_restriction,
@@ -45,18 +47,33 @@ def test_corners_on_faces() -> None:
     assert np.allclose(PROBLEM.corners[edge][:, [0, 2]], [0.05, -0.05])
 
 
-def test_corner_state_has_one_table_force() -> None:
+@pytest.mark.parametrize("with_forces_at_last_knot_point", [False, True])
+def test_corner_state_has_one_table_force(with_forces_at_last_knot_point: bool) -> None:
     """Faces 0, 2 and 5 share one corner, +x +y −z. Resting on that corner, the box gets one table
-    force at each knot point except the last."""
+    force at each of the first n − 1 knot points. If with_forces_at_last_knot_point, that corner is
+    given as corners_on_table_at_last_knot_point, and the box also gets its table force at the last
+    knot point. The knot points that knot_points_with_forces lists are those with a table force."""
     state = ObjectState((0, 2, 5))
     corner = PROBLEM.corners_on_faces(state.faces)
     assert len(corner) == 1
     assert np.allclose(PROBLEM.corners[corner[0]], [0.05, 0.05, -0.05])
     assert state.name() == "corner_0_2_5"
-    variables = add_object_segment_variables(MathematicalProgram(), PROBLEM, state, 3)
+    variables = add_object_segment_variables(
+        MathematicalProgram(), PROBLEM, state, 3, corner if with_forces_at_last_knot_point else None
+    )
     has_force = [[isinstance(force[0], Variable) for force in knot] for knot in variables.table_forces]
-    assert [sum(knot) for knot in has_force] == [1, 1, 0]
+    assert [sum(knot) for knot in has_force] == [1, 1, int(with_forces_at_last_knot_point)]
     assert has_force[0][corner[0]]
+    assert list(variables.knot_points_with_forces) == [0, 1, 2][: 3 if with_forces_at_last_knot_point else 2]
+
+
+def test_corners_on_table_at_pose() -> None:
+    """At rest on face 5, the corners at height 0 are the 4 corners of face 5. Lifted by 1 cm, none
+    is."""
+    on_bottom = pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3))
+    lifted = pose_values(np.array([0.0, 0.0, 0.06]), np.eye(3))
+    assert corners_on_table_at_pose(PROBLEM, on_bottom) == PROBLEM.corners_on_faces((5,))
+    assert corners_on_table_at_pose(PROBLEM, lifted) == []
 
 
 def test_distance_to_rotation() -> None:
@@ -162,3 +179,35 @@ def test_pivot_relaxation_bounds_snopt_cost() -> None:
     assert restriction.success and rounded.success
     assert restriction.cost <= rounded.cost + 1e-6
     assert max(distance_to_rotation(z[3:12].reshape(3, 3)) for z in rounded.knot_points) < 1e-6
+
+
+@pytest.mark.parametrize("final_angle_change, is_feasible", [(0.0, True), (0.2, False)])
+def test_restriction_holds_the_force_balance_at_the_last_knot_point(
+    final_angle_change: float, is_feasible: bool
+) -> None:
+    """Checks that the restriction holds the force balance at the plan's last knot point.
+
+    In one segment, the cube pivots on the edge of faces 0 and 5 with the finger free, so no finger
+    force acts. It starts tipped by 45° about y, where its center of mass is above the edge, so the
+    table forces at the edge's corners balance the weight. It ends tipped by 45° plus
+    final_angle_change. At 45° it rests at every knot point. Tipped further, the weight has a torque
+    about the edge that no force balances at the last knot point, so the restriction is infeasible.
+    """
+
+    def pose_on_edge(angle: float) -> npt.NDArray[np.float64]:
+        c, s = np.cos(angle), np.sin(angle)
+        R = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+        return pose_values(np.array([0.05, 0.0, 0.0]) - R @ np.array([0.05, 0.0, -0.05]), R)
+
+    restriction, _, _ = solve_state_sequence_restriction(
+        PROBLEM,
+        [ObjectState((0, 5))],
+        [(FingerState(4, False),)],
+        n=3,
+        initial_pose=pose_on_edge(np.pi / 4),
+        initial_finger_positions=np.array([[0.0, 0.0, 0.2]]),
+        target_pose=pose_on_edge(np.pi / 4 + final_angle_change),
+        relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+        num_mosek_threads=1,
+    )
+    assert restriction.success == is_feasible

@@ -422,7 +422,13 @@ def _add_segment(
     objects = [
         None
         if state is None
-        else add_object_segment_variables(prog, problem.objects[o], _table_state(state), n)
+        else add_object_segment_variables(
+            prog,
+            problem.objects[o],
+            _table_state(state),
+            n,
+            corners_on_table_at_last_knot_point=None,
+        )
         for o, state in enumerate(object_states)
     ]
     poses = [

@@ -50,7 +50,9 @@ The box's position p and the position x of a free finger are bounded by the work
 width in each coordinate.
 
 A trajectory has segments of n knot points, and consecutive segments share their boundary instant.
-Forces act at the first n − 1 knot points of a segment.
+In every segment but the last, forces act at the first n − 1 knot points, so the forces at a shared
+instant are those of the later segment. In the last segment, forces act at all n knot points, so
+the force balance holds at every knot point of the trajectory.
 """
 
 import itertools
@@ -159,15 +161,32 @@ class ObjectState(NamedTuple):
 class ObjectSegmentVariables(NamedTuple):
     """The box's variables at the n knot points of a segment.
 
-    poses has rows (p, R) with R flattened row by row. table_forces[k, c] is the force of corner c in
-    W, or 0 when the corner is not on the table or k = n − 1. finger_forces and finger_torques hold F
-    and τ in B, or 0 at k = n − 1.
+    - poses has rows (p, R) with R flattened row by row.
+    - table_forces[k, c] is the force of the table on corner c in W at knot point k. It is a
+      decision variable when forces act at k and corner c rests on the table at k, and 0 otherwise.
+    - finger_forces and finger_torques hold F and τ in B, or 0 when no forces act at k.
+
+    A force that does not act is the number 0, and a force that acts holds decision variables. The
+    methods below read which forces act from this.
     """
 
     poses: npt.NDArray[np.object_]
     table_forces: npt.NDArray[np.object_]
     finger_forces: npt.NDArray[np.object_]
     finger_torques: npt.NDArray[np.object_]
+
+    # TODO: share knot_points_with_forces and corners_with_table_forces with the
+    # ObjectSegmentVariables of vertical_plane_manipulation.
+    @property
+    def knot_points_with_forces(self) -> range:
+        """Returns the knot points at which forces act: all n if F at the last knot point is a
+        decision variable, and the first n − 1 otherwise."""
+        n = len(self.poses)
+        return range(n if isinstance(self.finger_forces[-1][0], Variable) else n - 1)
+
+    def corners_with_table_forces(self, k: int) -> list[int]:
+        """Returns the corners with a table force at knot point k."""
+        return [c for c, force in enumerate(self.table_forces[k]) if isinstance(force[0], Variable)]
 
 
 def pose_values(p: npt.NDArray[np.float64], R: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -201,18 +220,35 @@ def distance_to_rotation(R: npt.NDArray[np.float64]) -> float:
 
 
 def add_object_segment_variables(
-    prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, n: int
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    n: int,
+    corners_on_table_at_last_knot_point: list[int] | None,
 ) -> ObjectSegmentVariables:
-    """Returns new variables for the box over a segment of n knot points, with F and τ."""
+    """Returns new variables for the box over a segment of n knot points, with F and τ.
+
+    Forces act at the first n − 1 knot points, with table forces at the corners on the state's
+    faces. If corners_on_table_at_last_knot_point is given, forces also act at the last knot point,
+    with table forces at those corners.
+    """
+    with_forces_at_last_knot_point = corners_on_table_at_last_knot_point is not None
+    num_knot_points_with_forces = n if with_forces_at_last_knot_point else n - 1
     table_forces = np.zeros((n, len(problem.corners), 3), dtype=object)
-    for k in range(n - 1):
-        for c in problem.corners_on_faces(state.faces):
+    for k in range(num_knot_points_with_forces):
+        on_table = (
+            corners_on_table_at_last_knot_point
+            if k == n - 1 and corners_on_table_at_last_knot_point is not None
+            else problem.corners_on_faces(state.faces)
+        )
+        for c in on_table:
             table_forces[k, c] = prog.NewContinuousVariables(3, f"lambda_{k}_{c}")
+    no_forces = np.zeros((n - num_knot_points_with_forces, 3))
     return ObjectSegmentVariables(
         poses=prog.NewContinuousVariables(n, 12, "pose"),
         table_forces=table_forces,
-        finger_forces=np.vstack([prog.NewContinuousVariables(n - 1, 3, "F"), np.zeros((1, 3))]),
-        finger_torques=np.vstack([prog.NewContinuousVariables(n - 1, 3, "tau"), np.zeros((1, 3))]),
+        finger_forces=np.vstack([prog.NewContinuousVariables(num_knot_points_with_forces, 3, "F"), no_forces]),
+        finger_torques=np.vstack([prog.NewContinuousVariables(num_knot_points_with_forces, 3, "tau"), no_forces]),
     )
 
 
@@ -256,6 +292,20 @@ def add_orientation_constraints(
         prog.AddLinearConstraint(sum(normal @ r for normal in normals) <= -1)
 
 
+# Distance in metres within which corners_on_table_at_pose counts a corner as on the table.
+CORNER_ON_TABLE_TOLERANCE = 1e-9
+
+
+def corners_on_table_at_pose(problem: SpatialManipulationProblem, pose: npt.NDArray[np.float64]) -> list[int]:
+    """Returns the corners within CORNER_ON_TABLE_TOLERANCE of height 0 at the pose pose = (p, R),
+    where p is the box's position and R its rotation, flattened row by row."""
+    return [
+        c
+        for c, corner in enumerate(problem.corners)
+        if abs(point_in_world(pose, corner)[2]) <= CORNER_ON_TABLE_TOLERANCE
+    ]
+
+
 def add_object_pose_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, pose: npt.NDArray[np.object_]
 ) -> None:
@@ -278,8 +328,9 @@ def add_object_segment_constraints(
     state: ObjectState,
     variables: ObjectSegmentVariables,
 ) -> None:
-    """Adds the box's constraints and cost of the state, with F and τ as given in variables."""
-    n = len(variables.poses)
+    """Adds the box's constraints and cost of the state, with F and τ as given in variables. The
+    force balance holds at each knot point k of variables.knot_points_with_forces, with table
+    forces at the corners that variables.corners_with_table_forces(k) returns."""
     on_table = problem.corners_on_faces(state.faces)
     weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
@@ -287,15 +338,18 @@ def add_object_segment_constraints(
         add_rotation_constraints(prog, R)
         prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, pose[:3])
         add_object_pose_constraints(prog, problem, state, pose)
-        if k == n - 1:
+        if k not in variables.knot_points_with_forces:
             continue
-        total_table_force = sum(variables.table_forces[k, c] for c in on_table)
+        with_table_force = variables.corners_with_table_forces(k)
+        total_table_force = sum(variables.table_forces[k, c] for c in with_table_force)
         for row in variables.finger_forces[k] + R.T @ (total_table_force + weight):
             prog.AddConstraint(row == 0)
-        table_torque = sum(cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in on_table)
+        table_torque = sum(
+            cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in with_table_force
+        )
         for row in variables.finger_torques[k] + table_torque:
             prog.AddConstraint(row == 0)
-        for c in on_table:
+        for c in with_table_force:
             _add_table_force_constraints(prog, problem.table_friction_coeff, variables.table_forces[k, c])
 
     for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
@@ -310,7 +364,14 @@ def add_object_segment_constraints(
             + 0.5 * problem.rotation_change_weight * (rotation_change @ rotation_change),
             is_convex=True,
         )
-    table_forces = np.array([f for k in range(n - 1) for c in on_table for f in variables.table_forces[k, c]])
+    table_forces = np.array(
+        [
+            f
+            for k in variables.knot_points_with_forces
+            for c in variables.corners_with_table_forces(k)
+            for f in variables.table_forces[k, c]
+        ]
+    )
     prog.AddQuadraticCost(problem.table_force_weight * (table_forces @ table_forces), is_convex=True)
 
 
@@ -443,7 +504,9 @@ def _build_state_sequence_program(
     list[npt.NDArray[np.object_]],
 ]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
-    ordered as knot_point_values, one per segment and knot point.
+    ordered as knot_point_values, one per segment and knot point. In the last segment, forces act
+    at every knot point. At its last knot point, table forces act at the corners that
+    corners_on_table_at_pose gives for target_pose.
 
     Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
     as SpatialManipulationProblem.allows_contact_faces says.
@@ -457,8 +520,17 @@ def _build_state_sequence_program(
             )
     prog = MathematicalProgram()
     segments = [
-        _add_segment(prog, problem, object_state, fingers, n)
-        for object_state, fingers in zip(object_states, finger_states)
+        _add_segment(
+            prog,
+            problem,
+            object_state,
+            fingers,
+            n,
+            corners_on_table_at_last_knot_point=(
+                corners_on_table_at_pose(problem, target_pose) if s == len(object_states) - 1 else None
+            ),
+        )
+        for s, (object_state, fingers) in enumerate(zip(object_states, finger_states))
     ]
     for (obj, xs, _), (next_obj, next_xs, _) in zip(segments[:-1], segments[1:]):
         prog.AddLinearEqualityConstraint(next_obj.poses[0] - obj.poses[-1], np.zeros(12))
@@ -482,13 +554,16 @@ def _add_segment(
     object_state: ObjectState,
     finger_states: tuple[FingerState, ...],
     n: int,
+    corners_on_table_at_last_knot_point: list[int] | None,
 ) -> tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]:
     """Adds one segment of the nonconvex program and returns the box's variables and the fingers'
-    positions and forces, indexed [finger, knot point]."""
-    obj = add_object_segment_variables(prog, problem, object_state, n)
+    positions and forces, indexed [finger, knot point]. Forces act at the first n − 1 knot points,
+    and also at the last if corners_on_table_at_last_knot_point is given, with table forces at
+    those corners."""
+    obj = add_object_segment_variables(prog, problem, object_state, n, corners_on_table_at_last_knot_point)
     xs = np.zeros((problem.num_fingers, n, 3), dtype=object)
     fs = np.zeros((problem.num_fingers, n, 3), dtype=object)
-    torque = np.zeros((n - 1, 3), dtype=object)
+    torque = np.zeros((n, 3), dtype=object)
     for j, state in enumerate(finger_states):
         if state.beyond_table_edge:
             raise ValueError("The table has no edge, so no finger state can be beyond it.")
@@ -498,7 +573,7 @@ def _add_segment(
             add_contact_position_constraints(prog, problem, x, state.face_idx)
             for k in range(n):
                 xs[j, k] = x
-            for k in range(n - 1):
+            for k in obj.knot_points_with_forces:
                 f = prog.NewContinuousVariables(3, f"f{j}_{k}")
                 add_contact_force_constraints(prog, problem, f, state.face_idx)
                 fs[j, k] = f
@@ -517,7 +592,9 @@ def _add_segment(
                 + problem.force_weight * (fs[j, k] @ fs[j, k]),
                 is_convex=True,
             )
-    for k in range(n - 1):
+        if n - 1 in obj.knot_points_with_forces and state.is_contact:
+            prog.AddQuadraticCost(problem.force_weight * (fs[j, -1] @ fs[j, -1]), is_convex=True)
+    for k in obj.knot_points_with_forces:
         total = sum(fs[j, k] for j in range(problem.num_fingers))
         prog.AddLinearEqualityConstraint(obj.finger_forces[k] - total, np.zeros(3))
         for row in obj.finger_torques[k] - torque[k]:
@@ -576,7 +653,7 @@ def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: np
         prog.AddLinearConstraint(-mu * normal <= tangential)
 
 
-def point_in_world(pose: npt.NDArray[np.object_], point: npt.NDArray) -> npt.NDArray[np.object_]:
+def point_in_world(pose: npt.NDArray, point: npt.NDArray) -> npt.NDArray[np.object_]:
     """Returns p + R y, for a point y in B."""
     return pose[:3] + pose[3:].reshape(3, 3) @ point
 

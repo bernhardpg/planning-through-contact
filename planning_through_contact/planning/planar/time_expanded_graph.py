@@ -23,7 +23,7 @@ a weight y ≥ 0 and a point z ∈ y P. The weights of a segment's pairs sum to 
 they are coupled to, and their points sum to the copies on those edges.
 """
 
-from typing import Any, Callable, Hashable, NamedTuple
+from typing import Any, Callable, Hashable, NamedTuple, TypeVar
 
 import numpy as np
 import numpy.typing as npt
@@ -167,14 +167,18 @@ def add_time_expanded_graph_relaxation(
     return edges
 
 
+# The type of a graph's states.
+_State = TypeVar("_State", bound=Hashable)
+
+
 def vertices_on_paths(
-    states: list[Hashable],
+    states: list[_State],
     num_segments: int,
-    next_states: Callable[[Hashable], list[Hashable]],
-    initial_states: list[Hashable],
-    final_states: list[Hashable],
-    is_vertex: Callable[[int, Hashable], bool],
-) -> list[list[Hashable]]:
+    next_states: Callable[[_State], list[_State]],
+    initial_states: list[_State],
+    final_states: list[_State],
+    is_vertex: Callable[[int, _State], bool],
+) -> list[list[_State]]:
     """Returns, per segment s, the states σ with is_vertex(s, σ) that are on a path from
     initial_states in segment 0 to final_states in segment num_segments − 1 through such vertices.
 

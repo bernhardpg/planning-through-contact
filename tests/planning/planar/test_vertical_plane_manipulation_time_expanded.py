@@ -1,4 +1,6 @@
+import contextlib
 import dataclasses
+from typing import Any
 
 import numpy as np
 import pytest
@@ -17,6 +19,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     object_next_states,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
+    NoPathThroughGraphsError,
     _add_graphs,
     _allows_transition,
     _contact_face_program,
@@ -25,6 +28,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation_time_e
     _contact_faces_by_segment,
     _summed_finger_wrench_set,
     plan,
+    plan_object_states,
     plan_object_states_then_fingers,
 )
 from planning_through_contact.planning.planar.multi_finger_pushing_time_expanded import (
@@ -423,3 +427,48 @@ def test_object_states_then_fingers_bound_is_at_most_the_rounded_cost() -> None:
     assert result.root.relaxed_success
     assert result.best is not None
     assert result.root.relaxed_cost <= result.best_cost + 1e-5
+
+
+@pytest.mark.parametrize("final_angle_change, has_plan", [(0.0, True), (-0.2, False)])
+def test_graphs_have_a_path_only_to_a_target_where_the_box_rests(
+    final_angle_change: float, has_plan: bool
+) -> None:
+    """Checks that, with one segment and the finger starting at (0, 0.2) in the box's frame, from
+    the box on corner 0 at θ₀ = −arctan 2, the relaxations of plan and of plan_object_states solve
+    when the target pose equals the initial pose, and raise NoPathThroughGraphsError for a target tipped 0.2 rad
+    further.
+
+    At θ₀ the center of mass is above corner 0, so the box rests on the corner with no finger
+    force. Tipped further, a finger must hold the box at the last knot point, where the force
+    balance holds. With one segment, the finger starts free and stays free, so no pair or object
+    set of the segment is feasible.
+    """
+    problem = _box()
+
+    def pose_on_corner_0(angle: float) -> PlanarPose:
+        R = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+        x, z = -R @ problem.object_vertices[0]
+        return PlanarPose(x, z, angle)
+
+    balanced_angle = -np.arctan(2.0)
+    arguments: dict[str, Any] = dict(
+        problem=problem,
+        num_segments=1,
+        n=3,
+        initial_pose=pose_on_corner_0(balanced_angle),
+        initial_finger_positions=np.array([[0.0, 0.2]]),
+        target_pose=pose_on_corner_0(balanced_angle + final_angle_change),
+        allow_sliding=False,
+        num_mosek_threads=1,
+    )
+    expectation = contextlib.nullcontext() if has_plan else pytest.raises(NoPathThroughGraphsError)
+    with expectation:
+        assert plan_object_states(**arguments).relaxed_success
+    with expectation:
+        assert plan(
+            **arguments,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=True,
+            contact_face_sets=False,
+            num_sampled_paths=0,
+        ).relaxed_success

@@ -1,6 +1,7 @@
 import dataclasses
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -10,7 +11,9 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RestrictionSolution,
     TableContact,
     VerticalPlaneProblem,
+    corners_on_table_at_pose,
     solve_state_sequence_restriction,
+    solve_state_sequence_with_snopt,
 )
 
 
@@ -47,15 +50,17 @@ def _solve_restriction_of_pivot_with_one_finger(
     - Segments 1 and 2: the box lies flat on face 3. The finger is free beside face 2, then
       beside face 1.
     - Segments 3 to 5: the box pivots on corner 0, and the finger is in contact with face 1.
+    - Segment 6: the box lies flat on face 0, and the finger stays in contact with face 1.
     """
     flat = ObjectState(TableContact.FLAT, 3, 0)
     pivot = ObjectState(TableContact.PIVOT, 0, 0)
     return solve_state_sequence_restriction(
         problem,
-        [flat, flat, pivot, pivot, pivot],
+        [flat, flat, pivot, pivot, pivot, ObjectState(TableContact.FLAT, 0, 0)],
         [
             (FingerState(2, False),),
             (FingerState(1, False),),
+            (FingerState(1, True),),
             (FingerState(1, True),),
             (FingerState(1, True),),
             (FingerState(1, True),),
@@ -71,17 +76,17 @@ def _solve_restriction_of_pivot_with_one_finger(
 
 def test_restriction_of_pivot_with_one_finger_has_the_bound_without_presolve() -> None:
     """Checks that the restriction of _solve_restriction_of_pivot_with_one_finger, with the contact
-    point allowed at the ends of the face, gives the cost L = 55.477 that MOSEK finds without
+    point allowed at the ends of the face, gives the cost L = 55.620 that MOSEK finds without
     presolve.
 
-    With presolve, MOSEK reports L = 54.955 as optimal, at a solution that violates a linear
-    constraint by 9.1e-3. This test fails if presolve is on.
+    With presolve, MOSEK reports L = 55.431 as optimal. That is below the optimal cost 55.620, so
+    the point MOSEK returns violates the constraints. This test fails if presolve is on.
     """
     restriction = _solve_restriction_of_pivot_with_one_finger(
         dataclasses.replace(_box(), contact_margin_from_face_ends=0.0), num_mosek_threads=2
     )
     assert restriction.success
-    np.testing.assert_allclose(restriction.cost, 55.477, atol=1e-2)
+    np.testing.assert_allclose(restriction.cost, 55.620, atol=1e-2)
 
 
 def test_restriction_of_pivot_pushed_only_on_the_left_face_is_infeasible() -> None:
@@ -152,3 +157,89 @@ def test_restriction_rejects_two_fingers_on_the_same_face() -> None:
             RelaxationMethod.EQUALITY_COORDINATES,
             1,  # MOSEK threads
         )
+
+
+@pytest.mark.parametrize("final_angle_change, is_feasible", [(0.0, True), (-0.2, False)])
+def test_restriction_holds_the_force_balance_at_the_last_knot_point(
+    final_angle_change: float, is_feasible: bool
+) -> None:
+    """Checks that the restriction holds the force balance at the plan's last knot point.
+
+    In one segment, the box pivots on corner 0 with the finger free, so no finger force acts. It
+    starts at θ₀ = −arctan 2, where its center of mass is above corner 0, so the table force at
+    corner 0 balances the weight. It ends at θ₀ + final_angle_change. At θ₀ it rests at every knot
+    point. Tipped further, the weight has a torque about corner 0 that no force balances at the
+    last knot point, so the restriction is infeasible.
+    """
+    problem = _box()
+    corner = problem.object_vertices[0]
+
+    def pose_on_corner_0(angle: float) -> npt.NDArray[np.float64]:
+        R = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+        return np.array([*(-R @ corner), np.cos(angle), np.sin(angle)])
+
+    balanced_angle = -np.arctan(2.0)
+    restriction = solve_state_sequence_restriction(
+        problem,
+        [ObjectState(TableContact.PIVOT, 0, 0)],
+        [(FingerState(1, False),)],
+        3,  # knot points per segment
+        pose_on_corner_0(balanced_angle),
+        np.array([[0.0, 0.2]]),
+        pose_on_corner_0(balanced_angle + final_angle_change),
+        RelaxationMethod.EQUALITY_COORDINATES,
+        1,  # MOSEK threads
+    )
+    assert restriction.success == is_feasible
+
+
+def test_plan_ending_in_a_pivot_rests_on_both_corners_of_the_target_face() -> None:
+    """Checks that a plan ending in the pivot state rests the box on every corner that touches the
+    table at the target pose.
+
+    The box pivots on corner 0 by −90° onto face 0, with the finger in contact with face 1 at one
+    point fixed in the box's frame B through the three pivot segments, and the plan ends in the
+    pivot state. At the target pose, corners 0 and 1 are at height 0. Without a table force at
+    corner 1, the finger has to hold the box at the last knot point. To hold the box, the contact
+    point's x-coordinate in B must be at most 0.025. To start the pivot, that x-coordinate must be
+    above 0.05. So without a table force at corner 1, no plan exists. With it, SNOPT finds a plan
+    in which corner 1 carries a normal force above 0.1.
+    """
+    problem = _box()
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    pivot = ObjectState(TableContact.PIVOT, 0, 0)
+    arguments = (
+        problem,
+        [flat, flat, pivot, pivot, pivot],
+        [
+            (FingerState(2, False),),
+            (FingerState(1, False),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+        ],
+        3,  # knot points per segment
+        np.array([0.0, 0.05, 1.0, 0.0]),
+        np.array([[-0.2, 0.0]]),
+        np.array([0.15, 0.1, 0.0, -1.0]),
+    )
+    restriction = solve_state_sequence_restriction(
+        *arguments, RelaxationMethod.EQUALITY_COORDINATES, 1  # MOSEK threads
+    )
+    rounded = solve_state_sequence_with_snopt(*arguments, restriction.knot_points)
+    assert restriction.success and rounded.success
+    # The last knot point holds (p, cos θ, sin θ, x, f, λ₀, …, λ₃), where λ꜀ = (λₜ, λₙ) holds the
+    # tangential and normal table force at corner c. So entry 11 is λ_n of corner 1.
+    corner_1_normal_force = rounded.knot_points[-1][11]
+    assert corner_1_normal_force > 0.1
+
+
+def test_corners_on_table_at_pose() -> None:
+    """Checks that, flat on face 3 at x = 0, corners 3 and 0 are on the table, at x = −0.1 and
+    x = 0.1. With the table's edge at x = 0, only corner 3 is on the table. Lifted by 1 cm, no
+    corner is."""
+    flat = np.array([0.0, 0.05, 1.0, 0.0])
+    lifted = np.array([0.0, 0.06, 1.0, 0.0])
+    assert corners_on_table_at_pose(_box(), flat) == [0, 3]
+    assert corners_on_table_at_pose(dataclasses.replace(_box(), table_edge_x=0.0), flat) == [3]
+    assert corners_on_table_at_pose(_box(), lifted) == []

@@ -51,7 +51,7 @@ import itertools
 import logging
 import time
 from concurrent.futures import Executor, ProcessPoolExecutor
-from typing import Callable, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -106,6 +106,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     add_object_segment_constraints,
     add_object_segment_variables,
     contact_faces,
+    corners_on_table_at_pose,
     cross,
     knot_point_values,
     point_in_world,
@@ -299,6 +300,7 @@ def plan(
     )
     if problem.num_fingers > 1:
         _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
+        _add_force_and_torque_coupling_at_last_knot_point(prog, [finger_pairs[-1] for finger_pairs in pairs])
     build_wall_time = time.time() - graph_start
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
@@ -501,6 +503,9 @@ def plan_object_states_then_fingers(
     infeasible, or when 100 samples give no new sequence. The box graph's first relaxed cost is a
     lower bound on every plan's cost. The later ones are not, when a removed sequence has plans that
     rounding missed.
+
+    Raises NoPathThroughGraphsError if no path from an initial state to a final state of the
+    box's graph has, in every segment, a state whose set MOSEK does not report infeasible.
     """
     start = time.time()
     relaxation = _object_graph_relaxation(
@@ -683,6 +688,8 @@ def _object_graph_relaxation(
     _object_set_programs_by_segment: the box's program with (F, τ) in the set of
     _wrench_sets_by_segment at every knot point, coupled to the edges as _add_object_sets states.
     If object_state_sequence is given, the graph has only the vertex of that state in each segment.
+    Raises NoPathThroughGraphsError if no path from an initial state to a final state of the
+    box's graph has, in every segment, a state whose set MOSEK does not report infeasible.
 
     Argument for the bound. Take a plan of plan. Its box states form a path of the box's graph. In
     each segment s, each finger j is free or touches a face of a contact state of its graph's
@@ -723,6 +730,11 @@ def _object_graph_relaxation(
         num_mosek_threads,
     )
     object_vertices = object_vertices_on_paths(lambda segment, state: (None, state) in set_programs[segment])
+    if not all(object_vertices):
+        raise NoPathThroughGraphsError(
+            "No path from an initial state to a final state of the box's graph has, in every "
+            "segment, a state whose set MOSEK does not report infeasible."
+        )
     object_edges = add_time_expanded_graph_relaxation(
         prog,
         object_states,
@@ -871,9 +883,23 @@ def _object_set_programs_by_segment(
     target_pose: npt.NDArray[np.float64],
     num_mosek_threads: int,
 ) -> list[dict[tuple[ObjectState | None, ObjectState], StateProgram]]:
-    """Returns, per segment s, the relaxed program of _object_set_nonconvex_program of each box
-    state o′ of object_vertices[s], keyed (None, o′), and of each edge o → o′ with o ≠ o′ and o in
-    object_vertices[s − 1], keyed (o, o′), whose set MOSEK does not report infeasible.
+    """Returns, per segment s, the relaxed programs of _object_set_nonconvex_program whose set MOSEK
+    does not report infeasible.
+
+    The candidate states of segment 0 are object_vertices[0]. The candidate states of segment
+    s > 0 are the states of object_vertices[s] that are next states of a state o whose program
+    (None, o) was returned for segment s − 1. Segment s has:
+
+    - the program of each candidate state o′, keyed (None, o′)
+    - the program of each edge o → o′ from such a state o to a candidate state o′ ≠ o, keyed (o, o′)
+
+    For every plan whose box state oₛ in segment s is in object_vertices[s] for every s, the program
+    (None, oₛ) is returned, and so is (oₛ₋₁, oₛ) when oₛ ≠ oₛ₋₁. The plan's values meet the
+    constraints of (None, oₛ) and (oₛ₋₁, oₛ), so the relaxations of these programs are feasible.
+    So (None, oₛ) is returned once oₛ is a candidate state, and (oₛ₋₁, oₛ) once, in addition,
+    (None, oₛ₋₁) was returned for segment s − 1. The state o₀ is a candidate state. If (None, oₛ₋₁)
+    is returned, then oₛ, a next state of oₛ₋₁, is a candidate state. By induction over s, oₛ is a
+    candidate state in every segment.
 
     The wrench set of a program is that of the segment for the face o′ is flat on, or for no face.
 
@@ -890,16 +916,21 @@ def _object_set_programs_by_segment(
     cache: dict[tuple, tuple[MathematicalProgram, ObjectSegmentVariables, StateProgram] | None] = {}
     first_pose: npt.NDArray[np.float64] | None = initial_pose
     by_segment = []
+    states_with_programs: list[ObjectState] = []
     for segment in range(num_segments):
         last_pose = target_pose if segment == num_segments - 1 else None
-        keys = [(None, state) for state in object_vertices[segment]]
-        if segment > 0:
-            keys += [
-                (o, next_o)
-                for o in object_vertices[segment - 1]
-                for next_o in object_next_states(o, object_states)
-                if next_o != o and next_o in object_vertices[segment]
-            ]
+        states = (
+            object_vertices[0]
+            if segment == 0
+            else _states_following(states_with_programs, object_vertices[segment], object_states)
+        )
+        keys = [(None, state) for state in states]
+        keys += [
+            (o, next_o)
+            for o in states_with_programs
+            for next_o in object_next_states(o, object_states)
+            if next_o != o and next_o in states
+        ]
         programs = {}
         nonconvex = []
         for previous_state, state in keys:
@@ -919,8 +950,18 @@ def _object_set_programs_by_segment(
                 if previous_state is None:
                     nonconvex.append((prog, variables.poses[-1]))
         by_segment.append(programs)
+        states_with_programs = [state for previous_state, state in programs if previous_state is None]
         first_pose = _value_fixed_in_all(nonconvex)
     return by_segment
+
+
+def _states_following(
+    previous_states: list[ObjectState], candidates: list[ObjectState], object_states: list[ObjectState]
+) -> list[ObjectState]:
+    """Returns the states of candidates that are next states of a state of previous_states, as
+    object_next_states gives them."""
+    following = {next_o for o in previous_states for next_o in object_next_states(o, object_states)}
+    return [state for state in candidates if state in following]
 
 
 def _object_set_nonconvex_program(
@@ -933,7 +974,7 @@ def _object_set_nonconvex_program(
     previous_state: ObjectState | None,
 ) -> tuple[MathematicalProgram, ObjectSegmentVariables]:
     """Returns the box's program of the state over a segment, _object_segment_program, with, at
-    each knot point k = 0, …, n − 2,
+    each knot point k with forces (the first n − 1, and also the last when last_pose is given),
 
     - (Fₖ, τₖ) = Σⱼ Pⱼᵀ λⱼₖ with λⱼₖ ≥ 0 and Σ λⱼₖ ≤ 1, for the points Pⱼ of finger j in
       wrench_set, so that (Fₖ, τₖ) is in the set, or Fₖ = 0 and τₖ = 0 if no finger has points,
@@ -941,10 +982,11 @@ def _object_set_nonconvex_program(
 
     and its variables. If given, first_pose fixes the pose at the first knot point and last_pose at
     the last, and the pose at the first knot point also meets the constraints of
-    add_object_pose_constraints for previous_state.
+    add_object_pose_constraints for previous_state. At the last knot point, table forces act at
+    the corners that corners_on_table_at_pose gives for last_pose.
     """
-    prog, obj = _object_segment_program(problem, state, n)
-    for k in range(n - 1):
+    prog, obj = _object_segment_program(problem, state, n, _corners_on_table_at_last_knot_point(problem, last_pose))
+    for k in obj.knot_points_with_forces:
         wrench = np.concatenate([obj.finger_forces[k], obj.finger_torques[k]])
         combination = np.zeros(6, dtype=object)
         for j, points in enumerate(wrench_set):
@@ -1202,6 +1244,34 @@ def _add_force_and_torque_coupling(
                 prog.AddLinearEqualityConstraint(object_torque - finger_torque == 0)
 
 
+def _add_force_and_torque_coupling_at_last_knot_point(
+    prog: MathematicalProgram,
+    last_segment_pairs: list[dict[tuple[ObjectState | None, ObjectState, FingerState], VertexCopy]],
+) -> None:
+    """Adds, for each finger j, that F at the last knot point of the last segment summed over
+    finger j's pairs in that segment equals f summed over the fingers and their pairs, and the same
+    for τ. last_segment_pairs holds each finger's pairs of the last segment.
+
+    A plan has, per finger, one pair of weight 1, which holds the plan's F and that finger's f, and
+    every other pair has weight 0. So both sides equal the plan's F = Σⱼ fⱼ, and likewise for τ.
+    """
+    # TODO: share this function between the planar and spatial planners. F and τ have 2 entries and
+    # 1 entry in the planar planner, and 3 each in the spatial one.
+
+    def summed(pairs: list[VertexCopy], entry_of: Callable[[VertexCopy], object]) -> Any:
+        return np.array([pair.scaled(entry_of(pair)) for pair in pairs], dtype=object).sum()
+
+    all_pairs = [pair for pairs in last_segment_pairs for pair in pairs.values()]
+    for row in range(3):
+        finger_force = summed(all_pairs, lambda p: p.variables.finger_variables.fs[-1][row])
+        finger_torque = summed(all_pairs, lambda p: p.variables.finger_variables.taus[-1][row])
+        for pairs in last_segment_pairs:
+            object_force = summed(list(pairs.values()), lambda p: p.variables.object_variables.finger_forces[-1][row])
+            object_torque = summed(list(pairs.values()), lambda p: p.variables.object_variables.finger_torques[-1][row])
+            prog.AddLinearEqualityConstraint(object_force - finger_force == 0)
+            prog.AddLinearEqualityConstraint(object_torque - finger_torque == 0)
+
+
 def _restriction_and_rounding(
     problem: SpatialManipulationProblem,
     object_states: list[ObjectState],
@@ -1231,31 +1301,48 @@ def _on_distinct_axes(faces: tuple[int, ...]) -> bool:
 
 
 def _object_segment_program(
-    problem: SpatialManipulationProblem, state: ObjectState, n: int
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    n: int,
+    corners_on_table_at_last_knot_point: list[int] | None,
 ) -> tuple[MathematicalProgram, ObjectSegmentVariables]:
     """Returns the box's program of the state over a segment, with the bounds on F and τ of
-    _add_finger_force_and_torque_bounds, and the program's variables."""
+    _add_finger_force_and_torque_bounds, and the program's variables. Forces act at the first
+    n − 1 knot points, and also at the last if corners_on_table_at_last_knot_point is given, with
+    table forces at those corners."""
     prog = MathematicalProgram()
-    variables = add_object_segment_variables(prog, problem, state, n)
+    variables = add_object_segment_variables(prog, problem, state, n, corners_on_table_at_last_knot_point)
     add_object_segment_constraints(prog, problem, state, variables)
     _add_finger_force_and_torque_bounds(prog, problem, variables)
     return prog, variables
 
 
+# TODO: share this function with vertical_plane_manipulation_time_expanded, which has the same one
+# for its problem type.
+def _corners_on_table_at_last_knot_point(
+    problem: SpatialManipulationProblem, last_pose: npt.NDArray[np.float64] | None
+) -> list[int] | None:
+    """Returns corners_on_table_at_pose at last_pose, or None if last_pose is not given."""
+    return None if last_pose is None else corners_on_table_at_pose(problem, last_pose)
+
+
 def _add_finger_force_and_torque_bounds(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, variables: ObjectSegmentVariables
 ) -> None:
-    """Adds |F_r| ≤ F̄ and |τ_r| ≤ 2 w F̄ for each entry r at knot points k = 0, …, n − 2, where
+    """Adds |Fᵣ| ≤ F̄ and |τᵣ| ≤ 2 w F̄ for each entry r at the knot points of
+    variables.knot_points_with_forces, where
     F̄ = num_fingers · FORCE_COMPONENT_BOUND and w is the workspace's half width."""
     force_bound = problem.num_fingers * FORCE_COMPONENT_BOUND
     torque_bound = 2 * problem.workspace_half_width * force_bound
-    for k in range(len(variables.poses) - 1):
+    for k in variables.knot_points_with_forces:
         prog.AddBoundingBoxConstraint(-force_bound, force_bound, variables.finger_forces[k])
         prog.AddBoundingBoxConstraint(-torque_bound, torque_bound, variables.finger_torques[k])
 
 
 def _object_segment_bounds_program(problem: SpatialManipulationProblem, state: ObjectState, n: int) -> StateProgram:
-    return with_only_bounding_boxes(*_object_segment_program(problem, state, n))
+    return with_only_bounding_boxes(
+        *_object_segment_program(problem, state, n, corners_on_table_at_last_knot_point=None)
+    )
 
 
 def _object_states_holding_pose(
@@ -1268,22 +1355,30 @@ def _object_states_holding_pose(
     """Returns the states whose constraints on the pose at knot point k hold at pose."""
 
     def holds_pose(state: ObjectState) -> bool:
-        prog, variables = _object_segment_program(problem, state, n)
+        prog, variables = _object_segment_program(problem, state, n, corners_on_table_at_last_knot_point=None)
         return holds_values(prog, variables.poses[k], pose)
 
     return [state for state in states if holds_pose(state)]
 
 
 def add_finger_segment_constraints(
-    prog: MathematicalProgram, problem: SpatialManipulationProblem, state: FingerState, n: int
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    state: FingerState,
+    n: int,
+    with_forces_at_last_knot_point: bool,
 ) -> FingerSegmentVariables:
     """Adds one finger's variables, constraints and cost over a segment of n knot points.
 
-    In contact with face i, x is fixed over the segment and on the face, fₖ is in the face's
-    friction pyramid with |fₖ| ≤ FORCE_COMPONENT_BOUND entrywise for k < n − 1, and
-    τₖ = (x − r nᵢ) × fₖ, where r is the finger radius and nᵢ the face's outward normal. Free beyond
-    face i, each xₖ is beyond the face and in the workspace, and f = τ = 0. The cost is the weighted
-    sum of ‖xₖ₊₁ − xₖ‖² and ‖fₖ‖², as in spatial_manipulation.
+    Forces act at the first n − 1 knot points, and also at the last if
+    with_forces_at_last_knot_point. Let r be the finger radius and nᵢ the outward normal of face i.
+
+    - In contact with face i, x is fixed over the segment and on the face. At each knot point k
+      with forces, fₖ is in the face's friction pyramid with |fₖ| ≤ FORCE_COMPONENT_BOUND
+      entrywise, τₖ = (x − r nᵢ) × fₖ, and the cost is w_f ‖fₖ‖², where w_f is the force weight.
+      At a knot point without forces, f = τ = 0.
+    - Free beyond face i, each xₖ is beyond the face and in the workspace, f = τ = 0, and the cost
+      is w_x Σₖ ‖xₖ₊₁ − xₖ‖², where w_x is the finger displacement weight.
     """
     if state.is_contact:
         x = prog.NewContinuousVariables(3, "x")
@@ -1291,8 +1386,9 @@ def add_finger_segment_constraints(
         normal, _, _ = problem.face(state.face_idx)
         contact_point = x - problem.finger_radius * normal
         torque_bound = 2 * problem.workspace_half_width * FORCE_COMPONENT_BOUND
+        num_knot_points_with_forces = n if with_forces_at_last_knot_point else n - 1
         fs, taus = [], []
-        for k in range(n - 1):
+        for k in range(num_knot_points_with_forces):
             f = prog.NewContinuousVariables(3, f"f_{k}")
             tau = prog.NewContinuousVariables(3, f"tau_{k}")
             add_contact_force_constraints(prog, problem, f, state.face_idx)
@@ -1303,10 +1399,11 @@ def add_finger_segment_constraints(
             prog.AddQuadraticCost(problem.force_weight * (f @ f), is_convex=True)
             fs.append(f)
             taus.append(tau)
+        no_forces = [np.zeros(3)] * (n - num_knot_points_with_forces)
         return FingerSegmentVariables(
             xs=np.array([x] * n),
-            fs=np.array(fs + [np.zeros(3)], dtype=object),
-            taus=np.array(taus + [np.zeros(3)], dtype=object),
+            fs=np.array(fs + no_forces, dtype=object),
+            taus=np.array(taus + no_forces, dtype=object),
         )
     xs = [prog.NewContinuousVariables(3, f"x_{k}") for k in range(n)]
     for x in xs:
@@ -1330,7 +1427,7 @@ def _free_states_holding_position(
 
     def holds_position(state: FingerState) -> bool:
         prog = MathematicalProgram()
-        variables = add_finger_segment_constraints(prog, problem, state, n)
+        variables = add_finger_segment_constraints(prog, problem, state, n, with_forces_at_last_knot_point=False)
         return holds_values(prog, variables.xs[0], position)
 
     return [state for state in states if not state.is_contact and holds_position(state)]
@@ -1340,7 +1437,7 @@ def _finger_segment_bounds_program(problem: SpatialManipulationProblem, state: F
     """Returns the finger's variables over a segment and the box of their bounds, with each entry
     of x in [−w, w], where w is the workspace's half width, and no costs."""
     prog = MathematicalProgram()
-    variables = add_finger_segment_constraints(prog, problem, state, n)
+    variables = add_finger_segment_constraints(prog, problem, state, n, with_forces_at_last_knot_point=False)
     bound = problem.workspace_half_width
     for x in variables.xs:
         prog.AddBoundingBoxConstraint(-bound, bound, x)
@@ -1496,27 +1593,32 @@ def _pair_nonconvex_program(
       knot point, and last_pose fixes the box's pose at the last knot point.
     - If given, the box's pose at the first knot point also meets the constraints of
       add_object_pose_constraints for previous_object_state.
+    - Forces act at the first n − 1 knot points, and also at the last when last_pose is given,
+      with table forces at the corners that corners_on_table_at_pose gives for last_pose.
 
     Its costs are the box's if with_object_cost, and the finger's, except the force cost of a
     finger in contact when not with_contact_force_cost.
     """
-    prog, obj = _object_segment_program(problem, object_state, n)
+    with_forces_at_last_knot_point = last_pose is not None
+    prog, obj = _object_segment_program(
+        problem, object_state, n, _corners_on_table_at_last_knot_point(problem, last_pose)
+    )
     if not with_object_cost:
         for cost in prog.GetAllCosts():
             prog.RemoveCost(cost)
     num_costs = len(prog.GetAllCosts())
-    finger = add_finger_segment_constraints(prog, problem, finger_state, n)
+    finger = add_finger_segment_constraints(prog, problem, finger_state, n, with_forces_at_last_knot_point)
     if finger_state.is_contact and not with_contact_force_cost:
         for cost in prog.GetAllCosts()[num_costs:]:
             prog.RemoveCost(cost)
     for pose, x in zip(obj.poses, finger.xs):
         prog.AddConstraint(point_in_world(pose, x)[2] >= problem.finger_radius)
     if problem.num_fingers == 1:
-        for k in range(n - 1):
+        for k in obj.knot_points_with_forces:
             prog.AddLinearEqualityConstraint(obj.finger_forces[k] - finger.fs[k], np.zeros(3))
             prog.AddLinearEqualityConstraint(obj.finger_torques[k] - finger.taus[k], np.zeros(3))
     if fingers_free:
-        for k in range(n - 1):
+        for k in obj.knot_points_with_forces:
             prog.AddLinearEqualityConstraint(obj.finger_forces[k], np.zeros(3))
             prog.AddLinearEqualityConstraint(obj.finger_torques[k], np.zeros(3))
     if first_pose is not None:
@@ -1787,10 +1889,12 @@ def _contact_face_program(
 
     The joint program holds the box's constraints with the orientation constraints of its state,
     the contact constraints of add_finger_segment_constraints of each finger in contact, and, at
-    each knot point k = 0, …, n − 2, F = Σⱼ fⱼ and τ = Σⱼ τⱼ in B, with f = 0 and τ = 0 for a free
+    each knot point with forces, F = Σⱼ fⱼ and τ = Σⱼ τⱼ in B, with f = 0 and τ = 0 for a free
     finger. It does not hold the finger-table constraints. If given, first_pose fixes the box's pose
-    at the first knot point and last_pose at the last. The relaxation has one moment matrix per
-    pair of consecutive knot points, over the box's entries and those of every finger in contact.
+    at the first knot point and last_pose at the last. Forces act at the first n − 1 knot points,
+    and also at the last when last_pose is given, with table forces at the corners that
+    corners_on_table_at_pose gives for last_pose. The relaxation has one moment matrix per pair of
+    consecutive knot points, over the box's entries and those of every finger in contact.
     Its costs are the box's and the force costs of the fingers in contact.
 
     A plan's box state o and finger states σⱼ in a segment meet every constraint of the joint
@@ -1798,13 +1902,16 @@ def _contact_face_program(
     plan include these and F, τ are the fingers' summed forces and torques. So the plan's point is
     in the relaxation.
     """
-    prog, obj = _object_segment_program(problem, object_state, n)
+    with_forces_at_last_knot_point = last_pose is not None
+    prog, obj = _object_segment_program(
+        problem, object_state, n, _corners_on_table_at_last_knot_point(problem, last_pose)
+    )
     fingers = [
-        add_finger_segment_constraints(prog, problem, FingerState(face, True), n)
+        add_finger_segment_constraints(prog, problem, FingerState(face, True), n, with_forces_at_last_knot_point)
         for face in contact_faces
         if face is not None
     ]
-    for k in range(n - 1):
+    for k in obj.knot_points_with_forces:
         prog.AddLinearEqualityConstraint(
             obj.finger_forces[k] - sum((finger.fs[k] for finger in fingers), np.zeros(3)), np.zeros(3)
         )

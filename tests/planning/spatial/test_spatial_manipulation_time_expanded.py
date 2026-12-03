@@ -1,4 +1,6 @@
+import contextlib
 import dataclasses
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -17,7 +19,9 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     add_object_segment_variables,
     pose_values,
 )
+from planning_through_contact.planning.spatial import spatial_manipulation_time_expanded
 from planning_through_contact.planning.spatial.spatial_manipulation_time_expanded import (
+    NoPathThroughGraphsError,
     _finger_wrench_points,
     _follows_object_state,
     _wrench_sets_by_segment,
@@ -25,6 +29,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation_time_expande
     finger_next_states,
     object_next_states,
     plan,
+    plan_object_states,
     plan_object_states_then_fingers,
 )
 
@@ -61,7 +66,7 @@ def _pivot_pose(angle: float) -> npt.NDArray[np.float64]:
 
 def _holds_pose(state: ObjectState, pose: npt.NDArray[np.float64]) -> bool:
     prog = MathematicalProgram()
-    variables = add_object_segment_variables(prog, PROBLEM, state, 2)
+    variables = add_object_segment_variables(prog, PROBLEM, state, 2, corners_on_table_at_last_knot_point=None)
     add_object_segment_constraints(prog, PROBLEM, state, variables)
     return holds_values(prog, variables.poses[0], pose)
 
@@ -199,3 +204,69 @@ def test_summed_finger_wrench_sets_hold_every_finger_wrench() -> None:
             wrench += np.concatenate([f, np.cross(c, f)])
         assert _is_in_summed_hulls(points, wrench)
     assert not _is_in_summed_hulls(points, np.array([5 * FORCE_COMPONENT_BOUND, 0.0, 0.0, 0.0, 0.0, 0.0]))
+
+
+
+@pytest.mark.parametrize("final_angle_change, has_plan", [(0.0, True), (0.2, False)])
+def test_graphs_have_a_path_only_to_a_target_where_the_cube_rests(final_angle_change: float, has_plan: bool) -> None:
+    """Checks that, with one segment and the finger starting at (0, 0, 0.3) in the cube's frame, from
+    the cube tipped by 45° on the edge of faces 0 and 5, the relaxations of plan and of
+    plan_object_states solve when the target pose equals the initial pose, and raise NoPathThroughGraphsError for a
+    target tipped 0.2 rad further.
+
+    At 45° the center of mass is above the edge, so the cube rests on the edge with no finger
+    force. Tipped further, a finger must hold the cube at the last knot point, where the force
+    balance holds. With one segment, the finger starts free and stays free, so no pair or box set
+    of the segment is feasible.
+    """
+    arguments: dict[str, Any] = dict(
+        problem=PROBLEM,
+        num_segments=1,
+        n=3,
+        initial_pose=_pivot_pose(np.pi / 4),
+        initial_finger_positions=np.array([[0.0, 0.0, 0.3]]),
+        target_pose=_pivot_pose(np.pi / 4 + final_angle_change),
+        include_corner_states=False,
+        num_mosek_threads=1,
+    )
+    expectation = contextlib.nullcontext() if has_plan else pytest.raises(NoPathThroughGraphsError)
+    with expectation:
+        assert plan_object_states(**arguments).relaxed_success
+    with expectation:
+        assert plan(**arguments, couple_contact_faces=False, num_sampled_paths=0).relaxed_success
+
+
+def test_box_graph_has_the_same_cost_when_states_following_returns_every_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checks that the box graph of plan_object_states on a 90° pivot over 3 segments has the same
+    relaxed cost as when _states_following returns every candidate state. The check also counts
+    the built programs, so that it fails if _states_following leaves out no state."""
+    arguments: dict[str, Any] = dict(
+        problem=PROBLEM,
+        num_segments=3,
+        n=3,
+        initial_pose=_pivot_pose(0.0),
+        initial_finger_positions=np.array([[0.0, 0.0, 0.15]]),
+        target_pose=_pivot_pose(np.pi / 2),
+        include_corner_states=False,
+        num_mosek_threads=1,
+    )
+    build_program = spatial_manipulation_time_expanded._object_set_nonconvex_program
+    num_built = [0]
+
+    def counting_build_program(*program_arguments: Any) -> Any:
+        num_built[0] += 1
+        return build_program(*program_arguments)
+
+    monkeypatch.setattr(spatial_manipulation_time_expanded, "_object_set_nonconvex_program", counting_build_program)
+    following_only = plan_object_states(**arguments)
+    num_built_following_only = num_built[0]
+    monkeypatch.setattr(
+        spatial_manipulation_time_expanded, "_states_following", lambda previous, candidates, states: candidates
+    )
+    num_built[0] = 0
+    full = plan_object_states(**arguments)
+    assert following_only.relaxed_success and full.relaxed_success
+    assert following_only.relaxed_cost == pytest.approx(full.relaxed_cost, rel=1e-6)
+    assert num_built_following_only < num_built[0]
