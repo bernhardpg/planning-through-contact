@@ -4,9 +4,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from pydrake.autodiffutils import ExtractGradient, InitializeAutoDiff
-from pydrake.solvers import IpoptSolver, LinearConstraint, MathematicalProgram, SnoptSolver
-from pydrake.symbolic import Variable
+from pydrake.solvers import IpoptSolver, MathematicalProgram, SnoptSolver
 
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -33,6 +31,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     solve_state_sequence_with_snopt,
     solve_with_snopt_and_ipopt,
 )
+from tests.utils import equality_jacobian, guess_from_knot_points
 
 ARM = TwoLinkArm(base=(-0.2, 0.0), link_lengths=(0.25, 0.25), elbow_sign=-1)
 ARM_WITH_JOINT_LIMITS = dataclasses.replace(
@@ -732,36 +731,6 @@ def _pivot_with_arm() -> tuple[
     return arguments, restriction.knot_points
 
 
-def _guess(prog: MathematicalProgram, entries: list, knot_points: list) -> npt.NDArray[np.float64]:
-    """Returns the vector of prog's variables with each entry's value from knot_points and 0
-    elsewhere."""
-    guess = np.zeros(prog.num_vars())
-    for knot_entries, values in zip(entries, knot_points):
-        for entry, value in zip(knot_entries, values):
-            if isinstance(entry, Variable):
-                guess[prog.FindDecisionVariableIndex(entry)] = value
-    return guess
-
-
-def _equality_jacobian(prog: MathematicalProgram, x: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    """Returns the gradients at x of the rows of prog's constraints with equal bounds, one per row."""
-    rows = []
-    for binding in prog.GetAllConstraints():
-        evaluator = binding.evaluator()
-        equal = np.flatnonzero(evaluator.lower_bound() == evaluator.upper_bound())
-        if not len(equal):
-            continue
-        indices = prog.FindDecisionVariableIndices(binding.variables())
-        if isinstance(evaluator, LinearConstraint):
-            gradient = evaluator.GetDenseA()
-        else:
-            # Drake's type stubs reject float arrays where they accept them at run time.
-            gradient = ExtractGradient(evaluator.Eval(InitializeAutoDiff(x[indices])))  # pyright: ignore[reportArgumentType]
-        for r in equal:
-            row = np.zeros(len(x))
-            np.add.at(row, indices, gradient[r])
-            rows.append(row)
-    return np.array(rows)
 
 
 @pytest.mark.parametrize("with_arm", [False, True])
@@ -778,12 +747,12 @@ def test_rounding_program_without_redundant_equalities_has_independent_rows_and_
         arguments = (_box(),) + arguments[1:]
     full, _, full_entries = _build_state_sequence_program(*arguments)
     reduced, _, entries = _build_state_sequence_program(*arguments, omit_redundant_equalities=True)
-    guess = _guess(reduced, entries, knot_points)
-    assert len(_equality_jacobian(reduced, guess)) < len(_equality_jacobian(full, _guess(full, full_entries, knot_points)))
+    guess = guess_from_knot_points(reduced, entries, knot_points)
+    assert len(equality_jacobian(reduced, guess)) < len(equality_jacobian(full, guess_from_knot_points(full, full_entries, knot_points)))
     results = [solver.Solve(reduced, guess) for solver in [SnoptSolver(), IpoptSolver()]]
     assert [result.is_success() for result in results] == [not with_arm, True]
     for result in (result for result in results if result.is_success()):
-        jacobian = _equality_jacobian(reduced, result.GetSolution())
+        jacobian = equality_jacobian(reduced, result.GetSolution())
         assert np.linalg.matrix_rank(jacobian, tol=1e-9 * np.linalg.norm(jacobian, 2)) == len(jacobian)
         # Both programs add their variables in the same order, so a value of the variables of the
         # program without redundant equalities is one of the full program's.
@@ -799,7 +768,7 @@ def test_rounding_with_options_off_is_snopt_on_the_full_program() -> None:
     )
     full, _, entries = _build_state_sequence_program(*arguments)
     # Drake's type stubs reject float arrays where they accept them at run time.
-    result = SnoptSolver().Solve(full, _guess(full, entries, knot_points))  # pyright: ignore[reportArgumentType]
+    result = SnoptSolver().Solve(full, guess_from_knot_points(full, entries, knot_points))  # pyright: ignore[reportArgumentType]
     assert rounded.solver == "SNOPT" and [run.solver for run in rounded.solver_runs] == ["SNOPT"]
     assert rounded.success == result.is_success() and rounded.cost == result.get_optimal_cost()
 

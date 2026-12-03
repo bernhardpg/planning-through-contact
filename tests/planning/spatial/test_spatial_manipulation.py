@@ -3,7 +3,7 @@ import dataclasses
 import numpy as np
 import numpy.typing as npt
 import pytest
-from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
+from pydrake.solvers import IpoptSolver, MathematicalProgram, MosekSolver, SnoptSolver, SolverOptions
 from pydrake.symbolic import Variable
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
@@ -13,6 +13,8 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     SLIDING_WHILE_TURNING,
     ObjectState,
     SpatialManipulationProblem,
+    _add_rotation_constraints_without_implied_entries,
+    _build_state_sequence_program,
     add_contact_position_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
@@ -26,6 +28,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
 )
+from tests.utils import equality_jacobian, guess_from_knot_points
 
 PROBLEM = SpatialManipulationProblem(
     half_extents=np.array([0.05, 0.05, 0.05]),
@@ -512,3 +515,100 @@ def test_restriction_holds_the_force_balance_at_the_last_knot_point(
         num_mosek_threads=1,
     )
     assert restriction.success == is_feasible
+
+
+def _pivot_by_90_degrees() -> tuple[
+    tuple[
+        SpatialManipulationProblem,
+        list[ObjectState],
+        list[tuple[FingerState, ...]],
+        int,
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+    ],
+    list[npt.NDArray[np.float64]],
+]:
+    """Returns the arguments of solve_state_sequence_with_snopt before initial_guess for a 90° pivot
+    of the cube about a bottom edge, with the finger free above the top face and then on it. Also
+    returns the first moments of the restriction of that sequence."""
+    top_face = 4
+    arguments = (
+        PROBLEM,
+        [ObjectState((5,)), ObjectState((0, 5)), ObjectState((0,))],
+        [(FingerState(top_face, False),), (FingerState(top_face, True),), (FingerState(top_face, True),)],
+        3,
+        pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3)),
+        np.array([[0.0, 0.0, 0.15]]),
+        pose_values(np.array([0.1, 0.0, 0.05]), np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]])),
+    )
+    restriction, _, _ = solve_state_sequence_restriction(*arguments, RelaxationMethod.EQUALITY_COORDINATES, 1)
+    assert restriction.success
+    return arguments, restriction.knot_points
+
+
+
+
+def test_rotation_constraints_without_implied_entries_describe_so3() -> None:
+    """Checks that, with all entries, the constraints hold at the identity and not at a reflection or at a
+    scaled rotation. A reflection has det R = −1 and a scaled rotation has RᵀR ≠ I, so each breaks
+    one of the two kinds of constraint."""
+    prog = MathematicalProgram()
+    R = prog.NewContinuousVariables(3, 3, "R")
+    # Drake's type stubs reject arrays of Variable and float arrays where they accept them at run time.
+    _add_rotation_constraints_without_implied_entries(prog, R, None, None)  # pyright: ignore[reportArgumentType]
+    constraints = prog.GetAllConstraints()
+    assert prog.CheckSatisfied(constraints, np.eye(3).flatten())  # pyright: ignore[reportCallIssue, reportArgumentType]
+    assert not prog.CheckSatisfied(constraints, REFLECTION.flatten())  # pyright: ignore[reportCallIssue, reportArgumentType]
+    assert not prog.CheckSatisfied(constraints, 1.1 * np.eye(3).flatten())  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def test_rounding_program_without_redundant_equalities_has_independent_rows_and_the_same_solutions() -> None:
+    """Checks three things for the 90° pivot.
+
+    - The rounding program without redundant equalities has fewer equality rows than the full
+      program.
+    - Its equality rows have linearly independent gradients at the solutions of SNOPT and Ipopt.
+    - Every constraint of the full program, the omitted equalities among them, holds at those
+      solutions, so the solutions are feasible for the full program."""
+    arguments, knot_points = _pivot_by_90_degrees()
+    full, _, full_entries = _build_state_sequence_program(*arguments)
+    reduced, _, entries = _build_state_sequence_program(*arguments, omit_redundant_equalities=True)
+    guess = guess_from_knot_points(reduced, entries, knot_points)
+    assert len(equality_jacobian(reduced, guess)) < len(equality_jacobian(full, guess_from_knot_points(full, full_entries, knot_points)))
+    for solver in [SnoptSolver(), IpoptSolver()]:
+        result = solver.Solve(reduced, guess)
+        assert result.is_success()
+        jacobian = equality_jacobian(reduced, result.GetSolution())
+        assert np.linalg.matrix_rank(jacobian, tol=1e-9 * np.linalg.norm(jacobian, 2)) == len(jacobian)
+        # Both programs add their variables in the same order, so a value of the variables of the
+        # program without redundant equalities is one of the full program's. Drake's type stubs
+        # reject a list of bindings and a float array where they accept them at run time.
+        assert full.CheckSatisfied(full.GetAllConstraints(), result.GetSolution(), 1e-6)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def test_rounding_with_options_off_is_snopt_on_the_full_program() -> None:
+    """Checks that, with both options off, the rounding runs SNOPT alone, on the program that
+    _build_state_sequence_program builds without omit_redundant_equalities, from the restriction's
+    first moments."""
+    arguments, knot_points = _pivot_by_90_degrees()
+    rounded = solve_state_sequence_with_snopt(
+        *arguments, knot_points, omit_redundant_equalities=False, with_ipopt=False
+    )
+    full, _, entries = _build_state_sequence_program(*arguments)
+    # Drake's type stubs reject float arrays where they accept them at run time.
+    result = SnoptSolver().Solve(full, guess_from_knot_points(full, entries, knot_points))  # pyright: ignore[reportArgumentType]
+    assert rounded.solver == "SNOPT" and [run.solver for run in rounded.solver_runs] == ["SNOPT"]
+    assert rounded.success == result.is_success() and rounded.cost == result.get_optimal_cost()
+
+
+def test_rounding_with_both_solvers_keeps_the_cheaper_plan() -> None:
+    """Checks that the rounding runs SNOPT and Ipopt, and that its plan has the lowest cost among
+    the runs that succeed and is from the solver of that run."""
+    arguments, knot_points = _pivot_by_90_degrees()
+    rounded = solve_state_sequence_with_snopt(*arguments, knot_points)
+    runs = rounded.solver_runs
+    assert [run.solver for run in runs] == ["SNOPT", "Ipopt"]
+    best = min((run for run in runs if run.success), key=lambda run: run.cost)
+    assert rounded.success and rounded.cost == best.cost and rounded.solver == best.solver
+    assert rounded.wall_time == pytest.approx(sum(run.wall_time for run in runs))

@@ -316,7 +316,7 @@ def _plan_case(problem: SpatialManipulationProblem, case: GraphCase) -> tuple[di
         "rounding": {
             "success": best.rounded.success,
             "cost": best.rounded.cost,
-            "snopt_wall_time": best.rounded.wall_time,
+            "rounding_wall_time": best.rounded.wall_time,
             "knot_points": [z.tolist() for z in drop_repeated_knot_points(best.rounded.knot_points, n)],
         },
     }

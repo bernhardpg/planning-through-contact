@@ -182,7 +182,7 @@ def _solve_and_save(method: RelaxationMethod, output_dir: Path) -> dict:
         "rounding": {
             "success": rounded.success,
             "cost": rounded.cost,
-            "snopt_wall_time": rounded.wall_time,
+            "rounding_wall_time": rounded.wall_time,
             "knot_points": [z.tolist() for z in rounded_knot_points],
         },
         "knot_point_layout": "(p, R row by row, finger position in B, finger force in B, table force in W "

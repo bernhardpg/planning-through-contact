@@ -127,7 +127,6 @@ from pydrake.solvers import (
     MathematicalProgramResult,
     MosekSolver,
     SemidefiniteRelaxationOptions,
-    SnoptSolver,
     SolverOptions,
 )
 from pydrake.symbolic import Variable, Variables
@@ -141,6 +140,9 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RelaxationMethod,
     RestrictionSolution,
     RoundingSolution,
+    knot_points_equal_to_first,
+    remove_dependent_linear_equalities,
+    solve_with_snopt_and_ipopt,
 )
 
 # The corners (±1, ±1, ±1), to be scaled by the half extents.
@@ -473,6 +475,8 @@ def add_orientation_constraints(
 
 # Distance in metres from height 0, and past the table's edge, within which a corner is on the table.
 CORNER_ON_TABLE_TOLERANCE = 1e-9
+# Largest |(RᵀR − I)_ij| at which _is_rotation counts R as a rotation.
+ROTATION_TOLERANCE = 1e-9
 
 
 def corners_on_table_at_pose(problem: SpatialManipulationProblem, pose: npt.NDArray[np.float64]) -> list[int]:
@@ -542,10 +546,13 @@ def add_object_segment_constraints(
     problem: SpatialManipulationProblem,
     state: ObjectState,
     variables: ObjectSegmentVariables,
+    omit_redundant_equalities: bool = False,
 ) -> None:
     """Adds the box's constraints and cost of the state, with F and τ as given in variables. The
     force balance holds at each knot point k of variables.knot_points_with_forces, with table
-    forces at the corners that variables.corners_with_table_forces(k) returns.
+    forces at the corners that variables.corners_with_table_forces(k) returns. Unless
+    omit_redundant_equalities, every pose gets the constraints of add_rotation_constraints. With
+    omit_redundant_equalities, the R of every pose gets only −1 ≤ R ≤ 1 entrywise.
 
     The table forces of a sliding state are those of its sliding at every knot point but the last.
     At the last knot point, when forces act there, the box is at rest, so the table forces there are
@@ -576,7 +583,10 @@ def add_object_segment_constraints(
     weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
         R = pose[3:].reshape(3, 3)
-        add_rotation_constraints(prog, R)
+        if omit_redundant_equalities:
+            prog.AddBoundingBoxConstraint(-1, 1, R.flatten())
+        else:
+            add_rotation_constraints(prog, R)
         prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, pose[:3])
         add_object_pose_constraints(prog, problem, state, pose)
         if k not in variables.knot_points_with_forces:
@@ -764,6 +774,8 @@ def solve_state_sequence_with_snopt(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     initial_guess: list[npt.NDArray[np.float64]],
+    omit_redundant_equalities: bool = True,
+    with_ipopt: bool = True,
 ) -> RoundingSolution:
     """Solves the nonconvex program of one object state and one state per finger per segment.
 
@@ -771,6 +783,12 @@ def solve_state_sequence_with_snopt(
     instant has initial_pose and initial_finger_positions, and the last has target_pose, both
     ordered as pose_values. initial_guess has one entry per segment and knot point, ordered as
     knot_point_values.
+
+    With omit_redundant_equalities, the program is that of _build_state_sequence_program with
+    omit_redundant_equalities, which has the same feasible set. With with_ipopt, Ipopt also solves
+    the program from the same guess as SNOPT when its linear constraints have a solution. The plan
+    is the solution of lowest cost among the solves that succeed, or SNOPT's when none does, and
+    the wall time is the sum over the solves.
     """
     prog, _, entries = _build_state_sequence_program(
         problem,
@@ -780,8 +798,9 @@ def solve_state_sequence_with_snopt(
         initial_pose,
         initial_finger_positions,
         target_pose,
+        omit_redundant_equalities=omit_redundant_equalities,
     )
-    # TODO: share the initial guess and the SNOPT solve with solve_state_sequence_with_snopt of
+    # TODO: share the initial guess with solve_state_sequence_with_snopt of
     # vertical_plane_manipulation, once a helper there is public.
     guess = np.zeros(prog.num_vars())
     for knot_entries, values in zip(entries, initial_guess):
@@ -798,11 +817,16 @@ def solve_state_sequence_with_snopt(
         b = A[1] @ guess[indices] + binding.evaluator().b()[1]
         if b > 0:
             guess[indices[np.flatnonzero(A[0])[0]]] = 1 / b
-    start = time.time()
-    result = SnoptSolver().Solve(prog, guess)
-    wall_time = time.time() - start
+    result, runs = solve_with_snopt_and_ipopt(prog, guess, with_ipopt)
     knot_points = [_evaluate(result, knot) for knot in entries]
-    return RoundingSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
+    return RoundingSolution(
+        result.get_optimal_cost(),
+        result.is_success(),
+        sum(run.wall_time for run in runs),
+        knot_points,
+        solver=result.get_solver_id().name(),
+        solver_runs=runs,
+    )
 
 
 def _build_state_sequence_program(
@@ -813,6 +837,7 @@ def _build_state_sequence_program(
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
+    omit_redundant_equalities: bool = False,
 ) -> tuple[
     MathematicalProgram,
     list[tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]],
@@ -823,6 +848,15 @@ def _build_state_sequence_program(
     at the first n − 1 knot points, and also at the last unless corners_on_table_at_last_knot_point
     returns None for the segment's state and target_pose. Table forces act there at the corners it
     returns.
+
+    With omit_redundant_equalities, the program has the same feasible set without the equality
+    constraints that its other constraints imply. Let R_{s,k} be the R at knot point k of segment s.
+
+    - The rotations get −1 ≤ R ≤ 1 entrywise and the constraints of
+      _add_rotation_constraints_without_redundant_equalities in place of add_rotation_constraints.
+    - remove_dependent_linear_equalities removes each linear equality row that the rows before it
+      imply. The rows are in this order: the rows that join consecutive segments and fix the first
+      and last instants, then the rows of the segments, then the rows R_{s,k} = R_{s,k−1}.
 
     Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
     as SpatialManipulationProblem.allows_contact_faces says.
@@ -847,9 +881,15 @@ def _build_state_sequence_program(
                 if s == len(object_states) - 1
                 else None
             ),
+            omit_redundant_equalities=omit_redundant_equalities,
         )
         for s, (object_state, fingers) in enumerate(zip(object_states, finger_states))
     ]
+    if omit_redundant_equalities:
+        _add_rotation_constraints_without_redundant_equalities(
+            prog, problem, [obj for obj, _, _ in segments], object_states, initial_pose, target_pose
+        )
+    num_before_joints = len(prog.linear_equality_constraints())
     for (obj, xs, _), (next_obj, next_xs, _) in zip(segments[:-1], segments[1:]):
         prog.AddLinearEqualityConstraint(next_obj.poses[0] - obj.poses[-1], np.zeros(12))
         for x, next_x in zip(xs, next_xs):
@@ -858,12 +898,114 @@ def _build_state_sequence_program(
     for x, initial_x in zip(segments[0][1], initial_finger_positions):
         prog.AddLinearEqualityConstraint(x[0], initial_x)
     prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
+    if omit_redundant_equalities:
+        linear = list(prog.linear_equality_constraints())
+        remove_dependent_linear_equalities(prog, linear[num_before_joints:] + linear[:num_before_joints])
     entries = [
         knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], object_edge_values(problem, obj, k))
         for obj, xs, fs in segments
         for k in range(n)
     ]
     return prog, segments, entries
+
+
+def _add_rotation_constraints_without_redundant_equalities(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    segments: list[ObjectSegmentVariables],
+    object_states: list[ObjectState],
+    initial_pose: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+) -> None:
+    """Adds constraints that make the matrix R of every pose of segments a rotation, leaving out the
+    quadratic equalities that the other constraints of the program imply. Let n be the number of
+    knot points of a segment, R_{s,k} the matrix R at knot point k of segment s, and e_a the a-th
+    standard basis vector. Each R_{s,k} gets
+
+    - only R_{s,k} = R_{s,k−1} when k ≥ 1 and the state of segment s is flat on one face and its
+      sliding is not SLIDING_WHILE_TURNING
+    - nothing when k = 0 and s ≥ 1, since R_{s,0} = R_{s−1,n−1} by the joint of the segments
+    - nothing when the joints, the equalities R_{s,k} = R_{s,k−1} and the constraint that fixes the
+      first or the last pose make R_{s,k} equal to the R of initial_pose or of target_pose, and
+      _is_rotation holds for that R
+    - the constraints of _add_rotation_constraints_without_implied_entries otherwise, with
+
+          fixed_column = a       when the state of segment s, or at k = n − 1 that of segment
+                                 s + 1, is flat on a face with outward normal ±e_a
+          unit_norm_column = d   when k ≥ 1 and the state of segment s sticks and pivots on an
+                                 edge along axis d
+
+    For a state flat on face i with outward normal nᵢ = ±e_a, add_orientation_constraints gives
+    R nᵢ = −e_z and Rᵀe_z = −nᵢ. So column a of R equals ∓e_z, (RᵀR)_aa = 1, and
+    (RᵀR)_ab = ∓(Rᵀe_z)_b = 0 for b ≠ a.
+
+    A flat state whose sliding is not SLIDING_WHILE_TURNING has R_{s,k} = R_{s,k−1} for k ≥ 1. Its
+    corners of face i keep their x and y when it sticks, and their coordinate along the horizontal
+    direction orthogonal to the sliding when it slides. This makes both horizontal rows of R_{s,k},
+    or the one orthogonal to the sliding, equal to those of R_{s,k−1}. The row Rᵀe_z = −nᵢ is the
+    same at both too. When both are in SO(3), each row is the cross product of the other two, so
+    R_{s,k} = R_{s,k−1}.
+
+    A sticking state that pivots on the edge from corner c₁ to corner c₂ = c₁ + 2h_d e_d, with h_d
+    the half extent along axis d, keeps both corners at height 0 and fixed in x and y. So
+    R_{s,k}(c₂ − c₁) = R_{s,k−1}(c₂ − c₁). This linear equality makes column d of R_{s,k} equal to
+    column d of R_{s,k−1}, and that column has unit norm.
+    """
+    n = len(segments[0].poses)
+    # keeps_rotation[s][k] says whether R_{s,k} = R_{s,k−1}, for k ≥ 1.
+    keeps_rotation = [
+        [k >= 1 and len(state.faces) == 1 and state.sliding != SLIDING_WHILE_TURNING for k in range(n)]
+        for state in object_states
+    ]
+    knots = [(s, k) for s in range(len(segments)) for k in range(n)]
+    equal_to_initial = knot_points_equal_to_first(knots, keeps_rotation)
+    equal_to_target = knot_points_equal_to_first(knots[::-1], keeps_rotation)
+    for s, (obj, state) in enumerate(zip(segments, object_states)):
+        for k, pose in enumerate(obj.poses):
+            if keeps_rotation[s][k]:
+                for entry, previous_entry in zip(pose[3:], obj.poses[k - 1][3:]):
+                    prog.AddLinearEqualityConstraint(entry == previous_entry)
+            is_fixed = ((s, k) in equal_to_initial and _is_rotation(initial_pose[3:].reshape(3, 3))) or (
+                (s, k) in equal_to_target and _is_rotation(target_pose[3:].reshape(3, 3))
+            )
+            if (k == 0 and s >= 1) or keeps_rotation[s][k] or is_fixed:
+                continue
+            states_at_pose = [state] + ([object_states[s + 1]] if k == n - 1 and s + 1 < len(segments) else [])
+            flat_states = [state_at_pose for state_at_pose in states_at_pose if len(state_at_pose.faces) == 1]
+            fixed_column = _face_axis(problem, flat_states[0].faces[0]) if flat_states else None
+            is_sticking_pivot = len(state.faces) == 2 and state.sliding == STICKING
+            # The axes of the two faces and of their edge are 0, 1 and 2 in some order.
+            unit_norm_column = (
+                3 - sum(_face_axis(problem, face) for face in state.faces) if is_sticking_pivot and k >= 1 else None
+            )
+            _add_rotation_constraints_without_implied_entries(prog, pose[3:].reshape(3, 3), fixed_column, unit_norm_column)
+
+
+def _face_axis(problem: SpatialManipulationProblem, face: int) -> int:
+    """Returns the axis a, in 0, 1, 2, along which the outward normal of the face lies."""
+    return int(np.argmax(np.abs(problem.face(face)[0])))
+
+
+def _add_rotation_constraints_without_implied_entries(
+    prog: MathematicalProgram, R: npt.NDArray[np.object_], fixed_column: int | None, unit_norm_column: int | None
+) -> None:
+    """Adds (RᵀR)_ij = δ_ij for i ≤ j and det R ≥ 0, with δ_ij = 1 if i = j and 0 otherwise, and
+    det R = r₀ · (r₁ × r₂) for the rows r₀, r₁, r₂ of R. It leaves out the entries with i or j equal
+    to fixed_column, and the entry (d, d) for d = unit_norm_column, when they are given.
+
+    These constraints and (RᵀR)_ij = δ_ij for the left-out entries hold if and only if R ∈ SO(3),
+    since RᵀR = I gives det R = ±1.
+    """
+    product = R.T @ R
+    for i, j in zip(*np.triu_indices(3)):
+        if fixed_column not in (i, j) and not i == j == unit_norm_column:
+            prog.AddConstraint(product[i, j] == float(i == j))
+    prog.AddConstraint(R[0] @ cross(R[1], R[2]) >= 0)
+
+
+def _is_rotation(R: npt.NDArray[np.float64]) -> bool:
+    """Returns whether RᵀR = I to within ROTATION_TOLERANCE in each entry and det R > 0."""
+    return bool(np.max(np.abs(R.T @ R - np.eye(3))) <= ROTATION_TOLERANCE and np.linalg.det(R) > 0)
 
 
 def _add_segment(
@@ -873,6 +1015,7 @@ def _add_segment(
     finger_states: tuple[FingerState, ...],
     n: int,
     corners_on_table_at_last_knot_point: list[int] | None,
+    omit_redundant_equalities: bool,
 ) -> tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]:
     """Adds one segment of the nonconvex program and returns the box's variables and the fingers'
     positions and forces, indexed [finger, knot point]. Forces act at the first n − 1 knot points,
@@ -918,7 +1061,9 @@ def _add_segment(
         prog.AddLinearEqualityConstraint(obj.finger_forces[k] - total, np.zeros(3))
         for row in obj.finger_torques[k] - torque[k]:
             prog.AddConstraint(row == 0)
-    add_object_segment_constraints(prog, problem, object_state, obj)
+    add_object_segment_constraints(
+        prog, problem, object_state, obj, omit_redundant_equalities=omit_redundant_equalities
+    )
     return obj, xs, fs
 
 

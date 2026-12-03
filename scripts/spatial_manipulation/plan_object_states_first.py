@@ -392,7 +392,9 @@ def _plan_case(
         "rounding": {
             "success": best.rounded.success,
             "cost": best.rounded.cost,
-            "snopt_wall_time": best.rounded.wall_time,
+            "rounding_wall_time": best.rounded.wall_time,
+            "solver": best.rounded.solver,
+            "solver_runs": [run._asdict() for run in best.rounded.solver_runs],
             "knot_points": [z.tolist() for z in drop_repeated_knot_points(best.rounded.knot_points, n)],
         },
     }
