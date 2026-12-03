@@ -101,6 +101,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     SpatialManipulationProblem,
     add_contact_force_constraints,
     add_contact_position_constraints,
+    add_distance_to_object_cost,
     add_free_constraints,
     add_object_pose_constraints,
     add_object_segment_constraints,
@@ -1597,7 +1598,8 @@ def _pair_nonconvex_program(
       with table forces at the corners that corners_on_table_at_pose gives for last_pose.
 
     Its costs are the box's if with_object_cost, and the finger's, except the force cost of a
-    finger in contact when not with_contact_force_cost.
+    finger in contact when not with_contact_force_cost. A free finger also has the cost of
+    add_distance_to_object_cost if problem.distance_to_object is not None.
     """
     with_forces_at_last_knot_point = last_pose is not None
     prog, obj = _object_segment_program(
@@ -1611,6 +1613,8 @@ def _pair_nonconvex_program(
     if finger_state.is_contact and not with_contact_force_cost:
         for cost in prog.GetAllCosts()[num_costs:]:
             prog.RemoveCost(cost)
+    if not finger_state.is_contact and problem.distance_to_object is not None:
+        add_distance_to_object_cost(prog, problem, finger.xs, finger_state.face_idx)
     for pose, x in zip(obj.poses, finger.xs):
         prog.AddConstraint(point_in_world(pose, x)[2] >= problem.finger_radius)
     if problem.num_fingers == 1:

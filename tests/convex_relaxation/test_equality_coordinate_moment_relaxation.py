@@ -126,11 +126,35 @@ def test_dropped_rows_leave_the_optimal_cost_unchanged(
 
 
 def test_unsupported_constraint_raises():
-    """A constraint that is not linear, a bounding box or quadratic raises."""
+    """A constraint that is not linear, a bounding box, quadratic or a rotated Lorentz cone raises."""
     prog, groups = _bilinear_program()
     prog.AddLorentzConeConstraint(prog.decision_variables()[:3])
     with pytest.raises(ValueError, match="constraints"):
         make_relaxation(prog, groups, "pivot")
+
+
+def test_rotated_lorentz_cone_gives_the_same_bound():
+    """Checks that the relaxation, with the cone as a 2 × 2 positive semidefinite matrix, has the
+    optimal cost 0.5 of minimizing s subject to [s; e; 1] ∈ RotatedLorentzCone and 0 ≤ e ≤ 2. The
+    cone is s ≥ 0, e ≥ 0 and s e ≥ 1, so the minimum is at e = 2."""
+    prog = MathematicalProgram()
+    s, e = prog.NewContinuousVariables(2, "x")
+    prog.AddBoundingBoxConstraint(0.0, 2.0, e)
+    # Drake's type stubs list only the overload with three expressions.
+    prog.AddRotatedLorentzConeConstraint(np.array([1.0 * s, 1.0 * e, 1.0]))  # pyright: ignore[reportCallIssue]
+    prog.AddLinearCost(1.0 * s)
+    result = MosekSolver().Solve(make_relaxation(prog, [Variables(prog.decision_variables())], "pivot"))
+    assert result.is_success()
+    assert result.get_optimal_cost() == pytest.approx(0.5, abs=1e-6)
+
+
+def test_rotated_lorentz_cone_with_more_rows_raises():
+    """A rotated Lorentz cone with four rows raises."""
+    prog = MathematicalProgram()
+    # Drake's type stubs list only the overload with three expressions.
+    prog.AddRotatedLorentzConeConstraint(prog.NewContinuousVariables(4, "x"))  # pyright: ignore[reportCallIssue]
+    with pytest.raises(ValueError, match="three rows"):
+        make_relaxation(prog, [Variables(prog.decision_variables())], "pivot")
 
 
 def test_unsupported_cost_raises():

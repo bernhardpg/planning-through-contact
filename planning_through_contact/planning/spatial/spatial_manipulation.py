@@ -100,6 +100,10 @@ class SpatialManipulationProblem:
     A finger's contact point stays at least contact_margin_from_face_ends from every edge of its
     face. Set to finger_radius, it keeps the whole finger within the face's edges. Unless
     allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
+
+    If distance_to_object is not None, a free finger beyond a face has a cost at every knot point.
+    The cost is distance_to_object_weight with the finger on the face, and half of it with the
+    finger at distance distance_to_object from the plane of the face.
     """
 
     half_extents: npt.NDArray[np.float64]
@@ -117,6 +121,8 @@ class SpatialManipulationProblem:
     table_force_weight: float
     contact_margin_from_face_ends: float = 0.0
     allow_fingers_on_same_face: bool = False
+    distance_to_object: float | None = None
+    distance_to_object_weight: float = 0.1
 
     def allows_contact_faces(self, contact_faces: Iterable[int | None]) -> bool:
         """Returns whether the fingers may touch contact_faces at the same time, where None marks
@@ -483,6 +489,16 @@ def solve_state_sequence_with_snopt(
         for entry, value in zip(knot_entries, values):
             if isinstance(entry, Variable):
                 guess[prog.FindDecisionVariableIndex(entry)] = value
+    # The rotated Lorentz cones of prog are those of add_distance_to_object_cost, [s; b; 1] with the
+    # slack s. Each s starts at 1 / b, the smallest value its cone allows at the guess. Started at
+    # 0, SNOPT can return success at a point that is not a local minimum, with the free fingers on
+    # their faces.
+    for binding in prog.rotated_lorentz_cone_constraints():
+        A = binding.evaluator().A().toarray()
+        indices = [prog.FindDecisionVariableIndex(v) for v in binding.variables()]
+        b = A[1] @ guess[indices] + binding.evaluator().b()[1]
+        if b > 0:
+            guess[indices[np.flatnonzero(A[0])[0]]] = 1 / b
     start = time.time()
     result = SnoptSolver().Solve(prog, guess)
     wall_time = time.time() - start
@@ -582,6 +598,8 @@ def _add_segment(
             for k in range(n):
                 xs[j, k] = prog.NewContinuousVariables(3, f"x{j}_{k}")
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
+            if problem.distance_to_object is not None:
+                add_distance_to_object_cost(prog, problem, xs[j], state.face_idx)
         for k in range(n):
             finger_height = point_in_world(obj.poses[k], xs[j, k])[2]
             prog.AddConstraint(finger_height >= problem.finger_radius)
@@ -641,6 +659,36 @@ def add_free_constraints(
     bound = problem.workspace_half_width
     prog.AddLinearConstraint(normal @ x >= offset + problem.finger_radius)
     prog.AddBoundingBoxConstraint(-bound, bound, x)
+
+
+def add_distance_to_object_cost(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    xs: Iterable[npt.NDArray[np.object_]],
+    face_idx: int,
+) -> None:
+    """Adds, for each position x in xs of a finger free beyond face i = face_idx, a slack s with the
+    linear cost s and the constraint
+
+        [s; 1/c₁ + (c₂/c₁) φ; 1] ∈ RotatedLorentzCone
+
+    which is s ≥ c₁ / (1 + c₂ φ). Here φ = nᵢᵀx − dᵢ − r is the distance from the finger to the
+    plane nᵢᵀy = dᵢ of face i, r = finger_radius, c₁ = distance_to_object_weight and
+    c₂ = 1 / distance_to_object. Raises if problem.distance_to_object is None.
+    """
+    if problem.distance_to_object is None:
+        raise ValueError("add_distance_to_object_cost needs problem.distance_to_object to be set.")
+    normal, offset, _ = problem.face(face_idx)
+    c_1 = problem.distance_to_object_weight
+    c_2 = 1 / problem.distance_to_object
+    for x in xs:
+        s = prog.NewContinuousVariables(1, "s")[0]
+        prog.AddLinearCost(s)
+        phi = normal @ x - offset - problem.finger_radius
+        # Drake's type stubs list only the overload with three expressions.
+        prog.AddRotatedLorentzConeConstraint(  # pyright: ignore[reportCallIssue]
+            np.array([s, 1 / c_1 + (c_2 / c_1) * phi, 1])
+        )
 
 
 def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: npt.NDArray[np.object_]) -> None:

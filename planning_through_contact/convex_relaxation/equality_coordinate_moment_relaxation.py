@@ -49,6 +49,9 @@ The relaxation's variables are x, the upper triangle of each S_g, and each v. It
   every variable x_i that needs second moments and has finite bounds l < u, with X_ii the second
   moment of x_i in the group owner[(i, i)]. With S_g ⪰ 0, every X_ij whose x_i and x_j both have
   such bounds is then bounded.
+- each rotated Lorentz cone constraint [a; b; c] ∈ RotatedLorentzCone, with a, b and c affine in x,
+  as the equivalent [a c; c b] ⪰ 0. The relaxation then has only linear and positive
+  semidefinite constraints. The products of the cone with other constraints are not added.
 
 Two kinds of rows are left out, and the set of x that the relaxation allows stays the same:
 
@@ -139,10 +142,10 @@ def make_relaxation_and_second_moments(
       the first such group.
     - The second moments are None when the linear equalities have no solution.
 
-    prog may hold only linear, linear equality, bounding box and quadratic constraints, and linear
-    and quadratic costs. Every quadratic constraint and every cost term must have its variables with
-    nonzero quadratic coefficients in one group. A cost term whose variables do not need second
-    moments must be convex. If the linear equalities of prog have no solution, the relaxation is a
+    prog may hold only linear, linear equality, bounding box and quadratic constraints, rotated
+    Lorentz cone constraints with three rows, and linear and quadratic costs. Every quadratic
+    constraint and every cost term must have its variables with nonzero quadratic coefficients in
+    one group. A cost term whose variables do not need second moments must be convex. If the linear equalities of prog have no solution, the relaxation is a
     program over the variables of prog with one constraint that no point satisfies, so that a solver
     reports it infeasible.
     """
@@ -154,12 +157,15 @@ def make_relaxation_and_second_moments(
         + len(prog.linear_equality_constraints())
         + len(prog.bounding_box_constraints())
         + len(prog.quadratic_constraints())
+        + len(prog.rotated_lorentz_cone_constraints())
     )
     if num_handled != len(prog.GetAllConstraints()):
         raise ValueError(
-            "make_relaxation handles only linear, linear equality, bounding box and quadratic "
-            "constraints."
+            "make_relaxation handles only linear, linear equality, bounding box, quadratic and "
+            "rotated Lorentz cone constraints."
         )
+    if any(len(b.evaluator().b()) != 3 for b in prog.rotated_lorentz_cone_constraints()):
+        raise ValueError("make_relaxation handles only rotated Lorentz cones with three rows.")
     if len(prog.linear_costs()) + len(prog.quadratic_costs()) != len(prog.GetAllCosts()):
         raise ValueError("make_relaxation handles only linear and quadratic costs.")
 
@@ -241,6 +247,8 @@ def make_relaxation_and_second_moments(
         matrix[group.iu] = S
         matrix[group.iu[1], group.iu[0]] = S
         relaxation.AddPositiveSemidefiniteConstraint(matrix)
+    for binding in prog.rotated_lorentz_cone_constraints():
+        _add_rotated_lorentz_cone_as_psd(relaxation, binding)
     nonzero = np.flatnonzero(cost)
     relaxation.AddLinearCost(cost[nonzero], constant, z[nonzero])
     for part in convex_parts:
@@ -635,6 +643,18 @@ def affine_set(
                 has_bound[i] = True
     D = np.minimum(D, D_MAX)
     return xstar, D[:, None] * scipy.linalg.null_space(A_eq * D[None, :], rcond=RANK_TOL), D
+
+
+def _add_rotated_lorentz_cone_as_psd(relaxation: MathematicalProgram, binding: Binding) -> None:
+    """Adds [a; b; c] ∈ RotatedLorentzCone, with (a, b, c) = A y + d over the binding's variables y,
+    as a matrix M = [a c; c b] of new variables with M ⪰ 0. Both constraints are a ≥ 0, b ≥ 0 and
+    a b ≥ c²."""
+    evaluator = binding.evaluator()
+    a, b, c = evaluator.A().toarray() @ binding.variables() + evaluator.b()
+    M = relaxation.NewSymmetricContinuousVariables(2, "M")
+    relaxation.AddPositiveSemidefiniteConstraint(M)
+    for entry, value in ((M[0, 0], a), (M[1, 1], b), (M[0, 1], c)):
+        relaxation.AddLinearEqualityConstraint(entry - value == 0)
 
 
 def _columns(binding: Binding, index: dict[int, int]) -> npt.NDArray[np.int_]:
