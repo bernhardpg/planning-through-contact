@@ -48,6 +48,8 @@ def test_animation_of_a_missing_trajectory_draws_no_object(tmp_path) -> None:
         np.zeros((4, 2)),
         np.zeros(2),
         np.zeros((0, 2)),
+        np.zeros(0),
+        np.zeros((1, 0)),
     )
     path = tmp_path / "animation.gif"
     trajectories = [("restriction infeasible", None), ("rounded", [z, z, z])]

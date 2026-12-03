@@ -4,7 +4,14 @@ A trajectory is a list of knot point values, ordered as knot_point_values of
 vertical_plane_manipulation: (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …), with x the
 finger positions and f the finger forces in the object frame, λ the forces at the object's corners,
 λ_e the force at the table's edge point and λ_w the forces of the wall at the object's corners, all
-in the world frame. The wall forces are there only when the problem has a wall.
+in the world frame. Then come the hand's pose (h, cos ψ, sin ψ) and, for each finger's arm,
+(c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂). Here (c₁, s₁) and (c₂, s₂) are the cosine and sine
+of the angles of link 1 and link 2 from the world frame's x axis, q₁ is the angle of link 1 from the
+x axis of the hand's frame, or of the world frame without a hand, and q₂ is the angle from link 1
+to link 2.
+
+The wall forces are there only when the problem has a wall, the hand's pose only when it has a
+hand, and the entries of the arms only when it has arms.
 """
 
 from pathlib import Path
@@ -20,8 +27,11 @@ from matplotlib.animation import FuncAnimation, PillowWriter
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    NUM_ARM_ANGLE_VALUES,
+    Hand,
     ObjectState,
     TableContact,
+    TwoLinkArm,
     VerticalPlaneProblem,
 )
 
@@ -48,11 +58,17 @@ def animate_trajectories(
 
     Each trajectory has one knot point per instant, with the instants shared by two segments listed
     once, so frame i belongs to segment min(i // (n − 1), T − 1) for T segments of n knot points.
-    Each panel shows the table with its edge, the wall if there is one, the target pose dashed in
-    red, the object in blue, each finger in its own color with its earlier positions as a trail, and
-    for each contact its friction cone shaded and its force as a red arrow. A finger is filled when
-    its force is nonzero. Values are drawn as they are, so an object with cos²θ + sin²θ < 1 is drawn
-    distorted.
+    Each panel shows:
+
+    - the table with its edge, and the wall if there is one
+    - the target pose dashed in red, and the object in blue
+    - each finger in its own color, with its earlier positions as a trail, filled when its force is
+      nonzero
+    - if the problem has arms, each finger's arm as two black links, with a legend entry
+    - if the problem has a hand, the hand as a gray rectangle, with a legend entry
+    - for each contact, its friction cone shaded and its force as a red arrow
+
+    Values are drawn as they are, so an object with cos²θ + sin²θ < 1 is drawn distorted.
     """
     given = [knot_points for _, knot_points in trajectories if knot_points is not None]
     if not given:
@@ -123,6 +139,24 @@ def _draw_knot_point(
     outline_W = p + outline @ R.T
     ax.plot(outline_W[:, 0], outline_W[:, 1], color="tab:blue", lw=2)
 
+    if problem.arms is not None:
+        for j, arm in enumerate(problem.arms):
+            joints = layout.arm_joints_in_world(z, arm, j)
+            ax.plot(
+                joints[:, 0],
+                joints[:, 1],
+                color="black",
+                lw=3,
+                marker="o",
+                ms=4,
+                label=f"arm of finger {j}",
+            )
+    if problem.hand is not None:
+        hand_corners_W = layout.hand_corners_in_world(z, problem.hand)
+        ax.fill(hand_corners_W[:, 0], hand_corners_W[:, 1], color="0.6", label="hand")
+    if problem.arms is not None:
+        ax.legend(loc="upper left", fontsize=7)
+
     for j, state in enumerate(finger_states):
         color = FINGER_COLORS[j]
         trail = np.array([layout.finger_in_world(z_prev, j) for z_prev in knot_points[: i + 1]])
@@ -180,6 +214,8 @@ class _Layout:
     def __init__(self, problem: VerticalPlaneProblem) -> None:
         self.num_fingers = problem.num_fingers
         self.num_corners = problem.num_faces
+        self.has_wall = problem.wall is not None
+        self.has_hand = problem.hand is not None
 
     def finger_in_world(self, z: npt.NDArray[np.float64], j: int) -> npt.NDArray[np.float64]:
         """Returns p + R xⱼ."""
@@ -201,13 +237,66 @@ class _Layout:
         start = 6 + 4 * self.num_fingers + 2 * self.num_corners + 2 * c
         return z[start : start + 2]
 
+    def hand_pose(self, z: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Returns the hand's pose (h, cos ψ, sin ψ), the 4 entries after the wall forces."""
+        start = 6 + 4 * self.num_fingers + 2 * self.num_corners + self._num_wall_force_entries()
+        return z[start : start + 4]
+
+    def hand_corners_in_world(
+        self, z: npt.NDArray[np.float64], hand: Hand
+    ) -> npt.NDArray[np.float64]:
+        """Returns the rows h + R(ψ) q for the hand's corners q, where (h, cos ψ, sin ψ) is the
+        hand's pose."""
+        hand_pose = self.hand_pose(z)
+        return hand_pose[:2] + hand.corners() @ _rotation(*hand_pose[2:]).T
+
+    def arm_joints_in_world(
+        self, z: npt.NDArray[np.float64], arm: TwoLinkArm, j: int
+    ) -> npt.NDArray[np.float64]:
+        """Returns the rows b, b + l₁ (c₁, s₁) and b + l₁ (c₁, s₁) + l₂ (c₂, s₂): the base, elbow
+        and tip of finger j's arm, where (l₁, l₂) are the link lengths and (c₁, s₁, c₂, s₂) the
+        cosine and sine of the angles of link 1 and link 2 from W's x axis. Without a hand, b is
+        the arm's base. With a hand of pose (h, cos ψ, sin ψ), b = h + R(ψ) β, where β is the arm's
+        base in the hand's frame and R(ψ) the rotation by ψ. The last
+        NUM_ARM_ANGLE_VALUES · num_fingers entries of z hold the entries of each finger's arm in
+        turn, of which (c₁, s₁, c₂, s₂) come first.
+
+        Raises ValueError if z does not have these entries."""
+        num_hand_entries = 4 if self.has_hand else 0
+        # Each finger has 2 entries of x, 2 of f and NUM_ARM_ANGLE_VALUES of its arm.
+        num_entries = (
+            6
+            + (4 + NUM_ARM_ANGLE_VALUES) * self.num_fingers
+            + 2 * self.num_corners
+            + self._num_wall_force_entries()
+            + num_hand_entries
+        )
+        if len(z) != num_entries:
+            raise ValueError(
+                f"The knot point has {len(z)} entries. A knot point with arms has {num_entries}. "
+                "Pass knot points with the entries of the arms."
+            )
+        start = len(z) - NUM_ARM_ANGLE_VALUES * (self.num_fingers - j)
+        c_1, s_1, c_2, s_2 = z[start : start + 4]
+        l_1, l_2 = arm.link_lengths
+        base = np.array(arm.base)
+        if self.has_hand:
+            hand_pose = self.hand_pose(z)
+            base = hand_pose[:2] + _rotation(*hand_pose[2:]) @ base
+        elbow = base + l_1 * np.array([c_1, s_1])
+        return np.array([base, elbow, elbow + l_2 * np.array([c_2, s_2])])
+
+    def _num_wall_force_entries(self) -> int:
+        return 2 * self.num_corners if self.has_wall else 0
+
 
 def _compute_axis_limits(
     problem: VerticalPlaneProblem,
     target_pose: PlanarPose,
     trajectories: list[list[npt.NDArray[np.float64]]],
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Returns x and y limits that contain every object and finger position, with a margin."""
+    """Returns x and y limits that contain every object and finger position, every arm's
+    joints and the hand's corners, with a margin."""
     reach = float(np.max(np.linalg.norm(problem.object_vertices, axis=1)))
     layout = _Layout(problem)
     points = np.array(
@@ -217,6 +306,20 @@ def _compute_axis_limits(
             for knots in trajectories
             for z in knots
             for j in range(problem.num_fingers)
+        ]
+        + [
+            joint
+            for knots in trajectories
+            for z in knots
+            for j, arm in enumerate(problem.arms or ())
+            for joint in layout.arm_joints_in_world(z, arm, j)
+        ]
+        + [
+            corner
+            for knots in trajectories
+            for z in knots
+            if problem.hand is not None
+            for corner in layout.hand_corners_in_world(z, problem.hand)
         ]
         + [[target_pose.x, target_pose.y]]
     )

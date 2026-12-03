@@ -15,8 +15,11 @@ import numpy.typing as npt
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    Hand,
     ObjectState,
+    RoundingOptions,
     TableContact,
+    TwoLinkArm,
     VerticalPlaneProblem,
     Wall,
     WallContact,
@@ -28,8 +31,19 @@ WORKSPACE_HALF_WIDTH = 0.5
 OBJECT_DISPLACEMENT_WEIGHT = 100.0
 ROTATION_CHANGE_WEIGHT = 100.0
 FINGER_DISPLACEMENT_WEIGHT = 10.0
+HAND_DISPLACEMENT_WEIGHT = 10 * FINGER_DISPLACEMENT_WEIGHT
+HAND_INITIAL_POSE_WEIGHT = 10 * FINGER_DISPLACEMENT_WEIGHT
 FORCE_WEIGHT = 1.0
 TABLE_FORCE_WEIGHT = 0.1
+# The arms' elbow angle margin ε, so that every elbow angle q₂ has |q₂| ∈ [ε, π − ε].
+ELBOW_ANGLE_MARGIN = np.radians(10)
+# SNOPT's guess of the arms' angles from inverse kinematics, a cost on the change of each joint's
+# r = (cos q, sin q) between consecutive knot points, and a cap on each joint's turn there.
+ARM_ROUNDING_OPTIONS = RoundingOptions(
+    arm_guess_from_inverse_kinematics=True,
+    joint_angle_change_weight=1.0,
+    max_joint_angle_change=np.radians(45),
+)
 
 
 class Case(NamedTuple):
@@ -48,10 +62,15 @@ class Case(NamedTuple):
 def all_cases() -> list[Case]:
     return [
         _pivot_one_finger(),
+        _pivot_one_finger_with_arm(),
         _pivot_two_fingers(),
+        _pivot_two_fingers_with_arms(),
+        _pivot_two_fingers_with_hand(),
         _slide_box(),
         _grasp_and_lift_box(),
+        _grasp_and_lift_box_with_arms(),
         _pick_up_card(),
+        _pick_up_card_with_arms(),
         _pivot_against_wall_one_finger(),
         _pivot_against_wall_two_fingers(),
     ]
@@ -139,6 +158,24 @@ def _pivot_one_finger() -> Case:
     )
 
 
+def _pivot_one_finger_with_arm() -> Case:
+    pivot = _pivot_one_finger()
+    return pivot._replace(
+        name="pivot_one_finger_with_arm",
+        description="The one-finger pivot with the finger at the tip of a two-link arm with its "
+        "base at (0, 0.5), above the box, links of 0.3 m and the elbow to the right in W of the "
+        "line from the base to the tip.",
+        problem=dataclasses.replace(
+            pivot.problem,
+            arms=(
+                _arm(
+                    (0.0, 0.5), (0.3, 0.3), elbow_sign=-1, shoulder_angle_range_degrees=(-105, -10)
+                ),
+            ),
+        ),
+    )
+
+
 def _pivot_two_fingers() -> Case:
     return Case(
         name="pivot_two_fingers",
@@ -155,6 +192,105 @@ def _pivot_two_fingers() -> Case:
         initial_pose=PlanarPose(0.0, 0.05, 0.0),
         initial_finger_positions=np.array([[-0.2, 0.0], [0.0, 0.15]]),
         target_pose=PlanarPose(0.15, 0.1, -np.pi / 2),
+    )
+
+
+def _arm(
+    base: tuple[float, float],
+    link_lengths: tuple[float, float],
+    elbow_sign: int,
+    shoulder_angle_range_degrees: tuple[float, float],
+) -> TwoLinkArm:
+    """Returns a TwoLinkArm with ELBOW_ANGLE_MARGIN and the shoulder angle range given in
+    degrees."""
+    return TwoLinkArm(
+        base,
+        link_lengths,
+        elbow_sign,
+        elbow_angle_margin=ELBOW_ANGLE_MARGIN,
+        shoulder_angle_range=(
+            np.radians(shoulder_angle_range_degrees[0]),
+            np.radians(shoulder_angle_range_degrees[1]),
+        ),
+    )
+
+
+def _with_arms(case: Case, arms: tuple[TwoLinkArm, ...], placement: str) -> Case:
+    """Returns case with arms as its problem's arms, named <case name>_with_arms, with placement
+    appended to its description."""
+    return case._replace(
+        name=f"{case.name}_with_arms",
+        description=f"{case.description} Each finger is the tip of a two-link arm, {placement}",
+        problem=dataclasses.replace(case.problem, arms=arms),
+    )
+
+
+def _pivot_two_fingers_with_arms() -> Case:
+    return _with_arms(
+        _pivot_two_fingers(),
+        (
+            _arm((-0.25, 0.6), (0.3, 0.3), elbow_sign=1, shoulder_angle_range_degrees=(-125, -30)),
+            _arm((0.1, 0.6), (0.25, 0.25), elbow_sign=-1, shoulder_angle_range_degrees=(-95, -40)),
+        ),
+        "with bases above the box at (-0.25, 0.6) and (0.1, 0.6), the left arm's elbow left of "
+        "the line from its base to its tip and the right arm's elbow right of it.",
+    )
+
+
+def _grasp_and_lift_box_with_arms() -> Case:
+    return _with_arms(
+        _grasp_and_lift_box(),
+        (
+            _arm((-0.3, 0.6), (0.3, 0.3), elbow_sign=1, shoulder_angle_range_degrees=(-110, -55)),
+            _arm((0.1, 0.6), (0.3, 0.3), elbow_sign=-1, shoulder_angle_range_degrees=(-85, -45)),
+        ),
+        "with bases above the box at (-0.3, 0.6) and (0.1, 0.6), the left arm's elbow left of "
+        "the line from its base to its tip and the right arm's elbow right of it.",
+    )
+
+
+def _pick_up_card_with_arms() -> Case:
+    return _with_arms(
+        _pick_up_card(),
+        (
+            _arm(
+                (0.2, 0.35), (0.25, 0.25), elbow_sign=1, shoulder_angle_range_degrees=(-190, -135)
+            ),
+            _arm(
+                (0.4, 0.35), (0.35, 0.35), elbow_sign=-1, shoulder_angle_range_degrees=(-105, -50)
+            ),
+        ),
+        "with bases above and right of the card's target pose, at (0.2, 0.35) and (0.4, 0.35).",
+    )
+
+
+def _pivot_two_fingers_with_hand() -> Case:
+    pivot = _pivot_two_fingers()
+    return pivot._replace(
+        name="pivot_two_fingers_with_hand",
+        description=f"{pivot.description} Each finger is the tip of a two-link arm with links of "
+        "0.25 m, on a 0.3 x 0.04 m hand that starts level with its center at (0, 0.45), above the "
+        "box. The left finger's arm is based at the hand's left end and the right finger's at its "
+        "right end. The left arm's elbow bends to the left in W and the right arm's to the right. "
+        "The hand's pose is fixed only at the first knot point.",
+        problem=dataclasses.replace(
+            pivot.problem,
+            arms=(
+                _arm(
+                    (-0.15, 0.0), (0.25, 0.25), elbow_sign=1, shoulder_angle_range_degrees=(-150, -55)
+                ),
+                _arm(
+                    (0.15, 0.0), (0.25, 0.25), elbow_sign=-1, shoulder_angle_range_degrees=(-85, -15)
+                ),
+            ),
+            hand=Hand(
+                width=0.3,
+                height=0.04,
+                initial_pose=PlanarPose(0.0, 0.45, 0.0),
+                displacement_weight=HAND_DISPLACEMENT_WEIGHT,
+                initial_pose_weight=HAND_INITIAL_POSE_WEIGHT,
+            ),
+        ),
     )
 
 

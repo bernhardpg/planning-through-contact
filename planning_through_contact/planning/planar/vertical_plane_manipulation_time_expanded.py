@@ -16,9 +16,12 @@ pairs, for each object state flat on face i and each finger state on or beyond f
 into their two vertices of a segment sum to at most 1.
 
 Pairs. Optionally, each segment also has a set per pair of an object state and a finger state.
-The set holds both programs and the finger-table constraint, and the pairs' weights and variables
-sum to those of the two graphs' vertices. The pairs then hold the constraints and the costs, and
-a vertex set of either graph is only the box of its variables' bounds. The pairs add these
+The set holds both programs and the finger-table constraint. When the finger has an arm, the set
+also holds the arm's constraints. The pairs' weights and variables sum to those of the two graphs'
+vertices. The pairs then hold the constraints and the costs, and a vertex set of either graph is
+only the box of its variables' bounds. With a hand, the hand's pose is among the object's
+variables. So every finger's pairs and the object's vertices hold the hand's pose, and the edges
+make it equal at the shared instant of consecutive segments. The pairs add these
 constraints, and each holds in every plan the graphs allow:
 
 - A pair is left out when the object is flat on face i and the finger is on or beyond face i,
@@ -49,6 +52,7 @@ faces the problem does not allow, as VerticalPlaneProblem.allows_contact_faces s
 """
 
 import contextlib
+import dataclasses
 import itertools
 import logging
 import time
@@ -109,10 +113,15 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     ObjectState,
     RelaxationMethod,
     RestrictionSolution,
+    RoundingOptions,
     SnoptSolution,
     TableContact,
+    TwoLinkArm,
     VerticalPlaneProblem,
     WallContact,
+    add_arm_constraints,
+    add_displacement_cost,
+    add_finger_positions_in_world,
     add_finger_table_constraint,
     add_finger_wall_constraint,
     add_object_pose_constraints,
@@ -124,6 +133,8 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     corners_on_table_at_pose,
     knot_point_values,
     object_next_states,
+    point_in_world,
+    pose_values,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
 )
@@ -136,9 +147,9 @@ class RoundingCandidate(NamedTuple):
 
     is_largest_flow says whether the sequence follows the largest flow in each graph, or was
     sampled from the flows. relaxed_knot_points are the first moments of the graph's relaxation on
-    the sequence's vertices. restriction is the convex restriction to the sequence, and rounded is
-    SNOPT from the restriction's first moments. The knot points list one entry per segment and
-    knot point, ordered as knot_point_values.
+    the sequence's vertices, without the cosines and sines of the arms' angles. restriction is the
+    convex restriction to the sequence, and rounded is SNOPT from the restriction's first moments.
+    The knot points list one entry per segment and knot point, ordered as knot_point_values.
     """
 
     is_largest_flow: bool
@@ -208,11 +219,14 @@ class _PairVariables(NamedTuple):
     - the object's and the finger's over one segment
     - the second moments of the products of the entries of the pose and the finger's position at
       the first and the last knot point, or None when the program does not hold them
+    - the finger's positions in W of add_finger_positions_in_world, one row per knot point, or
+      None when the problem's finger displacement is in B
     """
 
     object_variables: ObjectSegmentVariables
     finger_variables: FingerSegmentVariables
     first_and_last_second_moments: _FirstAndLastSecondMoments | None = None
+    finger_positions_W: npt.NDArray[np.object_] | None = None
 
 
 class _ContactFaceSetVariables(NamedTuple):
@@ -248,6 +262,8 @@ def plan(
     program_cache: dict | None = None,
     rounding_executor: Executor | None = None,
     build_executor: Executor | None = None,
+    separate_kinematics_and_force_groups: bool = False,
+    rounding_options: RoundingOptions = RoundingOptions(),
 ) -> PlanResult:
     """Solves the relaxation, picks sequences of states from the flows, and rounds each.
 
@@ -275,6 +291,11 @@ def plan(
     If object_state_sequence is given, the object's graph has only the vertex of that state in
     each segment, so the graphs choose only the fingers' states.
 
+    With separate_kinematics_and_force_groups, the pair programs have two moment
+    matrices per pair of consecutive knot points. One holds the object's pose, x, the cosines and
+    sines of the arm's angles, the hand's pose and, with finger_displacement_in_world_frame, the
+    finger's positions w in W. The other holds the object's pose, x and the forces and torques.
+
     program_cache, if given, holds the pair and contact face programs, MOSEK's verdicts on whether
     their sets are infeasible, and the transition verdicts, keyed by the arguments they are built from.
     Calls of plan on the same problem with the same program_cache build each program once. If
@@ -289,10 +310,20 @@ def plan(
     VerticalPlaneProblem.allows_contact_faces says. Without contact_face_sets, the relaxation does
     not hold this rule. Rounding a sequence solves the convex restriction to its states with the
     equality coordinates relaxation, which holds the finger-table constraints. Rounding then runs
-    SNOPT from the restriction's first moments.
+    SNOPT from the restriction's first moments, with the guess and program changes of
+    rounding_options.
 
     Raises NoAllowedSequenceError if the problem allows no sequence picked from the relaxation.
+    Raises ValueError if the problem has arms or finger_displacement_in_world_frame and
+    pairwise_coupling is False.
     """
+    if problem.arms is not None and not pairwise_coupling:
+        raise ValueError("A problem with arms needs pairwise_coupling. Set pairwise_coupling=True.")
+    if problem.finger_displacement_in_world_frame and not pairwise_coupling:
+        raise ValueError(
+            "A problem with finger_displacement_in_world_frame needs pairwise_coupling. Set "
+            "pairwise_coupling=True."
+        )
     if contact_face_sets and not pairwise_coupling:
         raise ValueError("contact_face_sets needs pairwise_coupling. Set pairwise_coupling=True.")
     if tie_second_moments_across_segments and not pairwise_coupling:
@@ -307,9 +338,9 @@ def plan(
         problem,
         num_segments,
         n,
-        _pose_values(initial_pose),
+        pose_values(initial_pose),
         initial_finger_positions,
-        _pose_values(target_pose),
+        pose_values(target_pose),
         allow_sliding,
         relaxation_method,
         pairwise_coupling,
@@ -319,6 +350,7 @@ def plan(
         object_state_sequence,
         program_cache,
         build_executor,
+        separate_kinematics_and_force_groups,
     )
     _add_force_and_torque_coupling(prog, object_edges, finger_graphs, num_segments, n)
     if pairwise_coupling and problem.num_fingers > 1:
@@ -326,7 +358,7 @@ def plan(
             prog, [finger_pairs[-1] for finger_pairs in pairs]
         )
     if cut_paths_without_sliding_or_lifting and _every_plan_slides_or_lifts(
-        problem, num_segments, _pose_values(initial_pose), _pose_values(target_pose)
+        problem, num_segments, pose_values(initial_pose), pose_values(target_pose)
     ):
         _add_cut_on_paths_without_sliding_or_lifting(prog, object_edges)
     if tie_second_moments_across_segments:
@@ -379,6 +411,7 @@ def plan(
             initial_finger_positions,
             target_pose,
             num_mosek_threads,
+            rounding_options,
         )
         for object_states, finger_states in state_sequences
     ]
@@ -777,11 +810,16 @@ def _object_graph_relaxation(
     plus Σₖ (σ²w / J) ‖Fₖ‖², where w is the force weight, σ the force scale and J the number of
     fingers, and Σⱼ σ²w ‖fⱼₖ‖² ≥ (σ²w / J) ‖Σⱼ fⱼₖ‖² by the Cauchy–Schwarz inequality. The fingers'
     displacement costs are nonnegative. So the relaxed cost is at most the plan's cost.
+
+    The object's graph leaves out the hand. The relaxed cost is still at most the cost of every plan
+    with a hand, since the hand's constraints only remove plans and the hand's cost is
+    nonnegative.
     """
+    problem = dataclasses.replace(problem, hand=None)
     graph_start = time.time()
     prog = MathematicalProgram()
-    initial_pose_values = _pose_values(initial_pose)
-    target_pose_values = _pose_values(target_pose)
+    initial_pose_values = pose_values(initial_pose)
+    target_pose_values = pose_values(target_pose)
     object_states = all_object_states(problem, allow_sliding)
     set_programs = _object_set_programs_by_segment(
         problem,
@@ -1220,6 +1258,7 @@ def _add_graphs(
     object_state_sequence: list[ObjectState] | None,
     program_cache: dict | None,
     build_executor: Executor | None = None,
+    separate_kinematics_and_force_groups: bool = False,
 ) -> tuple[
     list[GraphEdge],
     list[list[GraphEdge]],
@@ -1233,7 +1272,11 @@ def _add_graphs(
     of their shared entries at the first and the last knot point. If object_state_sequence is given,
     the object's graph has only the vertex of that state in each segment. If build_executor is
     given, its processes check the sets of the pairs and the contact face sets, as
-    _feasible_programs states.
+    _feasible_programs states. With separate_kinematics_and_force_groups, the pair programs have
+    two moment matrices per pair of consecutive knot points. One holds the object's pose, x, the
+    cosines and sines of the arm's angles, the hand's pose and, with
+    finger_displacement_in_world_frame, the finger's positions w in W. The other holds the object's
+    pose, x and the forces and torques.
 
     Returns:
 
@@ -1301,15 +1344,21 @@ def _add_graphs(
                 problem,
                 object_states,
                 finger_states[j][0],
+                _arm_of_finger(problem, j),
                 num_segments,
                 n,
                 with_object_cost=j == 0 and not contact_face_sets,
                 all_fingers_free=all_fingers_free,
-                initial_values=(initial_pose_values, initial_finger_positions[j]),
+                initial_values=(
+                    initial_pose_values,
+                    initial_finger_positions[j],
+                    _initial_hand_pose_values(problem),
+                ),
                 final_pose_values=target_pose_values,
                 with_first_and_last_second_moments=with_first_and_last_second_moments,
                 programs_by_arguments=programs_by_arguments,
                 executor=build_executor,
+                separate_kinematics_and_force_groups=separate_kinematics_and_force_groups,
             )
             for j in range(problem.num_fingers)
         ]
@@ -1330,6 +1379,7 @@ def _add_graphs(
                 num_segments,
                 n,
                 initial_pose_values,
+                _initial_hand_pose_values(problem),
                 target_pose_values,
                 with_first_and_last_second_moments,
                 program_cache,
@@ -1362,8 +1412,14 @@ def _add_graphs(
         object_initial_states,
         object_final_states,
         lambda segment, state: state in object_vertices[segment],
-        lambda variables: (variables.poses[0], variables.poses[-1]),
-        initial_values=initial_pose_values,
+        lambda variables: (
+            np.concatenate([variables.poses[0], variables.hand_poses[0]]),
+            np.concatenate([variables.poses[-1], variables.hand_poses[-1]]),
+        ),
+        initial_values=np.concatenate(
+            [initial_pose_values]
+            + ([] if problem.hand is None else [pose_values(problem.hand.initial_pose)])
+        ),
         final_values=target_pose_values,
     )
     finger_graphs = [
@@ -1414,6 +1470,7 @@ def _add_graphs(
                     _add_transition_constraints(
                         prog,
                         problem,
+                        _arm_of_finger(problem, j),
                         segment,
                         n,
                         object_edges,
@@ -1528,16 +1585,18 @@ def _restriction_and_rounding(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: PlanarPose,
     num_mosek_threads: int,
+    rounding_options: RoundingOptions,
 ) -> tuple[RestrictionSolution, SnoptSolution]:
-    """Solves the restriction to the states, then SNOPT from its first moments."""
+    """Solves the restriction to the states, then SNOPT from its first moments with
+    rounding_options."""
     restriction = solve_state_sequence_restriction(
         problem,
         object_states,
         finger_states,
         n,
-        _pose_values(initial_pose),
+        pose_values(initial_pose),
         initial_finger_positions,
-        _pose_values(target_pose),
+        pose_values(target_pose),
         RelaxationMethod.EQUALITY_COORDINATES,
         num_mosek_threads,
     )
@@ -1546,10 +1605,11 @@ def _restriction_and_rounding(
         object_states,
         finger_states,
         n,
-        _pose_values(initial_pose),
+        pose_values(initial_pose),
         initial_finger_positions,
-        _pose_values(target_pose),
+        pose_values(target_pose),
         restriction.knot_points,
+        rounding_options=rounding_options,
     )
     return restriction, rounded
 
@@ -1911,29 +1971,43 @@ def _add_pairwise_coupling(
     return pairs
 
 
+def _arm_of_finger(problem: VerticalPlaneProblem, j: int) -> TwoLinkArm | None:
+    """Returns finger j's arm, or None when the problem has no arms."""
+    return None if problem.arms is None else problem.arms[j]
+
+
 def _pair_programs_by_segment(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
     finger_states: list[FingerState],
+    arm: TwoLinkArm | None,
     num_segments: int,
     n: int,
     with_object_cost: bool,
     all_fingers_free: list[bool],
-    initial_values: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    initial_values: tuple[
+        npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64] | None
+    ],
     final_pose_values: npt.NDArray[np.float64],
     with_first_and_last_second_moments: bool,
     programs_by_arguments: dict[tuple, StateProgram | None],
     executor: Executor | None = None,
+    separate_kinematics_and_force_groups: bool = False,
 ) -> list[dict[tuple[ObjectState, FingerState], StateProgram]]:
     """Returns, per segment, the program of each pair of an object state and a finger state that
-    can occur together, as _pair_programs builds them. With with_first_and_last_second_moments,
-    the programs hold the second moments of the products of the
-    entries of the pose and the finger's position at the first and the last knot point.
+    can occur together, as _pair_programs builds them with arm, which is None when the finger has
+    no arm. With with_first_and_last_second_moments, the programs hold the second moments of the
+    products of the entries of the pose, the finger's position and the hand's pose at the first
+    and the last knot point.
     programs_by_arguments holds the programs built so far, and executor checks the sets, as in
-    _pair_programs.
+    _pair_programs. With separate_kinematics_and_force_groups, the pair programs have two moment
+    matrices per pair of consecutive knot points. One holds the object's pose, x, the cosines and
+    sines of the arm's angles, the hand's pose and, with finger_displacement_in_world_frame, the
+    finger's positions w in W. The other holds the object's pose, x and the forces and torques.
 
-    - In the first segment, initial_values fixes the object's pose and the finger's position at
-      the first knot point.
+    - In the first segment, initial_values fixes the object's pose, the finger's position and the
+      hand's pose at the first knot point. Without a hand, the third entry of initial_values is
+      None.
     - In the last segment, final_pose_values fixes the object's pose at the last knot point.
     - When the linear equalities of every pair program of a segment fix the object's pose, or the
       finger's position, at the last knot point to one value, the next segment's pair programs
@@ -1942,12 +2016,13 @@ def _pair_programs_by_segment(
 
     Segments with the same fixed values and the same entry of all_fingers_free share one dict.
     """
-    first_pose, first_finger_position = initial_values
+    first_pose, first_finger_position, initial_hand_pose = initial_values
     cache: dict[tuple, dict[tuple[ObjectState, FingerState], StateProgram]] = {}
     by_segment = []
     for segment in range(num_segments):
         last_pose = final_pose_values if segment == num_segments - 1 else None
-        key = _round_values((first_pose, first_finger_position, last_pose)) + (
+        first_hand_pose = initial_hand_pose if segment == 0 else None
+        key = _round_values((first_pose, first_finger_position, last_pose, first_hand_pose)) + (
             all_fingers_free[segment],
         )
         if key not in cache:
@@ -1955,15 +2030,18 @@ def _pair_programs_by_segment(
                 problem,
                 object_states,
                 finger_states,
+                arm,
                 n,
                 with_object_cost,
                 all_fingers_free[segment],
                 first_pose,
                 first_finger_position,
                 last_pose,
+                first_hand_pose,
                 with_first_and_last_second_moments,
                 programs_by_arguments,
                 executor,
+                separate_kinematics_and_force_groups,
             )
         pair_programs = cache[key]
         by_segment.append(pair_programs)
@@ -2053,18 +2131,22 @@ def _pair_programs(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
     finger_states: list[FingerState],
+    arm: TwoLinkArm | None,
     n: int,
     with_object_cost: bool,
     fingers_free: bool,
     first_pose: npt.NDArray[np.float64] | None,
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
+    first_hand_pose: npt.NDArray[np.float64] | None,
     with_first_and_last_second_moments: bool,
     programs_by_arguments: dict[tuple, StateProgram | None],
     executor: Executor | None = None,
+    separate_kinematics_and_force_groups: bool = False,
 ) -> dict[tuple[ObjectState, FingerState], StateProgram]:
     """Returns the program of each pair of an object state and a finger state that can occur
-    together in a segment, as _pair_program builds it.
+    together in a segment, as _pair_program builds it with arm, which is None when the finger has
+    no arm.
 
     A pair cannot occur when the object is flat on face i and the finger is on or beyond face i,
     where the table is, when face i is against the wall and the finger is on or beyond face i,
@@ -2076,21 +2158,34 @@ def _pair_programs(
     each program it builds. All calls that share programs_by_arguments must pass the same problem.
     If executor is given, its processes check the sets, as _feasible_programs states.
     """
-    fixed_values = _round_values((first_pose, first_finger_position, last_pose))
+    fixed_values = _round_values((first_pose, first_finger_position, last_pose, first_hand_pose))
 
     arguments_by_key = {
-        (o, f, n, with_object_cost, fingers_free, fixed_values, with_first_and_last_second_moments): (
+        (
+            o,
+            f,
+            arm,
+            n,
+            with_object_cost,
+            fingers_free,
+            fixed_values,
+            with_first_and_last_second_moments,
+            separate_kinematics_and_force_groups,
+        ): (
             problem,
             o,
             f,
+            arm,
             n,
             with_object_cost,
             fingers_free,
             first_pose,
             first_finger_position,
             last_pose,
+            first_hand_pose,
             None,
             with_first_and_last_second_moments,
+            separate_kinematics_and_force_groups,
         )
         for o in object_states
         for f in finger_states
@@ -2117,28 +2212,35 @@ def _pair_program(
     problem: VerticalPlaneProblem,
     object_state: ObjectState,
     finger_state: FingerState,
+    arm: TwoLinkArm | None,
     n: int,
     with_object_cost: bool,
     fingers_free: bool,
     first_pose: npt.NDArray[np.float64] | None,
     first_finger_position: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
+    first_hand_pose: npt.NDArray[np.float64] | None = None,
     previous_object_state: ObjectState | None = None,
     with_first_and_last_second_moments: bool = False,
+    separate_kinematics_and_force_groups: bool = False,
 ) -> StateProgram:
     """Returns the equality coordinates relaxation of the joint program of an object state and a
     finger state over a segment, with its costs removed and returned.
 
     The joint program holds the object's and the finger's constraints, and the finger-table
     constraint between the object's pose and the finger's position x, and, with a wall, the
-    finger-wall constraint. Let f and τ_f be the
-    finger's force and torque.
+    finger-wall constraint. If arm is given, it holds at every knot point the arm's constraints,
+    which put the arm's tip at the finger's center, keep the elbow at or above the table, and keep
+    the arm's joint angles in their ranges. With a hand, the arm's base is fixed to the
+    hand, whose pose is among the object's variables. Let f and τ_f be the finger's force and
+    torque.
 
     - With one finger, F = f and τ = τ_f.
     - With several fingers, F and τ have the bounds of _add_finger_force_and_torque_bounds.
     - If fingers_free, F = 0 and τ = 0.
-    - If given, first_pose fixes the object's pose and first_finger_position fixes x at the first
-      knot point, and last_pose fixes the object's pose at the last knot point.
+    - If given, first_pose fixes the object's pose, first_finger_position fixes x and
+      first_hand_pose fixes the hand's pose at the first knot point, and last_pose fixes the
+      object's pose at the last knot point.
     - If given, the object's pose at the first knot point also meets the constraints of
       add_object_pose_constraints and add_orientation_of_faces_in_contact for
       previous_object_state.
@@ -2148,7 +2250,19 @@ def _pair_program(
 
     Its costs are the finger's, and the object's if with_object_cost. With
     with_first_and_last_second_moments, its variables hold the second moments of the products of the
-    entries of the pose and x at the first and the last knot point.
+    entries of the pose, x and the hand's pose at the first and the last knot point.
+
+    The relaxation has, per pair of consecutive knot points k and k + 1, one moment matrix over the
+    entries of both knot points. With separate_kinematics_and_force_groups, it has two instead, each
+    over these entries of both knot points:
+
+    - the object's pose, x, the cosines and sines of the arm's angles, the hand's pose and, with
+      finger_displacement_in_world_frame, the finger's positions w in W
+    - the object's pose, x, and the forces and torques of the object and the finger
+
+    Every product of two variables in a constraint or a cost term is an entry of one of these two
+    moment matrices. They share the second moment of every product of two entries of the object's
+    pose and x.
 
     NOTE: The equality coordinates relaxation eliminates the coordinates that the linear
     equalities fix, so its moment matrices can be positive definite.
@@ -2178,6 +2292,25 @@ def _pair_program(
         add_finger_table_constraint(pair_prog, problem, pose, x, finger_state.beyond_table_edge)
         if problem.wall is not None:
             add_finger_wall_constraint(pair_prog, problem.wall, problem.finger_radius, pose, x)
+    finger_positions_W = None
+    if problem.finger_displacement_in_world_frame:
+        _remove_costs_of_finger_positions(pair_prog, finger)
+        finger_positions_W = add_finger_positions_in_world(pair_prog, problem, obj.poses, finger.xs)
+        add_displacement_cost(pair_prog, problem.finger_displacement_weight, finger_positions_W)
+    finger_W = (
+        list(finger_positions_W)
+        if finger_positions_W is not None
+        else [point_in_world(pose, x) for pose, x in zip(obj.poses, finger.xs)]
+    )
+    arm_cos_sin = [
+        (
+            []
+            if arm is None
+            else list(add_arm_constraints(pair_prog, arm, finger_W[k], obj.hand_pose(k)))
+        )
+        for k in range(n)
+    ]
+    positions_W = [[] if finger_positions_W is None else list(w) for w in finger_W]
     if problem.num_fingers == 1:
         for k in obj.knot_points_with_forces:
             for row in range(2):
@@ -2197,31 +2330,82 @@ def _pair_program(
         pair_prog.AddLinearEqualityConstraint(np.eye(2), first_finger_position, finger.xs[0])
     if last_pose is not None:
         pair_prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
+    if first_hand_pose is not None:
+        for entry, value in zip(obj.hand_poses[0], first_hand_pose):
+            pair_prog.AddLinearEqualityConstraint(entry == value)
     if previous_object_state is not None:
         add_object_pose_constraints(pair_prog, problem, previous_object_state, obj.poses[0])
         add_orientation_of_faces_in_contact(
             pair_prog, problem, previous_object_state, obj.poses[:1]
         )
     add_orientation_of_faces_in_contact(pair_prog, problem, object_state, obj.poses)
+    if separate_kinematics_and_force_groups:
+        variable_groups = _consecutive_knot_point_variables(
+            lambda k: [
+                *obj.poses[k],
+                *finger.xs[k],
+                *arm_cos_sin[k],
+                *obj.hand_poses[k],
+                *positions_W[k],
+            ],
+            n,
+        ) + _consecutive_knot_point_variables(
+            lambda k: [
+                *obj.poses[k],
+                *finger.xs[k],
+                *obj.table_forces[k].flatten(),
+                *obj.edge_forces[k],
+                *obj.wall_forces[k].flatten(),
+                *obj.finger_forces[k],
+                obj.finger_torques[k],
+                *finger.fs[k],
+                finger.taus[k],
+            ],
+            n,
+        )
+    else:
+        variable_groups = _consecutive_knot_point_variables(
+            lambda k: _object_entries(obj, k)
+            + _finger_entries(finger, k)
+            + arm_cos_sin[k]
+            + positions_W[k],
+            n,
+        )
     return _relaxed_state_program(
         pair_prog,
-        _PairVariables(obj, finger),
-        _consecutive_knot_point_variables(
-            lambda k: _object_entries(obj, k) + _finger_entries(finger, k), n
-        ),
+        _PairVariables(obj, finger, finger_positions_W=finger_positions_W),
+        variable_groups,
         RelaxationMethod.EQUALITY_COORDINATES,
         (
-            [np.concatenate([obj.poses[k], finger.xs[k]]) for k in (0, n - 1)]
+            [np.concatenate([obj.poses[k], finger.xs[k], obj.hand_poses[k]]) for k in (0, n - 1)]
             if with_first_and_last_second_moments
             else None
         ),
     )
 
 
+def _remove_costs_of_finger_positions(
+    prog: MathematicalProgram, finger: FingerSegmentVariables
+) -> None:
+    """Removes from prog every cost whose variables are all entries of the finger's positions x."""
+    positions = [x for x in np.asarray(finger.xs).flatten() if isinstance(x, Variable)]
+    for cost in _costs_of_variables(prog.GetAllCosts(), np.array(positions)):
+        prog.RemoveCost(cost)
+
+
+def _costs_of_variables(
+    costs: list[Binding], variables: npt.NDArray[np.object_]
+) -> list[Binding]:
+    """Returns the costs whose variables are all entries of variables."""
+    included = Variables(variables)
+    return [cost for cost in costs if all(included.include(v) for v in cost.variables())]
+
+
 def _without_costs_of_contact_fingers(
     pair_programs: list[list[dict[tuple[ObjectState, FingerState], StateProgram]]],
 ) -> list[list[dict[tuple[ObjectState, FingerState], StateProgram]]]:
-    """Returns pair_programs with the costs removed from every pair whose finger is in contact.
+    """Returns pair_programs with the costs removed from every pair whose finger is in contact,
+    except the costs of the finger's displacement in W, whose variables are all positions in W.
 
     Segments that share one dict of pair programs share one dict in the result.
     """
@@ -2231,7 +2415,11 @@ def _without_costs_of_contact_fingers(
             without_costs.setdefault(
                 id(programs),
                 {
-                    (o, f): program._replace(costs=[]) if f.is_contact else program
+                    (o, f): (
+                        program._replace(costs=_costs_of_positions_in_world(program))
+                        if f.is_contact
+                        else program
+                    )
                     for (o, f), program in programs.items()
                 },
             )
@@ -2239,6 +2427,15 @@ def _without_costs_of_contact_fingers(
         [without_costs[id(programs)] for programs in finger_pair_programs]
         for finger_pair_programs in pair_programs
     ]
+
+
+def _costs_of_positions_in_world(program: StateProgram) -> list[Binding]:
+    """Returns the costs of program whose variables are all the finger's positions in W, or [] when
+    program.variables.finger_positions_W is None."""
+    positions_W = program.variables.finger_positions_W
+    if positions_W is None:
+        return []
+    return _costs_of_variables(program.costs, positions_W.flatten())
 
 
 def _contact_face(state: FingerState) -> int | None:
@@ -2253,6 +2450,7 @@ def _contact_face_programs_by_segment(
     num_segments: int,
     n: int,
     initial_pose_values: npt.NDArray[np.float64],
+    initial_hand_pose_values: npt.NDArray[np.float64] | None,
     final_pose_values: npt.NDArray[np.float64],
     with_first_and_last_second_moments: bool,
     program_cache: dict | None,
@@ -2266,14 +2464,15 @@ def _contact_face_programs_by_segment(
     state σ with contact face cⱼ, MOSEK does not report its set infeasible, and the problem allows
     the contact faces c, as VerticalPlaneProblem.allows_contact_faces says.
 
-    - In the first segment, initial_pose_values fixes the object's pose at the first knot point.
+    - In the first segment, initial_pose_values fixes the object's pose and
+      initial_hand_pose_values, if given, the hand's pose at the first knot point.
     - In the last segment, final_pose_values fixes the object's pose at the last knot point.
     - When the linear equalities of every pair program of finger 0 in a segment fix the object's
       pose at the last knot point to one value, the next segment's programs fix it at their first
       knot point to that value.
 
     With with_first_and_last_second_moments, the programs hold the second moments of the products
-    of the pose's entries at the first and the last knot point.
+    of the entries of the pose and the hand's pose at the first and the last knot point.
 
     Segments with the same fixed values and the same pair programs share one dict. If executor is
     given, its processes check the sets, as _feasible_programs states.
@@ -2283,11 +2482,11 @@ def _contact_face_programs_by_segment(
     by_segment = []
     for segment in range(num_segments):
         last_pose = final_pose_values if segment == num_segments - 1 else None
+        first_hand_pose = initial_hand_pose_values if segment == 0 else None
         segment_pairs = [finger_pair_programs[segment] for finger_pair_programs in pair_programs]
-        key = tuple(
-            None if values is None else tuple(np.round(values, 9))
-            for values in (first_pose, last_pose)
-        ) + tuple(id(pairs) for pairs in segment_pairs)
+        key = _round_values((first_pose, last_pose, first_hand_pose)) + tuple(
+            id(pairs) for pairs in segment_pairs
+        )
         if key not in cache:
             combinations = [
                 (o, faces)
@@ -2303,7 +2502,7 @@ def _contact_face_programs_by_segment(
                 )
                 if problem.allows_contact_faces(faces)
             ]
-            values_key = _round_values((first_pose, last_pose))
+            values_key = _round_values((first_pose, last_pose, first_hand_pose))
             arguments_by_key = {
                 ("contact faces", o, faces, n, values_key, with_first_and_last_second_moments): (
                     problem,
@@ -2312,6 +2511,7 @@ def _contact_face_programs_by_segment(
                     n,
                     first_pose,
                     last_pose,
+                    first_hand_pose,
                     with_first_and_last_second_moments,
                 )
                 for o, faces in combinations
@@ -2338,6 +2538,7 @@ def _contact_face_program(
     n: int,
     first_pose: npt.NDArray[np.float64] | None,
     last_pose: npt.NDArray[np.float64] | None,
+    first_hand_pose: npt.NDArray[np.float64] | None,
     with_first_and_last_second_moments: bool,
 ) -> StateProgram:
     """Returns the equality coordinates relaxation of the joint program of an object state and, per
@@ -2353,7 +2554,7 @@ def _contact_face_program(
       outward normal, and its force cost
     - at each knot point with forces, F = Σⱼ fⱼ and τ = Σⱼ τⱼ over the fingers in contact
     - first_pose and last_pose, if given, fixing the object's pose at the first and the last knot
-      point
+      point, and first_hand_pose, if given, fixing the hand's pose at the first knot point
     - the orientation of add_orientation_of_faces_in_contact at every knot point
 
     Forces act at the first n − 1 knot points, and also at the last when last_pose is given, with
@@ -2362,7 +2563,7 @@ def _contact_face_program(
     It does not hold the finger-table constraints. The relaxation has one moment matrix per pair of
     consecutive knot points, over the object's entries and those of every finger in contact. With
     with_first_and_last_second_moments, its variables hold the second moments of the products of the
-    pose's entries at the first and the last knot point.
+    entries of the pose and the hand's pose at the first and the last knot point.
 
     Argument. Take a plan with object state o and finger states σⱼ in the segment, and let cⱼ be the
     contact face of σⱼ. The plan meets the object's constraints and each contact finger's
@@ -2401,6 +2602,9 @@ def _contact_face_program(
         prog.AddLinearEqualityConstraint(np.eye(4), first_pose, obj.poses[0])
     if last_pose is not None:
         prog.AddLinearEqualityConstraint(np.eye(4), last_pose, obj.poses[-1])
+    if first_hand_pose is not None:
+        for entry, value in zip(obj.hand_poses[0], first_hand_pose):
+            prog.AddLinearEqualityConstraint(entry == value)
     add_orientation_of_faces_in_contact(prog, problem, object_state, obj.poses)
     contact_fingers = iter(fingers)
     variables = _ContactFaceSetVariables(
@@ -2415,7 +2619,11 @@ def _contact_face_program(
             n,
         ),
         RelaxationMethod.EQUALITY_COORDINATES,
-        [obj.poses[k] for k in (0, n - 1)] if with_first_and_last_second_moments else None,
+        (
+            [np.concatenate([obj.poses[k], obj.hand_poses[k]]) for k in (0, n - 1)]
+            if with_first_and_last_second_moments
+            else None
+        ),
     )
 
 
@@ -2492,6 +2700,7 @@ def _add_contact_face_sets(
 def _add_transition_constraints(
     prog: MathematicalProgram,
     problem: VerticalPlaneProblem,
+    arm: TwoLinkArm | None,
     segment: int,
     n: int,
     object_edges: list[GraphEdge],
@@ -2506,8 +2715,8 @@ def _add_transition_constraints(
     at most the summed weights of the pairs (o′, σ), σ ∈ A(o, o′), of the segment.
 
     A(o, o′) is the set of finger states σ that allow the transition from o to o′. σ allows it when
-    MOSEK does not report infeasible the set of _pair_program for (o′, σ), without costs, with the
-    pose at the first knot point also meeting o's pose constraints and the orientation of
+    MOSEK does not report the set of _pair_program for (o′, σ) with arm, without costs, infeasible,
+    with the pose at the first knot point also meeting o's pose constraints and the orientation of
     add_orientation_of_faces_in_contact for o.
     transition_verdicts holds MOSEK's earlier answers for this problem, and gets each new answer.
 
@@ -2536,6 +2745,7 @@ def _add_transition_constraints(
                 o,
                 next_o,
                 f,
+                arm,
                 n,
                 fingers_free,
                 last_pose,
@@ -2572,15 +2782,16 @@ def _allows_transition(
     o: ObjectState,
     next_o: ObjectState,
     finger_state: FingerState,
+    arm: TwoLinkArm | None,
     n: int,
     fingers_free: bool,
     last_pose: npt.NDArray[np.float64] | None,
     options: SolverOptions,
     verdicts: dict[tuple, bool],
 ) -> bool:
-    """Returns whether MOSEK does not report infeasible _pair_program for (next_o, finger_state),
-    without costs, with the first pose meeting o's pose constraints and the orientation of
-    add_orientation_of_faces_in_contact for o.
+    """Returns whether MOSEK does not report _pair_program for (next_o, finger_state) with arm,
+    without costs, infeasible, with the first pose meeting o's pose constraints and the orientation
+    of add_orientation_of_faces_in_contact for o.
 
     verdicts holds the answers of earlier calls with the same problem, keyed by the other arguments,
     and gets this call's answer.
@@ -2589,6 +2800,7 @@ def _allows_transition(
         o,
         next_o,
         finger_state,
+        arm,
         n,
         fingers_free,
         None if last_pose is None else tuple(last_pose),
@@ -2598,14 +2810,17 @@ def _allows_transition(
             problem,
             next_o,
             finger_state,
+            arm,
             n,
             False,
             fingers_free,
             None,
             None,
             last_pose,
+            first_hand_pose=None,
             previous_object_state=o,
             with_first_and_last_second_moments=False,
+            separate_kinematics_and_force_groups=False,
         )
         verdicts[key] = not is_infeasible(program.convex_program, options)
     return verdicts[key]
@@ -2719,7 +2934,8 @@ def _tie_second_moments_across_segments(
 
 
 def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> list[object]:
-    """Returns the object's entries of knot point k, or of all knot points, in a fixed order."""
+    """Returns the object's entries of knot point k, or of all knot points, in a fixed order, with
+    the hand's pose when the problem has a hand."""
     knots = range(len(variables.poses)) if k is None else [k]
     return [
         entry
@@ -2731,6 +2947,7 @@ def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> 
             *variables.wall_forces[i].flatten(),
             *variables.finger_forces[i],
             variables.finger_torques[i],
+            *variables.hand_poses[i],
         ]
     ]
 
@@ -2777,6 +2994,7 @@ def _relaxed_knot_points(
                 [object_copy.unscaled_value(result, e) for e in force]
                 for force in obj.wall_forces[k]
             ]
+            hand_pose = [object_copy.unscaled_value(result, e) for e in obj.hand_poses[k]]
             xs = [[c.unscaled_value(result, e) for e in c.variables.xs[k]] for c in finger_copies]
             fs = [[c.unscaled_value(result, e) for e in c.variables.fs[k]] for c in finger_copies]
             knot_points.append(
@@ -2787,11 +3005,14 @@ def _relaxed_knot_points(
                     np.array(table_forces),
                     np.array(edge_force),
                     np.array(wall_forces).reshape(-1, 2),
+                    np.array(hand_pose),
+                    np.zeros(0),
                 )
             )
     return knot_points
 
 
-def _pose_values(pose: PlanarPose) -> npt.NDArray[np.float64]:
-    """Returns (x, z, cos θ, sin θ), with PlanarPose.y as the height z."""
-    return np.array([pose.x, pose.y, np.cos(pose.theta), np.sin(pose.theta)])
+def _initial_hand_pose_values(problem: VerticalPlaneProblem) -> npt.NDArray[np.float64] | None:
+    """Returns the hand's initial pose (h, cos ψ, sin ψ), or None when the problem has no hand."""
+    return None if problem.hand is None else pose_values(problem.hand.initial_pose)
+

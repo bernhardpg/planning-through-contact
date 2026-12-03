@@ -10,13 +10,16 @@ from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.time_expanded_graph import is_infeasible
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    Hand,
     ObjectState,
     RelaxationMethod,
     TableContact,
+    TwoLinkArm,
     VerticalPlaneProblem,
     add_orientation_of_face_on_table,
     all_object_states,
     object_next_states,
+    pose_values,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
     NoPathThroughGraphsError,
@@ -24,7 +27,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation_time_e
     _allows_transition,
     _contact_face_program,
     _every_plan_slides_or_lifts,
-    _pose_values,
+    _pair_program,
     _contact_faces_by_segment,
     _summed_finger_wrench_set,
     plan,
@@ -87,7 +90,7 @@ def test_transition_from_flat_to_pivot_needs_a_finger_in_contact() -> None:
 
     def allows(finger_state: FingerState) -> bool:
         return _allows_transition(
-            _box(), FLAT, PIVOT, finger_state, 3, False, None, options, {}
+            _box(), FLAT, PIVOT, finger_state, None, 3, False, None, options, {}
         )
 
     assert not allows(FingerState(1, False))
@@ -120,7 +123,16 @@ def test_lifted_box_needs_a_finger_in_contact() -> None:
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
 
     def is_contact_face_set_infeasible(contact_faces: tuple[int | None, ...]) -> bool:
-        program = _contact_face_program(problem, lifted, contact_faces, 3, None, None, False)
+        program = _contact_face_program(
+            problem,
+            lifted,
+            contact_faces,
+            3,
+            None,
+            None,
+            first_hand_pose=None,
+            with_first_and_last_second_moments=False,
+        )
         return is_infeasible(program.convex_program, options)
 
     assert is_contact_face_set_infeasible((None, None))
@@ -167,6 +179,68 @@ def test_tying_second_moments_without_pairs_raises() -> None:
             num_sampled_paths=0,
             num_mosek_threads=1,
             tie_second_moments_across_segments=True,
+            cut_paths_without_sliding_or_lifting=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "hand",
+    [
+        None,
+        Hand(
+            width=0.2,
+            height=0.04,
+            initial_pose=PlanarPose(-0.2, 0.4, 0.0),
+            displacement_weight=100.0,
+            initial_pose_weight=100.0,
+        ),
+    ],
+)
+def test_arms_without_pairs_raises(hand: Hand | None) -> None:
+    """plan raises for a problem with arms, with or without a hand, without pairwise_coupling,
+    since only the pair sets hold both the object's pose and a finger's position, which the arm
+    constraints need."""
+    arm = TwoLinkArm(base=(-0.2, 0.0), link_lengths=(0.25, 0.25), elbow_sign=-1)
+    with pytest.raises(ValueError, match="A problem with arms needs pairwise_coupling"):
+        plan(
+            dataclasses.replace(_box(), arms=(arm,), hand=hand),
+            2,
+            3,
+            PlanarPose(0.0, 0.05, 0.0),
+            np.array([[-0.2, 0.0]]),
+            PlanarPose(0.0, 0.05, 0.0),
+            allow_sliding=False,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=False,
+            contact_face_sets=False,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+            tie_second_moments_across_segments=False,
+            cut_paths_without_sliding_or_lifting=False,
+        )
+
+
+def test_finger_displacement_in_world_frame_without_pairs_raises() -> None:
+    """plan raises for a problem with the finger's displacement cost in W without
+    pairwise_coupling, since only the pair sets hold both the object's pose and a finger's
+    position, which the finger's position in W needs."""
+    with pytest.raises(
+        ValueError, match="finger_displacement_in_world_frame needs pairwise_coupling"
+    ):
+        plan(
+            dataclasses.replace(_box(), finger_displacement_in_world_frame=True),
+            2,
+            3,
+            PlanarPose(0.0, 0.05, 0.0),
+            np.array([[-0.2, 0.0]]),
+            PlanarPose(0.0, 0.05, 0.0),
+            allow_sliding=False,
+            relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
+            pairwise_coupling=False,
+            contact_face_sets=False,
+            num_sampled_paths=0,
+            num_mosek_threads=1,
+            tie_second_moments_across_segments=False,
             cut_paths_without_sliding_or_lifting=False,
         )
 
@@ -260,7 +334,7 @@ def test_every_plan_slides_or_lifts(
     - lifted off the table: True
     """
     result = _every_plan_slides_or_lifts(
-        _box(), num_segments, _pose_values(PlanarPose(0.0, 0.05, 0.0)), _pose_values(target_pose)
+        _box(), num_segments, pose_values(PlanarPose(0.0, 0.05, 0.0)), pose_values(target_pose)
     )
     assert result == every_plan_slides_or_lifts
 
@@ -272,7 +346,7 @@ def test_cut_on_paths_without_sliding_or_lifting_keeps_a_sliding_plan() -> None:
     optimal cost is at most the cost of the best rounded plan, which slides."""
     initial_pose, target_pose = PlanarPose(0.0, 0.05, 0.0), PlanarPose(0.05, 0.05, 0.0)
     assert _every_plan_slides_or_lifts(
-        _box(), 2, _pose_values(initial_pose), _pose_values(target_pose)
+        _box(), 2, pose_values(initial_pose), pose_values(target_pose)
     )
 
     def solve(cut: bool):
@@ -308,7 +382,7 @@ def test_contact_face_sets_have_two_fingers_on_one_face_only_when_allowed(
     """On a two-finger box that stays where it is over two segments, with both fingers starting
     beside face 2, the graph has a contact face set in which both fingers are in contact with the
     same face if and only if the problem allows it."""
-    pose_values = _pose_values(PlanarPose(0.0, 0.05, 0.0))
+    box_pose_values = pose_values(PlanarPose(0.0, 0.05, 0.0))
     _, _, _, contact_face_sets_by_segment = _add_graphs(
         MathematicalProgram(),
         dataclasses.replace(
@@ -316,9 +390,9 @@ def test_contact_face_sets_have_two_fingers_on_one_face_only_when_allowed(
         ),
         2,  # segments
         3,  # knot points per segment
-        pose_values,
+        box_pose_values,
         np.array([[-0.2, 0.0], [-0.2, 0.0]]),
-        pose_values,
+        box_pose_values,
         allow_sliding=False,
         relaxation_method=RelaxationMethod.EQUALITY_COORDINATES,
         pairwise_coupling=True,
@@ -327,6 +401,7 @@ def test_contact_face_sets_have_two_fingers_on_one_face_only_when_allowed(
         num_mosek_threads=1,
         object_state_sequence=None,
         program_cache=None,
+        separate_kinematics_and_force_groups=False,
     )
     has_two_fingers_on_one_face = any(
         faces[0] is not None and faces[0] == faces[1]
@@ -472,3 +547,46 @@ def test_graphs_have_a_path_only_to_a_target_where_the_box_rests(
             contact_face_sets=False,
             num_sampled_paths=0,
         ).relaxed_success
+
+
+def test_separate_kinematics_and_force_groups_shrink_the_moment_matrices() -> None:
+    """Builds the pair set of the box pivoting on corner 0 with a finger in contact with face 1 at
+    the tip of an arm on a hand, with and without separate_kinematics_and_force_groups.
+
+    The relaxation raises if a product of two variables in a constraint or a cost term is an entry
+    of no moment matrix. So building the set with separate_kinematics_and_force_groups checks that
+    every such product is an entry of one. The largest moment matrix of that set is smaller than the
+    largest moment matrix of the set without it, and MOSEK does not report that set infeasible."""
+    arm = TwoLinkArm(base=(0.0, 0.0), link_lengths=(0.25, 0.25), elbow_sign=-1)
+    hand = Hand(
+        width=0.2,
+        height=0.04,
+        initial_pose=PlanarPose(0.0, 0.4, 0.0),
+        displacement_weight=100.0,
+        initial_pose_weight=100.0,
+    )
+    problem = dataclasses.replace(_box(), arms=(arm,), hand=hand)
+
+    def build(separate: bool) -> MathematicalProgram:
+        return _pair_program(
+            problem,
+            PIVOT,
+            FingerState(1, True),
+            arm,
+            n=3,
+            with_object_cost=True,
+            fingers_free=False,
+            first_pose=None,
+            first_finger_position=None,
+            last_pose=None,
+            separate_kinematics_and_force_groups=separate,
+        ).convex_program
+
+    def largest_moment_matrix(program: MathematicalProgram) -> int:
+        return max(b.evaluator().matrix_rows() for b in program.positive_semidefinite_constraints())
+
+    joint, separate = build(False), build(True)
+    assert largest_moment_matrix(separate) < largest_moment_matrix(joint)
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
+    assert not is_infeasible(separate, options)

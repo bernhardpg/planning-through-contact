@@ -27,6 +27,7 @@ several fingers, chooses its own sequences and finds plans on all five cases. Mo
 optimal on all five, and the gaps are 0 to 18.6\,\% (Section~\ref{sec:tightness}).
 
 \section{Model}
+\label{sec:model}
 
 \paragraph{Frames and object.} The world frame W has $x$ horizontal and $z$ up. The table top is
 at $z = 0$ and ends at the edge point $e = (x_e, 0)$, so it covers $x \le x_e$, where $x_e$ may be
@@ -862,6 +863,444 @@ bound on three of the four cases at a third to a quarter of the Mosek time. The 
 The set $\mathcal{W}_{s,o}$ is per knot point and so does not see that a finger's contact point is
 fixed within a segment, or which faces the fingers can reach without entering the table. On the wall
 case, one solve of the object graph takes 30 to 50\,s of Mosek time.
+
+\section{A finger at the tip of a two-link arm}
+\label{sec:arm}
+
+The results in Sections~\ref{sec:arm} to~\ref{sec:arm_rounding} were measured with forces
+at the first $n - 1$ knot points of every segment, so without the force balance at the plan's
+last knot point. The code now also has forces at every knot point of the last segment, so
+rerunning these cases can give other numbers.
+
+\paragraph{Model.} Optionally, each finger is the tip of a two-link arm with its base $b$ in W,
+link lengths $l_1$ and $l_2$, and elbow sign $\kappa = \pm 1$. Let $(c_1, s_1)$ and $(c_2, s_2)$ be
+the cosine and sine of the angles of link 1 and link 2 from W's $x$ axis. At every knot point of
+every finger, in contact or free, we add
+\begin{align*}
+  c_1^2 + s_1^2 = 1, \quad c_2^2 + s_2^2 = 1, \quad
+  b + l_1 (c_1, s_1) + l_2 (c_2, s_2) = p + R x, \quad
+  b_z + l_1 s_1 \ge 0, \quad \kappa (c_1 s_2 - s_1 c_2) \ge 0.
+\end{align*}
+So the tip is at the finger's center, the elbow is at or above the table top, and the sine of the
+angle from link 1 to link 2 is 0 or has the sign of $\kappa$. The tip constraint is bilinear in the
+pose and $x$, like the finger-table constraint. The four cosines and sines of a knot point are
+entries of the moment matrix of each pair of consecutive knot points that contains the knot point.
+In the graph,
+the constraints are in the pair sets, and \texttt{plan} raises an error when a problem has arms and
+the graph has no pair sets. The cosines and sines of consecutive segments are separate variables,
+so the arm's configuration can change between the last knot point of a segment and the first knot
+point of the next. No constraint keeps the links out of the object or the table. Only the elbow is
+kept at or above the table top. The costs and the object graph of Section~\ref{sec:object_first} are
+unchanged.
+
+\paragraph{Task.} We plan the one-finger pivot with the arm's base at $(-0.2, 0)$,
+$l_1 = l_2 = 0.25$\,m and the elbow bent up ($\kappa = -1$). The plan without the arm moves the
+finger up to $0.415$\,m from the base. Links of $0.25$\,m reach up to $0.5$\,m from the base, so
+the arm can reach every finger position of that plan. Links of $0.2$\,m reach at most $0.4$\,m and
+could not. The case pivot\_one\_finger\_with\_arm of the script has a different arm, with its
+base at $(0, 0.5)$, links of $0.3$\,m and the shoulder range of Section~\ref{sec:joint_limits}.
+
+\paragraph{Results.} The graph with pairs, 4 Mosek threads, $n = 3$, 100 sampled sequences:
+\begin{center}
+\begin{tabular}{lrrrrrrr}
+  & $L$ & $U$ & gap & largest PSD block & sets & Mosek & total \\
+  \hline
+  without the arm & 64.49 & 65.71 & 1.9\,\% & 15 & 85 & 1.6\,s & 15.4\,s \\
+  with the arm & 64.50 & 65.73 & 1.9\,\% & 23 & 85 & 2.4\,s & 26.6\,s \\
+\end{tabular}
+\end{center}
+The total includes building the graph and rounding. Both pick the same states: two flat segments,
+with the finger free beside the left face in the first and beside the top face in the second, then
+three pivot segments with the finger on the top face. The arm reaches every finger position of the
+plan without the arm, and $U$ changes by $0.02$. The largest PSD block grows by 8, the cosines and
+sines of two consecutive knot points. In the restriction's first moments the links are shorter than
+$l_1$ and $l_2$, since the restriction's semidefinite relaxation imposes $c_i^2 + s_i^2 = 1$,
+$i = 1, 2$, only on the second moments. SNOPT's plan meets every constraint.
+
+\section{Arms on a movable hand}
+\label{sec:hand}
+
+\paragraph{Model.} Optionally, the arms' bases are fixed to a hand, a rectangle of width $w_h$ and
+height $d_h$ whose pose is a decision variable at every knot point. Let $h \in \mathbb{R}^2$ be the
+hand's center in W, $\psi$ its angle, kept as $(\cos\psi, \sin\psi)$, and $R(\psi)$ the rotation by
+$\psi$. Let $\beta_j \in \mathbb{R}^2$ be the base of finger $j$'s arm in the hand's frame. The base
+is then at $b_j = h + R(\psi) \beta_j$ in W, which is linear in $(h, \cos\psi, \sin\psi)$. At every
+knot point, the constraints of Section~\ref{sec:arm} hold with $b_j$ in place of $b$, so the tip
+constraint
+\begin{equation}
+  h + R(\psi) \beta_j + l_1 (c_1, s_1) + l_2 (c_2, s_2) = p + R x_j
+  \label{eq:hand_tip}
+\end{equation}
+is still bilinear, and the elbow constraint is still linear. At every knot point we also add
+$\cos^2\psi + \sin^2\psi = 1$ and $(h + R(\psi) q)_z \ge 0$ for each of the hand's four corners
+$q = (\pm w_h/2, \pm d_h/2)$, and bound each entry of $h$ by the workspace's half width and
+$\cos\psi$ and $\sin\psi$ by $[-1, 1]$. Let $\rho_h, \sigma_h \ge 0$ be the hand's weights, set
+independently of the finger displacement weight $\rho$. The cost adds two terms:
+\begin{itemize}
+  \item $\rho_h (\|h' - h\|^2 + \|(\cos\psi', \sin\psi') - (\cos\psi, \sin\psi)\|^2)$ for every two
+    consecutive knot points, where $(h', \psi')$ is the hand's pose at the later one
+  \item $\sigma_h (\|h - h_0\|^2 + \|(\cos\psi, \sin\psi) - (\cos\psi_0, \sin\psi_0)\|^2)$ for every
+    knot point after the first, where $(h_0, \psi_0)$ is the hand's initial pose
+\end{itemize}
+We fix the hand's initial pose and leave its final pose free.
+
+The hand has no contact modes, so its pose is part of the object's variables. In the graph, each
+object vertex set holds the hand's pose, and the edges make it continuous across segments as they
+do the object's pose. Each finger's pair sets hold the same hand pose, coupled to the object's
+vertices through the same sums of first moments as the object's pose. So the bases of both arms
+lie on one hand pose. We also tie across segments the second moments of the products of the entries of
+the hand's pose, the object's pose and the finger's position at the first and the last knot point.
+The contact face sets hold the hand's pose and the hand's constraints, but not
+\eqref{eq:hand_tip}. In the
+restriction and in SNOPT, all fingers share one hand pose per knot point, and consecutive
+segments share it at their common instant. No constraint keeps the hand or the links out of the
+object. Section~\ref{sec:joint_limits} adds joint limits. With a hand, the shoulder angle is measured from
+the hand's $x$ axis. The object graph of
+Section~\ref{sec:object_first} leaves out the hand. Its lower bound on the cost still holds, since the hand only adds
+constraints and a nonnegative cost.
+
+\paragraph{Task.} We plan the two-finger pivot with a hand of $0.3 \times 0.04$\,m that starts level
+with its center at $(0, 0.45)$, the arms' bases at its two ends, $\beta_0 = (-0.15, 0)$ and
+$\beta_1 = (0.15, 0)$, links of $0.25$\,m, and the left elbow bent to the left and the right one to
+the right. From the hand's initial pose, both arms reach every finger position of the point-finger
+plan. For comparison, the case with fixed arms has bases at $(-0.25, 0.6)$ and $(0.1, 0.6)$ in W,
+links of $0.3$\,m on the left and $0.25$\,m on the right.
+
+\paragraph{Results.} The graph with pairs and contact face sets, 4 Mosek threads, $n = 3$, 100
+sampled sequences, $\rho = 10$, and, with the hand, $\rho_h = \sigma_h = 100$:
+\begin{center}
+\begin{tabular}{lrrrrrrr}
+  & $L$ & $U$ & gap & largest PSD block & sets & Mosek & total \\
+  \hline
+  point fingers & 33.503 & 33.514 & 0.03\,\% & 20 & 690 & 11.9\,s & 71\,s \\
+  fixed arms & 33.504 & 34.032 & 1.55\,\% & 23 & 617 & 13.4\,s & 142\,s \\
+  arms on the hand & 33.505 & 35.135 & 4.64\,\% & 29 & 690 & 51.7\,s & 288\,s \\
+\end{tabular}
+\end{center}
+The total includes building the graph and rounding. All three pick the same object states: flat,
+then four pivot segments. With the hand, $L$ is within $0.002$ of the bound with point fingers. We
+think $L$ stays there for two reasons. In the relaxation's solution, the hand's first moments equal
+the hand's initial pose. The relaxation imposes $c_1^2 + s_1^2 = 1$ and $c_2^2 + s_2^2 = 1$ only on
+the second moments, so the first moments of $(c_1, s_1)$ and $(c_2, s_2)$ can have norm below 1
+(down to $0.56$ here), and the links they give are shorter than $l_1$ and $l_2$. We have not
+checked whether a plan with cost near $L$ exists, so we cannot say how much of the gap is the
+relaxation's and how much is SNOPT's local solution. In SNOPT's plan, no link and no edge of the
+hand passes through the box or below the table at a knot point.
+
+The hand's weights change how far SNOPT moves the hand:
+\begin{center}
+\begin{tabular}{lrrrrr}
+  $(\rho_h, \sigma_h)$ & $L$ & $U$ & largest $\|h - h_0\|$ & largest $|\psi - \psi_0|$ & total \\
+  \hline
+  $(\rho, 0)$ & 33.503 & 34.275 & 0.249\,m & $2.8^\circ$ & 277\,s \\
+  $(10\rho, 10\rho)$ & 33.505 & 35.135 & 0.025\,m & $0.2^\circ$ & 288\,s \\
+  $(100\rho, 100\rho)$ & 33.505 & 36.081 & 0.004\,m & $0.0^\circ$ & 709\,s \\
+\end{tabular}
+\end{center}
+The distances are over the knot points of SNOPT's plan. In every row, the hand's first moments in
+the relaxation stay at $h_0$ and $\psi_0$. With $(\rho, 0)$, SNOPT moves the hand to the workspace
+bound $h_z = 0.5$. With $(100\rho, 100\rho)$, only 1 of 4 sampled sequences rounds. We use
+$(10\rho, 10\rho)$ in the table above. With it, a link in SNOPT's plan turns by up to $79^\circ$
+between two knot points, and each link turns by $85^\circ$ to $170^\circ$ in total. In the
+relaxation's first moments, a link turns by at most $12^\circ$ between two knot points and at most
+$66^\circ$ in total.
+
+\paragraph{Separate kinematics and force moment matrices.} With
+separate\_kinematics\_and\_force\_groups, each pair set has two moment matrices per pair of
+consecutive knot points instead of one. The first holds the object's pose, $x$, the link cosines
+and sines, the hand's pose and, with the cost in W of Section~\ref{sec:world_frame_finger_cost},
+$w$. The second holds the object's pose, $x$, the object's forces and
+torques, and the finger's force and torque. Every product of two variables in a constraint or a cost
+term is an entry of one of the two matrices. When both matrices hold the same two variables, the
+relaxation uses one second moment for their product in both. So the two matrices share the second moment of every
+product of two entries of the object's pose and $x$. With the settings above and
+$(\rho_h, \sigma_h) = (10\rho, 10\rho)$:
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  & $L$ & $U$ & gap & largest PSD block & Mosek & total \\
+  \hline
+  fixed arms & 33.504 & 34.032 & 1.55\,\% & 23 & 13.4\,s & 142\,s \\
+  fixed arms, separate & 33.504 & 34.032 & 1.55\,\% & 20 & 10.7\,s & 101\,s \\
+  arms on the hand & 33.505 & 35.135 & 4.64\,\% & 29 & 51.7\,s & 288\,s \\
+  arms on the hand, separate & 33.503 & 47.482 & 29.4\,\% & 28 & 25.9\,s & 180\,s \\
+\end{tabular}
+\end{center}
+With fixed arms and with the hand, $L$ drops by less than $0.002$. With the hand, the separate
+matrices halve the Mosek time and raise $U$ from $35.135$ to $47.482$. Sampling gave 2 sequences
+instead of 4. In both runs with the hand, the sequence of largest flow rounds to $U = 51.16$.
+
+\section{Joint limits on the arms}
+\label{sec:joint_limits}
+
+\paragraph{Why the relaxation mixes two configurations.} For a fixed tip, an arm has two
+configurations, one with each elbow side, mirrored about the line from the base to the tip. With the
+model of Section~\ref{sec:arm}, the first moments of $(c_1, s_1, c_2, s_2)$ in the restriction to the
+best sequence are, at every knot point, close to $\lambda a^+ + (1 - \lambda) a^-$, where $a^+$ and
+$a^-$ are the two configurations for the tip position that the first moments give, and $a^+$ is
+the one that $\kappa$ allows. We fit $\lambda \in [0, 1]$ by least squares, so $1 - \lambda$ is the
+weight on the configuration that $\kappa$ excludes. The relaxation imposes the bilinear
+$\kappa (c_1 s_2 - s_1 c_2) \ge 0$ on the second moments only, so a mixture whose average elbow
+sine has the sign of $\kappa$ meets it.
+
+\paragraph{Model.} Let $q_1$ be the angle of link 1 from the $x$ axis of the hand's frame, or of W
+without a hand, and $q_2$ the angle from link 1 to link 2. Every arm gets four more variables per
+knot point, $(\cos q_1, \sin q_1)$ and $(\cos q_2, \sin q_2)$, with $\cos^2 q_i + \sin^2 q_i = 1$.
+Let $u_0 = (\cos\psi, \sin\psi)$, or $(1, 0)$ without a hand, $u_1 = (c_1, s_1)$ and
+$u_2 = (c_2, s_2)$. For $i = 1, 2$, with $r_i = (\cos q_i, \sin q_i)$ and $R(q_i)$ the rotation by
+$q_i$, and $u \times v = u_1 v_2 - u_2 v_1$ for $u, v \in \mathbb{R}^2$, we add both
+\begin{equation}
+  u_i = R(q_i) u_{i-1}, \qquad r_i = (u_{i-1}^\top u_i, \ u_{i-1} \times u_i),
+  \label{eq:joint_angles}
+\end{equation}
+which are bilinear. For unit vectors each implies the other, and the relaxation imposes each only
+on the moments. Without a hand, the first equation of \eqref{eq:joint_angles} for $i = 1$ is the
+linear $u_1 = r_1$, and only it is added. A joint angle range $q \in [q^-, q^+]$ with
+$q^+ - q^- < 2\pi$ is, with $m = (q^- + q^+)/2$, $\delta = (q^+ - q^-)/2$, $\gamma = \cos(q - m)$
+and $\eta = \sin(q - m)$, both linear in $(\cos q, \sin q)$,
+\begin{equation}
+  \gamma - \cos \delta \ge 0, \quad (\gamma - \cos \delta)(1 - \gamma) \ge 0, \quad
+  (\gamma - \cos \delta)(1 + \eta) \ge 0, \quad (\gamma - \cos \delta)(1 - \eta) \ge 0.
+  \label{eq:joint_range}
+\end{equation}
+On the unit circle the first is equivalent to $q \in [q^-, q^+]$. The other three are its products
+with $1 - \gamma \ge 0$ and $1 \pm \eta \ge 0$, so every $q$ in the range meets them. The elbow has
+the range $\kappa q_2 \in [\varepsilon, \pi - \varepsilon]$, where $\varepsilon$ is a margin. This
+range has midpoint $m = \kappa \pi / 2$, so $\gamma = \cos(q_2 - \kappa\pi/2) = \kappa \sin q_2$ and the first two constraints of \eqref{eq:joint_range} are
+$\kappa \sin q_2 \ge \sin\varepsilon$ and $(\kappa \sin q_2 - \sin\varepsilon)(1 - \kappa \sin q_2)
+\ge 0$. The model uses this range in place of $\kappa (c_1 s_2 - s_1 c_2) \ge 0$ of
+Section~\ref{sec:arm}. The shoulder has a range per arm. We use $\varepsilon = 10^\circ$. We set
+each shoulder range manually, so that it holds the shoulder angles of the allowed configurations
+with about $15^\circ$ to spare. The angles are those at the finger positions of the case's plan
+with point fingers, and for the one-finger pivot those of its plan with the arm and no shoulder
+range:
+\begin{center}
+\begin{tabular}{lll}
+  case & left or only arm & right arm \\
+  \hline
+  pivot, one finger & $[-105^\circ, -10^\circ]$ & \\
+  pivot, two fingers & $[-125^\circ, -30^\circ]$ & $[-95^\circ, -40^\circ]$ \\
+  grasp & $[-110^\circ, -55^\circ]$ & $[-85^\circ, -45^\circ]$ \\
+  card & $[-190^\circ, -135^\circ]$ & $[-105^\circ, -50^\circ]$ \\
+  hand & $[-150^\circ, -55^\circ]$ & $[-85^\circ, -15^\circ]$ \\
+\end{tabular}
+\end{center}
+The ranges are fixed values per case, not derived by the planner. The margin $\varepsilon = 10^\circ$
+excludes two finger positions of the point-finger plans, with elbow angles of $8.0^\circ$ in the
+two-finger pivot and $9.1^\circ$ in the grasp. Without a hand, the largest moment matrix of a pair
+set grows by 4, from 22 to 26 for the one-finger pivot, and with the hand by 8, from 24 to 32.
+
+\paragraph{Effect on the restriction.} We solve the restriction to the best sequence of each graph
+run with the second moments of the arm's variables. Let $\bar u$ be the first moment of a variable
+$u$. We report the minimum over the knot points of
+$\bar c_1^2 + \bar s_1^2$ and $\overline{\cos q_2}^2 + \overline{\sin q_2}^2$, the largest ratio of
+the second largest to the largest eigenvalue of the moment matrix of $(1, c_1, s_1, c_2, s_2)$, and
+the mean and largest $1 - \lambda$. Let $\overline{\sin^2 q_2}$ be the second moment of
+$\sin q_2$. For a mixture of two configurations with $\sin q_2 = \pm s$, where $s \in (0, 1]$,
+$1 - \lambda$ is also
+$(1 - \kappa \overline{\sin q_2} / (\overline{\sin^2 q_2})^{1/2})/2$, which we report as ``from
+$\sin q_2$''. In the one-finger pivot, the mean $1 - \lambda$ by the fit is 0.372 without
+joint limits, 0.289 with the elbow limit and $\varepsilon = 0$, 0.261 with $\varepsilon = 10^\circ$,
+0.235 with $\varepsilon = 0$ and the shoulder range, and 0.213 with both. On all cases, without
+joint limits and with both:
+\begin{center}
+\footnotesize
+\begin{tabular}{lrrrrr}
+  case & $\min \|\bar u_1\|^2$ & $\min \|\bar r_2\|^2$ & eigenvalue ratio & $1 - \lambda$, fit &
+  $1 - \lambda$, from $\sin q_2$ \\
+  \hline
+  pivot, one finger & 0.45 / 0.79 & -- / 0.46 & 0.17 / 0.16 & 0.37 / 0.21 (0.24) & -- / 0.05 (0.07) \\
+  pivot, two fingers & 0.60 / 0.80 & -- / 0.62 & 0.11 / 0.12 & 0.35 / 0.19 (0.25) & -- / 0.06 (0.08) \\
+  grasp & 0.72 / 0.94 & -- / 0.74 & 0.07 / 0.05 & 0.34 / 0.15 (0.20) & -- / 0.06 (0.09) \\
+  card & 0.30 / 0.90 & -- / 0.47 & 0.28 / 0.13 & 0.38 / 0.11 (0.21) & -- / 0.02 (0.05) \\
+  hand & 0.31 / 0.69 & -- / 0.43 & 0.25 / 0.17 & 0.38 / 0.18 (0.25) & -- / 0.04 (0.05) \\
+\end{tabular}
+\end{center}
+Each entry is without / with joint limits. In the two $1 - \lambda$ columns, the number in
+parentheses is the largest value and the other is the mean. Let the fit's residual be the Euclidean
+norm of the first moments of $(c_1, s_1, c_2, s_2)$ minus $\lambda a^+ + (1 - \lambda) a^-$. With
+joint limits, the residual grows from at most 0.05 to up to 0.27. So the first moments are no
+longer a mixture of two mirrored configurations, and the two estimates of the weight disagree. The restriction's cost changes by less than $0.001$ in the pivots and the grasp.
+We see three reasons why $1 - \lambda$ does not reach 0, and have not tested them separately.
+First, the cost does not depend on which configuration the arm takes. So every point of a face of
+the feasible set is optimal. The interior point method returns a point in the relative interior of
+that face, and that point mixes every configuration the constraints allow. Second, the constraints
+are of degree 2. Take a mixture with weight $\lambda$ on $\kappa \sin q_2 = s$ and $1 - \lambda$ on
+$\kappa \sin q_2 = -s$. The product $(\kappa \sin q_2 - \sin\varepsilon)(1 - \kappa \sin q_2) \ge 0$
+then only requires $(2\lambda - 1)s(1 + \sin\varepsilon) \ge s^2 + \sin\varepsilon$. The largest
+$1 - \lambda$ that this allows is at $s = \sqrt{\sin\varepsilon}$. For $\varepsilon = 10^\circ$, that is
+$s = 0.42$ and $1 - \lambda = 0.15$.
+Third, the relaxation of the tip constraint allows mixtures over different tips, which keep the
+moment matrix of the arm above rank 1. We measured only the restriction, not the graph's pair
+sets.
+
+\paragraph{A second-order relaxation of the arm.} The localizing matrix of
+$\kappa \sin q_2 \ge 0$, indexed by $(1, c_1, s_1, \cos q_2, \sin q_2)$, uses moments of degree
+up to 3. It is positive semidefinite for a mixture of two mirrored configurations only if
+$1 - \lambda = 0$. Per arm and knot point, this needs the moment matrix of the monomials of degree at most 2 in
+$(c_1, s_1, \cos q_2, \sin q_2)$, of size 15, which uses moments of degree up to 4, and the
+localizing matrix of size 5, tied to the existing moment matrices through the moments of degree
+up to 2. The one-finger pivot's restriction
+would get 15 such pairs of blocks, and each pair set of the graph 3 per arm. The relaxation module
+builds only moments of degree 2, so this needs a new kind of block. We have not implemented it.
+
+\paragraph{Results.} The graph with pairs, 4 Mosek threads, $n = 3$, 100 sampled sequences,
+without the force balance at the last knot point:
+\begin{center}
+\begin{tabular}{llrrrrrr}
+  case & joint limits & $L$ & $U$ & gap & $U - L$ & Mosek & total \\
+  \hline
+  pivot, one finger & without & 64.49 & 66.54 & 3.1\,\% & 2.05 & 1.8\,s & 27\,s \\
+                    & with & 64.49 & 67.43 & 4.4\,\% & 2.94 & 2.2\,s & 32\,s \\
+  pivot, two fingers & without & 33.50 & 34.03 & 1.6\,\% & 0.53 & 8.8\,s & 90\,s \\
+                     & with & 33.50 & 40.34 & 17.0\,\% & 6.84 & 11.0\,s & 111\,s \\
+  grasp & without & 5.25 & 5.25 & 0.0\,\% & 0.00 & 3.3\,s & 52\,s \\
+        & with & 5.25 & 5.68 & 7.6\,\% & 0.43 & 4.3\,s & 59\,s \\
+  card & without & 0.785 & 1.754 & 55.3\,\% & 0.97 & 38.3\,s & 413\,s \\
+       & with & 0.786$^*$ & 1.016 & 22.7\,\% & 0.23 & 40.1\,s & 514\,s \\
+  hand & without & 33.505 & 35.135 & 4.6\,\% & 1.63 & 16.2\,s & 129\,s \\
+       & with & 33.503 & fails & & & 32.3\,s & 236\,s \\
+\end{tabular}
+\end{center}
+$^*$Mosek did not report the graph's relaxation optimal, so this $L$ is not a certified bound. The
+hand uses $(\rho_h, \sigma_h) = (10\rho, 10\rho)$. $L$ moves by at most $0.002$ in every case. The joint
+limits remove plans, so the optimal cost can only rise. $U$ rises in the pivots and the grasp,
+falls in the card, and has no value with the hand, where SNOPT fails. We have not
+checked how much of the rise is the optimum's and how much is SNOPT's. In the card, the best
+sampled sequence rounds to $U = 1.016$, below the 1.754 without joint limits, from a different
+sequence. With the hand, SNOPT fails on both sampled sequences. In the middle frame of each rounded plan,
+no link passes through the object or the table and the arms do not cross.
+
+\section{The finger's displacement cost in W}
+\label{sec:world_frame_finger_cost}
+
+\paragraph{Model.} The cost of Section~\ref{sec:model} penalizes $\rho \|x_{k+1} - x_k\|^2$, with $x$
+the finger's position in B. A free finger that moves with the object costs nothing, however far it
+travels in W. With finger\_displacement\_in\_world\_frame, every finger gets a variable
+$w_k \in \mathbb{R}^2$ per knot point, with
+\begin{equation*}
+  w_k = p_k + R_k x_k, \qquad -b_W \le w_k \le b_W,
+\end{equation*}
+where $(p_k, R_k)$ is the object's pose and $b_W$ the workspace's half width, and the cost is
+$\rho \|w_{k+1} - w_k\|^2$ between consecutive knot points of a segment instead. With an arm, the
+tip constraint becomes the linear $b + l_1 (c_1, s_1) + l_2 (c_2, s_2) = w$, so $w$ is a copy of
+the tip. The cost is in the restriction, in SNOPT and in the pair sets, and, like the cost in B,
+only between knot points of one segment. In the graph, $w$ is in the moment matrix of $x$ and the
+pose, and with contact face sets the pair sets of contact fingers keep this cost, since a finger in contact moves in W with the
+object. The relaxation imposes the cost on the first moments of $w$,
+$\rho \|\bar w_{k+1} - \bar w_k\|^2$. The
+option needs the pair sets, and is off by default.
+
+\paragraph{Results.} With the joint limits of Section~\ref{sec:joint_limits}, the same settings as
+there, and the distance each finger travels in W in SNOPT's plan, the sum over consecutive knot
+points of $\|w_{k+1} - w_k\|$:
+\begin{center}
+\begin{tabular}{llrrrrrl}
+  case & cost in & $L$ & $U$ & gap & Mosek & total & distance in W (m) \\
+  \hline
+  pivot, one finger, point & B & 64.49 & 65.71 & 1.9\,\% & 1.1\,s & 11\,s & 0.49 \\
+                           & W & 64.59 & 65.77 & 1.8\,\% & 1.5\,s & 13\,s & 0.49 \\
+  pivot, two fingers, point & B & 33.50 & 33.51 & 0.03\,\% & 5.4\,s & 33\,s & 0.45, 0.28 \\
+                            & W & 33.64 & 33.65 & 0.02\,\% & 8.3\,s & 39\,s & 0.37, 0.29 \\
+  card, point & B & 0.785 & 0.797 & 1.6\,\% & 14.7\,s & 86\,s & 0.26, 0.24 \\
+              & W & 0.753 & 0.847 & 11.1\,\% & 18.1\,s & 93\,s & 0.25, 0.24 \\
+  pivot, one finger, arm & B & 64.49 & 67.43 & 4.4\,\% & 2.2\,s & 32\,s & 0.62 \\
+                         & W & 64.60 & 67.51 & 4.3\,\% & 2.0\,s & 34\,s & 0.68 \\
+  pivot, two fingers, arms & B & 33.50 & 40.34 & 17.0\,\% & 11.0\,s & 111\,s & 0.59, 0.56 \\
+                           & W & 33.64 & 38.13 & 11.8\,\% & 12.4\,s & 112\,s & 0.59, 0.39 \\
+  grasp, arms & B & 5.25 & 5.68 & 7.6\,\% & 4.3\,s & 59\,s & 0.21, 0.43 \\
+              & W & 5.27 & 5.42 & 2.7\,\% & 4.5\,s & 66\,s & 0.28, 0.25 \\
+  card, arms & B & 0.786$^*$ & 1.016 & 22.7\,\% & 40.1\,s & 514\,s & 0.32, 0.48 \\
+             & W & 0.758 & 1.197 & 36.7\,\% & 67.3\,s & 516\,s & 0.31, 0.46 \\
+  hand & B & 33.50 & fails & & 32.3\,s & 236\,s & \\
+       & W & 33.64 & fails & & 30.2\,s & 340\,s & \\
+\end{tabular}
+\end{center}
+$^*$Mosek did not report the relaxation optimal. The two costs differ, so the $L$ and $U$ of one
+cost are not bounds for the other. In the card with point fingers, $L$ in W is below $L$ in B
+although the cost in W also charges the finger in contact. We have not checked why. The summed
+distance of a case's fingers falls with the cost in W in five of the seven cases with a plan, is
+the same in the one-finger pivot with a point finger, and rises in the one-finger pivot with the
+arm, from 0.62 to 0.68\,m. The largest falls are in the two-finger pivot with arms, from 1.15 to
+0.98\,m, and the grasp, from 0.64 to 0.53\,m. A single finger's distance changes by at most
+0.18\,m. In the middle frame of each rounded plan, the arms take similar configurations with
+either cost, and no link passes through the object or the table.
+
+\section{Rounding with arms}
+\label{sec:arm_rounding}
+
+\paragraph{Problem.} Nothing in SNOPT's program costs the change of an arm's joint angles between
+knot points, and SNOPT starts from the restriction's first moments, whose arm entries are not on
+the unit circle (Section~\ref{sec:joint_limits}). In SNOPT's plan of the two-finger pivot with the
+hand and without joint limits, a shoulder angle goes from $-67^\circ$ to $-135^\circ$ and back to
+$-56^\circ$ over knot points 0 to 2, and a free finger moves 27\,cm between knot points 1 and 2.
+We change only the rounding, so $L$ does not change.
+
+\paragraph{Method.} Three options of SNOPT's initial guess and program, all off by default:
+\begin{itemize}
+  \item An initial guess of every arm's entries from inverse kinematics. Let $b$ be the arm's base
+    in W, from the guessed hand pose with $(\cos\psi, \sin\psi)$ normalized, and $d = w - b$, where
+    $w = p + R x$ is the guessed tip. Then $\cos q_2 = (\|d\|^2 - l_1^2 - l_2^2)/(2 l_1 l_2)$,
+    clipped to $[-1, 1]$ when $w$ is out of reach, and $\sin q_2 = \pm(1 - \cos^2 q_2)^{1/2}$ gives
+    the two configurations. At each knot point, in time order, we take the configuration with the
+    smaller sum over its joints of the angle outside the joint's range, and on a tie the one whose
+    $(\cos q_1, \sin q_1, \cos q_2, \sin q_2)$ is nearest that of the previous knot point.
+  \item A cost $\rho_q \|r' - r\|^2$ on the change of each joint's $r = (\cos q, \sin q)$ between
+    consecutive knot points, including the last knot point of a segment and the first of the next.
+  \item A cap $r^\top r' \ge \cos \Delta q$ on the same pairs, so each joint turns by at most
+    $\Delta q$.
+\end{itemize}
+We use $\rho_q = 1$ and $\Delta q = 45^\circ$. We report $U$ without the cost
+$\rho_q \|r' - r\|^2$, and the graph run picks its best plan by this $U$. The planner that fixes
+the object's states first (Section~\ref{sec:object_first}) rounds without the options.
+
+\paragraph{Results.} We round again every sequence that the graph runs of
+Sections~\ref{sec:joint_limits} and \ref{sec:world_frame_finger_cost} tried, with joint limits, from
+the saved sequences, without solving the graph again. The restriction runs with 1 Mosek thread and
+SNOPT runs once with the options off and once with the three options on:
+\begin{center}
+\footnotesize
+\begin{tabular}{llrrrrrrrrr}
+  case & cost in & $L$ & \multicolumn{2}{c}{$U$} & \multicolumn{2}{c}{rounded} &
+  \multicolumn{2}{c}{largest turn} & \multicolumn{2}{c}{largest free move} \\
+  & & & off & on & off & on & off & on & off & on \\
+  \hline
+  pivot, one finger & B & 64.49 & 67.91 & 65.72 & 5/10 & 5/10 & $51^\circ$ & $16^\circ$ & 0.32 & 0.10 \\
+                    & W & 64.60 & 68.76 & 65.77 & 6/10 & 6/10 & $57^\circ$ & $16^\circ$ & 0.35 & 0.10 \\
+  pivot, two fingers & B & 33.50 & 37.32 & 33.59 & 2/2 & 1/2 & $49^\circ$ & $27^\circ$ & 0.16 & 0.06 \\
+                     & W & 33.64 & 53.22 & 33.68 & 1/1 & 1/1 & $37^\circ$ & $24^\circ$ & 0.19 & 0.07 \\
+  grasp & B & 5.25 & 5.49 & 5.26 & 1/1 & 1/1 & $22^\circ$ & $16^\circ$ & 0.08 & 0.02 \\
+        & W & 5.27 & 5.43 & 5.29 & 4/4 & 4/4 & $39^\circ$ & $16^\circ$ & 0.09 & 0.03 \\
+  card & B & 0.786$^*$ & 0.946 & 0.813 & 39/91 & 46/91 & $14^\circ$ & $8^\circ$ & 0.07 & 0.03 \\
+       & W & 0.758 & 1.400 & 0.891 & 9/38 & 10/38 & $23^\circ$ & $7^\circ$ & 0.13 & 0.03 \\
+  hand & B & 33.50 & fails & 33.79 & 0/2 & 2/2 & $49^\circ$ & $13^\circ$ & 0.18 & 0.07 \\
+       & W & 33.64 & 45.03 & 33.68 & 1/1 & 1/1 & $47^\circ$ & $11^\circ$ & 0.16 & 0.06 \\
+\end{tabular}
+\end{center}
+$^*$Mosek did not report the graph's relaxation optimal. Rounded counts the sequences whose SNOPT
+solve succeeds. The largest turn is over every joint and every two consecutive knot points of the
+best plan, and the largest free move, in metres, over every finger free in a segment and every two
+consecutive knot points of the segment. With the options, $U$ falls in all ten runs, and every gap
+is at most 1.9\,\% except the card's, 3.3\,\% in B and 14.9\,\% in W. With the hand and the cost
+in B, SNOPT fails on both sequences with the options off and succeeds on both with them on, with a
+gap of 0.9\,\%. The column off differs from the $U$ of Section~\ref{sec:joint_limits} in several
+rows, for example 37.32 instead of 40.34 in the two-finger pivot in B. The restriction here runs
+with 1 Mosek thread instead of 4, and this explains the difference: with 4 threads, the
+restriction of that sequence gives the saved cost to 12 digits and SNOPT gives 40.34 again, and
+with 1 thread the restriction's cost differs by $1.1 \cdot 10^{-7}$ and SNOPT gives 37.32. Each thread
+count gives the same result on a second run. No guessed tip was out of reach. SNOPT's total time
+over a case's sequences stays under 60\,s.
+
+We also ran the guess from inverse kinematics alone, and the cost and the cap together without
+the guess, on every run except the card's. In 7 of these 8 runs, the guess alone gives a $U$ at
+most 0.08 above that of the three options, or below it. It gives $U = 33.59$ with the hand in B,
+and $U = 5.25$, equal to $L$ to two decimals, in the grasp in B. It fails on the two-finger pivot in
+W, where the cost and the cap without the guess give $35.55$ and the three options give $33.68$.
+The cost and the cap without the guess give $44.60$ with the hand in B. With the three options, no
+free finger moves more than 0.105\,m per knot interval. A cap of 0.1\,m on a free finger's motion
+in W per knot interval, on top of the three options, changes $U$ by at most $0.02$, so the code
+has no such cap. With the elbow range of Section~\ref{sec:joint_limits}, only one of the two
+configurations is in range wherever the tip is in reach, so the distance to the previous knot
+point's configuration never decides which configuration is taken.
 
 \section{Limitations}
 

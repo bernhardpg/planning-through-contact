@@ -44,7 +44,23 @@ Fingers. Each finger is in contact with a face or free beyond it, in B, as in mu
 and only sticks. A finger at w = p + R x in W stays above the table top, w_z ≥ r, or, when its state
 says it is past the edge, beyond it, w_x ≥ x_e + r. With a wall, it also stays out of the wall,
 w_x ≤ x_w − r. All are bilinear in the object's pose and the
-finger's position.
+finger's position. If finger_displacement_in_world_frame, the finger's position in W is a variable w
+at every knot point, with w = p + R x, and the cost penalizes the finger's displacement in W instead
+of in B.
+
+Arms. Optionally, each finger is the tip of a two-link arm, as TwoLinkArm describes. At every knot
+point the arm's tip is at the finger's position in W, its elbow is at or above the table top, and
+its joint angles are in their ranges. The cosines and sines of the link angles and joint angles of
+consecutive segments are separate variables, so the arm's configuration can change between the
+last knot point of a segment and the first knot point of the next.
+
+Hand. Optionally, the arms' bases are fixed to a hand, a rectangle whose pose (h, cos ψ, sin ψ),
+with center h in W and angle ψ, is a decision variable at every knot point. Let R(ψ) be the rotation by
+ψ. The base of finger j's arm, at βⱼ in the hand's frame, is then at h + R(ψ) βⱼ in W, which is
+linear in the hand's pose. Consecutive segments share the hand's pose at their shared instant. The
+hand's corners stay at or above the table top, and the hand's pose at the plan's first instant is
+Hand.initial_pose. The cost penalizes the change of the hand's pose between consecutive knot
+points and the hand's distance from its initial pose at every later knot point.
 
 A trajectory has segments of n knot points, and consecutive segments share their boundary instant.
 In every segment but the last, forces act at the first n − 1 knot points, so the forces at a shared
@@ -67,11 +83,12 @@ from pydrake.solvers import (
     SnoptSolver,
     SolverOptions,
 )
-from pydrake.symbolic import Variable, Variables
+from pydrake.symbolic import Expression, Variable, Variables
 
 from planning_through_contact.convex_relaxation.equality_coordinate_moment_relaxation import (
     make_relaxation as make_equality_coordinate_relaxation,
 )
+from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import (
     FingerState,
     add_contact_force_constraints,
@@ -82,6 +99,9 @@ from planning_through_contact.planning.planar.multi_finger_pushing import (
 
 # Bound on each component of a table force, so that every vertex set is bounded.
 TABLE_FORCE_COMPONENT_BOUND = 20.0
+# The number of entries (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂) that add_arm_constraints
+# returns per arm and knot point.
+NUM_ARM_ANGLE_VALUES = 8
 _MOTION_NAMES = {0: "stick", 1: "slide+", -1: "slide-"}
 
 
@@ -94,18 +114,100 @@ class Wall(NamedTuple):
 
 
 @dataclass(frozen=True)
+class TwoLinkArm:
+    """A two-link arm in W whose tip is the center of a finger.
+
+    Link 1 goes from the base to the elbow and link 2 from the elbow to the tip. Let b be the base
+    in W, and (c₁, s₁) and (c₂, s₂) the cosine and sine of the angles of link 1 and link 2 from W's
+    x axis. Then the elbow is at b + l₁ (c₁, s₁) and the tip at b + l₁ (c₁, s₁) + l₂ (c₂, s₂). The
+    joint angles are q₁, the angle of link 1 from the x axis of the hand's frame, or of W without a
+    hand, and q₂, the angle from link 1 to link 2. The fields are:
+
+    - base: the base in W, or in the hand's frame when the arm is fixed to a hand
+    - link_lengths: (l₁, l₂)
+    - elbow_sign: κ = ±1, the side the elbow bends to. With the base left of the tip, κ = −1 bends
+      the elbow up.
+    - elbow_angle_margin: ε, in radians. The arm meets κ q₂ ∈ [ε, π − ε].
+    - shoulder_angle_range: (q₁⁻, q₁⁺), in radians, if given. The arm meets q₁ ∈ [q₁⁻, q₁⁺].
+    """
+
+    base: tuple[float, float]
+    link_lengths: tuple[float, float]
+    elbow_sign: int
+    elbow_angle_margin: float = 0.0
+    shoulder_angle_range: tuple[float, float] | None = None
+
+    def __post_init__(self) -> None:
+        if self.elbow_sign not in (-1, 1):
+            raise ValueError(f"elbow_sign is {self.elbow_sign}. Give -1 or 1.")
+        if not 0 <= self.elbow_angle_margin < np.pi / 2:
+            raise ValueError(
+                f"elbow_angle_margin is {self.elbow_angle_margin}. Give a value in [0, pi / 2)."
+            )
+        if self.shoulder_angle_range is not None and not (
+            0 <= self.shoulder_angle_range[1] - self.shoulder_angle_range[0] < 2 * np.pi
+        ):
+            raise ValueError(
+                f"shoulder_angle_range is {self.shoulder_angle_range}. Give (lower, upper) with "
+                "0 <= upper - lower < 2 pi."
+            )
+
+    def elbow_angle_range(self) -> tuple[float, float]:
+        """Returns the range of q₂, [ε, π − ε] for elbow_sign = 1 and [−π + ε, −ε] for −1, where
+        ε is elbow_angle_margin."""
+        margin = self.elbow_angle_margin
+        return (margin, np.pi - margin) if self.elbow_sign == 1 else (margin - np.pi, -margin)
+
+
+@dataclass(frozen=True)
+class Hand:
+    """A rectangle of width × height that the arms' bases are fixed to.
+
+    The hand's pose is (h, cos ψ, sin ψ), with center h in W and angle ψ. The rectangle's corners
+    are (±width/2, ±height/2) in the hand's frame. initial_pose is the hand's pose (h_x, h_z, ψ) at
+    the first knot point, with PlanarPose.y as h_z. displacement_weight multiplies the squared
+    change of the hand's pose between consecutive knot points. initial_pose_weight multiplies the
+    squared distance of the hand's pose from initial_pose at every knot point of a segment but the
+    first.
+    """
+
+    width: float
+    height: float
+    initial_pose: PlanarPose
+    displacement_weight: float
+    initial_pose_weight: float
+
+    def corners(self) -> npt.NDArray[np.float64]:
+        """Returns the rectangle's corners in the hand's frame, one per row."""
+        half_width, half_height = self.width / 2, self.height / 2
+        return np.array(
+            [
+                [half_width, -half_height],
+                [half_width, half_height],
+                [-half_width, half_height],
+                [-half_width, -half_height],
+            ]
+        )
+
+
+@dataclass(frozen=True)
 class VerticalPlaneProblem:
     """A convex polygon on a table in a vertical plane, with fingers and quasi-static balance.
 
     Forces are in newtons, so force_scale is 1. Positions are bounded by workspace_half_width in
     each coordinate. The table ends at x = table_edge_x, which may be infinite. The cost weights
     multiply the squared terms of the cost between consecutive knot points: the object's
-    displacement and change in (cos θ, sin θ), each finger's displacement in B, and the finger and
-    table forces. The wall, if given, bounds the space on the right.
+    displacement and change in (cos θ, sin θ), each finger's displacement, and the finger and
+    table forces. A finger's displacement is in B, or, if finger_displacement_in_world_frame, in W.
+    The wall, if given, bounds the space on the right.
 
     A finger's contact point stays at least contact_margin_from_face_ends from both ends of its
     face. Set to finger_radius, it keeps the whole finger between the two ends of the face. Unless
     allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
+
+    arms, if given, holds one arm per finger. Each arm's tip is its finger's center at every knot
+    point. hand, if given, holds the arms' bases, which are then in the hand's frame, and needs
+    arms.
     """
 
     object_vertices: npt.NDArray[np.float64]
@@ -126,6 +228,18 @@ class VerticalPlaneProblem:
     force_scale: float = 1.0
     allow_fingers_on_same_face: bool = False
     wall: Wall | None = None
+    arms: tuple[TwoLinkArm, ...] | None = None
+    hand: Hand | None = None
+    finger_displacement_in_world_frame: bool = False
+
+    def __post_init__(self) -> None:
+        if self.arms is not None and len(self.arms) != self.num_fingers:
+            raise ValueError(
+                f"arms has {len(self.arms)} arms, and the problem has {self.num_fingers} "
+                "fingers. Give one arm per finger."
+            )
+        if self.hand is not None and self.arms is None:
+            raise ValueError("A problem with a hand needs arms. Give one arm per finger.")
 
     @property
     def num_faces(self) -> int:
@@ -208,7 +322,8 @@ class ObjectState(NamedTuple):
 
 
 class ObjectSegmentVariables(NamedTuple):
-    """The object's variables at the n knot points of a segment.
+    """The variables of the object, and of the hand when the problem has one, at the n knot points
+    of a segment.
 
     - poses has rows (p, cos θ, sin θ).
     - table_forces[k, c] is the force of the table on corner c at knot point k. It is a decision
@@ -218,6 +333,8 @@ class ObjectSegmentVariables(NamedTuple):
     - wall_forces[k, c] is the force of the wall on corner c. It is 0 when the corner is not against
       the wall or no forces act at k, and has no entries without a wall.
     - finger_forces and finger_torques hold F and τ, or 0 when no forces act at k.
+    - hand_poses[k] is the hand's pose (h, cos ψ, sin ψ), with center h in W and angle ψ.
+      hand_poses has no columns without a hand.
 
     A force that does not act is the number 0, and a force that acts holds decision variables. The
     methods below read which forces act from this.
@@ -229,6 +346,11 @@ class ObjectSegmentVariables(NamedTuple):
     wall_forces: npt.NDArray[np.object_]
     finger_forces: npt.NDArray[np.object_]
     finger_torques: npt.NDArray[np.object_]
+    hand_poses: npt.NDArray[np.object_]
+
+    def hand_pose(self, k: int) -> npt.NDArray[np.object_] | None:
+        """Returns the hand's pose at knot point k, or None without a hand."""
+        return self.hand_poses[k] if self.hand_poses.shape[1] else None
 
     # TODO: share knot_points_with_forces and corners_with_table_forces with the
     # ObjectSegmentVariables of spatial_manipulation.
@@ -466,7 +588,8 @@ def add_object_segment_variables(
     n: int,
     corners_on_table_at_last_knot_point: list[int] | None,
 ) -> ObjectSegmentVariables:
-    """Returns new variables for the object over a segment of n knot points, with F and τ.
+    """Returns new variables for the object over a segment of n knot points, with F and τ, and
+    the hand's poses when the problem has a hand.
 
     Forces act at the first n − 1 knot points, with table forces at the state's corners_on_table.
     If corners_on_table_at_last_knot_point is given, forces also act at the last knot point, with
@@ -507,6 +630,11 @@ def add_object_segment_variables(
                 np.zeros(n - num_knot_points_with_forces),
             ]
         ),
+        hand_poses=(
+            np.zeros((n, 0), dtype=object)
+            if problem.hand is None
+            else np.asarray(prog.NewContinuousVariables(n, 4, "hand"), dtype=object)
+        ),
     )
 
 
@@ -516,11 +644,15 @@ def add_object_segment_constraints(
     state: ObjectState,
     variables: ObjectSegmentVariables,
 ) -> None:
-    """Adds the object's constraints and cost of the state, with F and τ as given in variables. The
-    force balance holds at each knot point k of variables.knot_points_with_forces, with table
-    forces at the corners that variables.corners_with_table_forces(k) returns. A corner with a
-    table force that is not in the state's corners_on_table has the friction cone of a sticking
-    contact."""
+    """Adds the object's constraints and cost of the state, with F and τ as given in variables.
+
+    - The force balance holds at each knot point k of variables.knot_points_with_forces, with table
+      forces at the corners that variables.corners_with_table_forces(k) returns.
+    - A corner with a table force that is not in the state's corners_on_table has the friction
+      cone of a sticking contact.
+    - With a hand, it also adds the hand's constraints and costs at every knot point, as
+      _add_hand_constraints_and_cost states them.
+    """
     num_corners = problem.num_faces
     on_table = state.corners_on_table(num_corners)
     against_wall = state.corners_against_wall(num_corners)
@@ -572,14 +704,14 @@ def add_object_segment_constraints(
     for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
         for c in on_table:
             corner = problem.object_vertices[c]
-            change = _corner_in_world(next_pose, corner)[0] - _corner_in_world(pose, corner)[0]
+            change = point_in_world(next_pose, corner)[0] - point_in_world(pose, corner)[0]
             if state.sliding == 0:
                 prog.AddLinearEqualityConstraint(change == 0)
             else:
                 prog.AddLinearConstraint(state.sliding * change >= 0)
         for c in against_wall:
             corner = problem.object_vertices[c]
-            change = _corner_in_world(next_pose, corner)[1] - _corner_in_world(pose, corner)[1]
+            change = point_in_world(next_pose, corner)[1] - point_in_world(pose, corner)[1]
             if state.wall_sliding == 0:
                 prog.AddLinearEqualityConstraint(change == 0)
             else:
@@ -607,6 +739,48 @@ def add_object_segment_constraints(
         prog.AddQuadraticCost(
             problem.table_force_weight * (table_forces @ table_forces), is_convex=True
         )
+    if problem.hand is not None:
+        _add_hand_constraints_and_cost(prog, problem, problem.hand, variables.hand_poses)
+
+
+def _add_hand_constraints_and_cost(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    hand: Hand,
+    hand_poses: npt.NDArray[np.object_],
+) -> None:
+    """Adds the hand's constraints and costs for a segment with the hand's poses (h, cos ψ, sin ψ)
+    at the knot points k = 0, …, n − 1. Here h is the hand's center in W, ψ its angle, R(ψ) the
+    rotation by ψ and b_W the workspace's half width.
+
+    At every knot point it adds
+
+        cos² ψ + sin² ψ = 1
+        (h + R(ψ) c)_z ≥ 0                  for every corner c of the hand
+        −b_W ≤ h ≤ b_W,  −1 ≤ cos ψ, sin ψ ≤ 1
+
+    The costs are:
+
+    - ρ_h (‖h′ − h‖² + ‖(cos ψ′, sin ψ′) − (cos ψ, sin ψ)‖²) for every two consecutive knot
+      points, where (h′, cos ψ′, sin ψ′) is the pose at the later knot point and ρ_h is the hand's
+      displacement_weight.
+    - σ_h (‖h − h₀‖² + ‖(cos ψ, sin ψ) − (cos ψ₀, sin ψ₀)‖²) for every knot point k = 1, …, n − 1,
+      where (h₀, cos ψ₀, sin ψ₀) is the hand's initial_pose and σ_h its initial_pose_weight.
+    """
+    bound = problem.workspace_half_width
+    for hand_pose in hand_poses:
+        prog.AddConstraint(hand_pose[2] ** 2 + hand_pose[3] ** 2 == 1)
+        prog.AddBoundingBoxConstraint(-1, 1, hand_pose[2:])
+        prog.AddBoundingBoxConstraint(-bound, bound, hand_pose[:2])
+        for corner in hand.corners():
+            prog.AddLinearConstraint(point_in_world(hand_pose, corner)[1] >= 0)
+    for hand_pose, next_hand_pose in zip(hand_poses[:-1], hand_poses[1:]):
+        change = next_hand_pose - hand_pose
+        prog.AddQuadraticCost(hand.displacement_weight * (change @ change), is_convex=True)
+    initial_pose = pose_values(hand.initial_pose)
+    for hand_pose in hand_poses[1:]:
+        offset = hand_pose - initial_pose
+        prog.AddQuadraticCost(hand.initial_pose_weight * (offset @ offset), is_convex=True)
 
 
 # Distance in metres within which corners_on_table_at_pose counts a corner as on the table.
@@ -619,7 +793,7 @@ def corners_on_table_at_pose(
     """Returns the corners within CORNER_ON_TABLE_TOLERANCE of height 0 and at
     x ≤ x_e + CORNER_ON_TABLE_TOLERANCE, at the pose pose_values = (p, cos θ, sin θ), where p is the
     object's position, θ its angle and x_e the x of the table's edge."""
-    corners_W = [_corner_in_world(pose_values, corner) for corner in problem.object_vertices]
+    corners_W = [point_in_world(pose_values, corner) for corner in problem.object_vertices]
     return [
         c
         for c, corner_W in enumerate(corners_W)
@@ -647,7 +821,7 @@ def add_object_pose_constraints(
     at_zero_height = state.corners_at_zero_height(num_corners)
     against_wall = state.corners_against_wall(num_corners)
     for c, corner in enumerate(problem.object_vertices):
-        corner_W = _corner_in_world(pose, corner)
+        corner_W = point_in_world(pose, corner)
         if c in at_zero_height:
             prog.AddLinearEqualityConstraint(corner_W[1] == 0)
         else:
@@ -660,7 +834,7 @@ def add_object_pose_constraints(
         elif problem.wall is not None:
             prog.AddLinearConstraint(corner_W[0] <= problem.wall.x)
     if state.contact == TableContact.OVERHANG:
-        far_corner = _corner_in_world(pose, problem.object_vertices[(state.index + 1) % num_corners])
+        far_corner = point_in_world(pose, problem.object_vertices[(state.index + 1) % num_corners])
         prog.AddLinearConstraint(far_corner[0] >= problem.table_edge_x)
 
 
@@ -726,12 +900,42 @@ def add_orientation_of_faces_in_contact(
 
 
 class SnoptSolution(NamedTuple):
-    """SNOPT's verdict, cost and wall time, and the knot points ordered as in knot_point_values."""
+    """SNOPT's verdict, cost and wall time, and the knot points ordered as in knot_point_values.
+
+    - cost: the problem's cost of the plan, without the costs that RoundingOptions add
+    - rounding_options_cost: the value of the costs that RoundingOptions add, so that SNOPT's
+      objective is cost + rounding_options_cost
+    """
 
     cost: float
     success: bool
     wall_time: float
     knot_points: list[npt.NDArray[np.float64]]
+    rounding_options_cost: float = 0.0
+
+
+@dataclass(frozen=True)
+class RoundingOptions:
+    """Options that change the arms' entries of SNOPT's initial guess and add costs and
+    constraints on the arms' joint angles. Every option needs a problem with arms. With the
+    defaults, the guess and the program are those without options. The fields are:
+
+    - arm_guess_from_inverse_kinematics: replace the guess of every arm's entries a by the
+      configurations of arm_angle_values_from_inverse_kinematics at the guessed tip positions and
+      hand poses
+    - joint_angle_change_weight: ρ_q, which adds the cost ρ_q ‖r′ − r‖² for every joint of every
+      arm and every two consecutive knot points, where r = (cos q, sin q) is the joint's angle at
+      the earlier knot point and r′ at the later one
+    - max_joint_angle_change: Δq in radians, if given, which adds rᵀr′ ≥ cos Δq for the same r and
+      r′, so that every joint turns by at most Δq
+
+    The consecutive knot points include the last knot point of a segment and the first of the next,
+    which are the same instant.
+    """
+
+    arm_guess_from_inverse_kinematics: bool = False
+    joint_angle_change_weight: float = 0.0
+    max_joint_angle_change: float | None = None
 
 
 def knot_point_values(
@@ -741,10 +945,20 @@ def knot_point_values(
     table_forces: npt.NDArray[np.float64],
     edge_force: npt.NDArray[np.float64],
     wall_forces: npt.NDArray[np.float64],
+    hand_pose: npt.NDArray,
+    arm_cos_sin: npt.NDArray,
 ) -> npt.NDArray[np.float64]:
-    """Returns (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …), with one λ per corner, the
-    force λ_e at the table's edge point, and, with a wall, one λ_w per corner, each 0
-    when not in contact. Without a wall, wall_forces has no entries."""
+    """Returns (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …, h, cos ψ, sin ψ, a₀, …), where
+
+    - λ₀, … has one λ per corner, 0 when the corner is not in contact
+    - λ_e is the force at the table's edge point
+    - λ_w,0, … has one λ_w per corner with a wall, and no entries without one
+    - (h, cos ψ, sin ψ) is the hand's pose, with no entries without a hand
+    - aⱼ = (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂) with arms, where (c₁, s₁) and (c₂, s₂)
+      are the cosine and sine of the angles of link 1 and link 2 of finger j's arm from W's x axis,
+      q₁ the angle of link 1 from the x axis of the hand's frame, or of W without a hand, and q₂
+      the angle from link 1 to link 2, with no entries without arms
+    """
     return np.concatenate(
         [
             pose,
@@ -753,6 +967,8 @@ def knot_point_values(
             table_forces.flatten(),
             edge_force,
             wall_forces.flatten(),
+            hand_pose,
+            arm_cos_sin.flatten(),
         ]
     )
 
@@ -791,6 +1007,24 @@ def contact_faces(finger_states: tuple[FingerState, ...]) -> tuple[int | None, .
     return tuple(state.face_idx if state.is_contact else None for state in finger_states)
 
 
+class _SegmentVariables(NamedTuple):
+    """The variables of one segment of the nonconvex program, indexed [finger, knot point]:
+
+    - object_variables: the object's variables
+    - xs: the fingers' positions x in the object's frame
+    - fs: the fingers' forces
+    - arm_cos_sin: the entries a of add_arm_constraints, with no entries without arms
+    - finger_positions_W: the fingers' positions w in W of add_finger_positions_in_world, with no
+      entries without finger_displacement_in_world_frame
+    """
+
+    object_variables: ObjectSegmentVariables
+    xs: npt.NDArray[np.object_]
+    fs: npt.NDArray[np.object_]
+    arm_cos_sin: npt.NDArray[np.object_]
+    finger_positions_W: npt.NDArray[np.object_]
+
+
 def solve_state_sequence_restriction(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
@@ -813,26 +1047,21 @@ def solve_state_sequence_restriction(
         problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose
     )
 
-    def knot_point_variables(obj: ObjectSegmentVariables, xs, fs, k: int) -> list[Variable]:
+    def knot_point_variables(segment: _SegmentVariables, k: int) -> list[Variable]:
+        obj = segment.object_variables
         knot_entries = np.concatenate(
             [
-                knot_point_values(
-                    obj.poses[k],
-                    xs[:, k],
-                    fs[:, k],
-                    obj.table_forces[k],
-                    obj.edge_forces[k],
-                    obj.wall_forces[k],
-                ),
+                _knot_point_entries(segment, k),
                 obj.finger_forces[k],
                 [obj.finger_torques[k]],
+                segment.finger_positions_W[:, k].flatten(),
             ]
         )
         return [e for e in knot_entries if isinstance(e, Variable)]
 
     variable_groups = [
-        Variables(knot_point_variables(obj, xs, fs, k) + knot_point_variables(obj, xs, fs, k + 1))
-        for obj, xs, fs in segments
+        Variables(knot_point_variables(segment, k) + knot_point_variables(segment, k + 1))
+        for segment in segments
         for k in range(n - 1)
     ]
     if relaxation_method == RelaxationMethod.EQUALITY_COORDINATES:
@@ -870,26 +1099,100 @@ def solve_state_sequence_with_snopt(
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     initial_guess: list[npt.NDArray[np.float64]],
+    rounding_options: RoundingOptions = RoundingOptions(),
 ) -> SnoptSolution:
     """Solves the nonconvex program of one object state and one state per finger per segment.
 
-    Consecutive segments share the object pose and finger positions at their shared instant. The
-    first instant has initial_pose and initial_finger_positions, and the last has target_pose.
-    initial_guess has one entry per segment and knot point, ordered as knot_point_values.
+    Consecutive segments share the object pose, finger positions and, with a hand, the hand's pose
+    at their shared instant. At the first instant, the object has initial_pose, the fingers have
+    initial_finger_positions and the hand has problem.hand.initial_pose. At the last instant, the
+    object has target_pose.
+    initial_guess has one entry per segment and knot point, ordered as knot_point_values. With
+    finger_displacement_in_world_frame, the guess of each finger's position w in W is p + R x of the
+    guessed pose (p, R) and finger position x. rounding_options changes the guess and adds costs
+    and constraints as RoundingOptions says.
+
+    Raises ValueError if rounding_options is not RoundingOptions() and the problem has no arms.
     """
-    prog, _, entries = _build_state_sequence_program(
+    if problem.arms is None and rounding_options != RoundingOptions():
+        raise ValueError(
+            "RoundingOptions act on the arms' joint angles and need a problem with arms. Pass "
+            "RoundingOptions()."
+        )
+    prog, segments, entries = _build_state_sequence_program(
         problem, object_states, finger_states, n, initial_pose, initial_finger_positions, target_pose
     )
+    joint_angle_change_costs = _add_joint_angle_change_costs_and_constraints(
+        prog, segments, rounding_options
+    )
+    if rounding_options.arm_guess_from_inverse_kinematics:
+        initial_guess = _with_arm_guess_from_inverse_kinematics(problem, initial_guess)
     guess = np.zeros(prog.num_vars())
     for knot_entries, values in zip(entries, initial_guess):
         for entry, value in zip(knot_entries, values):
             if isinstance(entry, Variable):
                 guess[prog.FindDecisionVariableIndex(entry)] = value
+    num_fingers = problem.num_fingers
+    for s, segment in enumerate(segments):
+        for k in range(n):
+            # The guess of knot point k starts with the pose (4 entries) and then x for each finger.
+            values = initial_guess[s * n + k]
+            finger_positions = values[4 : 4 + 2 * num_fingers].reshape(num_fingers, 2)
+            for w, x in zip(segment.finger_positions_W[:, k], finger_positions):
+                for entry, value in zip(w, point_in_world(values[:4], x)):
+                    guess[prog.FindDecisionVariableIndex(entry)] = value
     start = time.time()
     result = SnoptSolver().Solve(prog, guess)
     wall_time = time.time() - start
     knot_points = [_evaluate(result, knot) for knot in entries]
-    return SnoptSolution(result.get_optimal_cost(), result.is_success(), wall_time, knot_points)
+    rounding_options_cost = sum(
+        result.GetSolution(cost).Evaluate() for cost in joint_angle_change_costs
+    )
+    return SnoptSolution(
+        result.get_optimal_cost() - rounding_options_cost,
+        result.is_success(),
+        wall_time,
+        knot_points,
+        rounding_options_cost,
+    )
+
+
+def _add_joint_angle_change_costs_and_constraints(
+    prog: MathematicalProgram, segments: list[_SegmentVariables], options: RoundingOptions
+) -> list[Expression]:
+    """Returns the costs ρ_q ‖r′ − r‖² that options adds to prog, after adding them and the
+    constraints rᵀr′ ≥ cos Δq, as RoundingOptions defines them."""
+    # Each arm's entries a end with (cos q₁, sin q₁, cos q₂, sin q₂).
+    joints = [
+        segment.arm_cos_sin[:, k, 4:].reshape(-1, 2)
+        for segment in segments
+        for k in range(segment.arm_cos_sin.shape[1])
+    ]
+    costs = []
+    for r, next_r in zip(joints[:-1], joints[1:]):
+        for joint, next_joint in zip(r, next_r):
+            if options.joint_angle_change_weight > 0:
+                change = next_joint - joint
+                cost = options.joint_angle_change_weight * (change @ change)
+                prog.AddQuadraticCost(cost, is_convex=True)
+                costs.append(cost)
+            if options.max_joint_angle_change is not None:
+                prog.AddConstraint(joint @ next_joint >= np.cos(options.max_joint_angle_change))
+    return costs
+
+
+def _with_arm_guess_from_inverse_kinematics(
+    problem: VerticalPlaneProblem, initial_guess: list[npt.NDArray[np.float64]]
+) -> list[npt.NDArray[np.float64]]:
+    """Returns initial_guess with every arm's entries a replaced by the configurations of
+    arm_configurations_at_knot_points."""
+    num_arm_values = NUM_ARM_ANGLE_VALUES * problem.num_fingers
+    guess = [values.copy() for values in initial_guess]
+    for j, configurations in enumerate(arm_configurations_at_knot_points(problem, guess)):
+        start = len(guess[0]) - num_arm_values + NUM_ARM_ANGLE_VALUES * j
+        for values, a in zip(guess, configurations.values):
+            values[start : start + NUM_ARM_ANGLE_VALUES] = a
+    return guess
 
 
 def _build_state_sequence_program(
@@ -900,7 +1203,7 @@ def _build_state_sequence_program(
     initial_pose: npt.NDArray[np.float64],
     initial_finger_positions: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
-) -> tuple[MathematicalProgram, list, list[npt.NDArray[np.object_]]]:
+) -> tuple[MathematicalProgram, list[_SegmentVariables], list[npt.NDArray[np.object_]]]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
     ordered as knot_point_values, one per segment and knot point. In the last segment, forces act
     at every knot point. At its last knot point, table forces act at the corners that
@@ -932,27 +1235,39 @@ def _build_state_sequence_program(
         )
         for segment, (object_state, fingers) in enumerate(zip(object_states, finger_states))
     ]
-    for (obj, xs, _), (next_obj, next_xs, _) in zip(segments[:-1], segments[1:]):
+    for segment, next_segment in zip(segments[:-1], segments[1:]):
+        obj, next_obj = segment.object_variables, next_segment.object_variables
         prog.AddLinearEqualityConstraint(next_obj.poses[0] - obj.poses[-1], np.zeros(4))
-        for x, next_x in zip(xs, next_xs):
+        if problem.hand is not None:
+            for entry, next_entry in zip(obj.hand_poses[-1], next_obj.hand_poses[0]):
+                prog.AddLinearEqualityConstraint(next_entry - entry == 0)
+        for x, next_x in zip(segment.xs, next_segment.xs):
             prog.AddLinearEqualityConstraint(next_x[0] - x[-1], np.zeros(2))
-    prog.AddLinearEqualityConstraint(segments[0][0].poses[0], initial_pose)
-    for x, initial_x in zip(segments[0][1], initial_finger_positions):
+    first_obj = segments[0].object_variables
+    prog.AddLinearEqualityConstraint(first_obj.poses[0], initial_pose)
+    for x, initial_x in zip(segments[0].xs, initial_finger_positions):
         prog.AddLinearEqualityConstraint(x[0], initial_x)
-    prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
-    entries = [
-        knot_point_values(
-            obj.poses[k],
-            xs[:, k],
-            fs[:, k],
-            obj.table_forces[k],
-            obj.edge_forces[k],
-            obj.wall_forces[k],
-        )
-        for obj, xs, fs in segments
-        for k in range(n)
-    ]
+    if problem.hand is not None:
+        for entry, value in zip(first_obj.hand_poses[0], pose_values(problem.hand.initial_pose)):
+            prog.AddLinearEqualityConstraint(entry == value)
+    prog.AddLinearEqualityConstraint(segments[-1].object_variables.poses[-1], target_pose)
+    entries = [_knot_point_entries(segment, k) for segment in segments for k in range(n)]
     return prog, segments, entries
+
+
+def _knot_point_entries(segment: _SegmentVariables, k: int) -> npt.NDArray[np.object_]:
+    """Returns the segment's entries at knot point k, ordered as knot_point_values."""
+    obj = segment.object_variables
+    return knot_point_values(
+        obj.poses[k],
+        segment.xs[:, k],
+        segment.fs[:, k],
+        obj.table_forces[k],
+        obj.edge_forces[k],
+        obj.wall_forces[k],
+        obj.hand_poses[k],
+        segment.arm_cos_sin[:, k],
+    )
 
 
 def _evaluate(result, entries: npt.NDArray[np.object_]) -> npt.NDArray[np.float64]:
@@ -966,11 +1281,14 @@ def _add_segment(
     finger_states: tuple[FingerState, ...],
     n: int,
     corners_on_table_at_last_knot_point: list[int] | None,
-) -> tuple[ObjectSegmentVariables, npt.NDArray[np.object_], npt.NDArray[np.object_]]:
-    """Adds one segment of the nonconvex program and returns the object's variables and the
-    fingers' positions and forces, indexed [finger, knot point]. Forces act at the first n − 1 knot
-    points, and also at the last if corners_on_table_at_last_knot_point is given, with table forces
-    at those corners.
+) -> _SegmentVariables:
+    """Adds one segment of the nonconvex program and returns its variables. Forces act at the
+    first n − 1 knot points, and also at the last if corners_on_table_at_last_knot_point is
+    given, with table forces at those corners.
+
+    With arms, every finger's arm meets add_arm_constraints at every knot point. A finger's
+    displacement cost is on its positions w in W of add_finger_positions_in_world with
+    finger_displacement_in_world_frame, and on its positions x in the object's frame without it.
 
     Every pose also meets the constraints of add_orientation_of_faces_in_contact. Every pose that
     meets the object state's constraints meets these too.
@@ -980,6 +1298,13 @@ def _add_segment(
     )
     xs = np.zeros((problem.num_fingers, n, 2), dtype=object)
     fs = np.zeros((problem.num_fingers, n, 2), dtype=object)
+    arm_cos_sin = np.zeros(
+        (problem.num_fingers, n, 0 if problem.arms is None else NUM_ARM_ANGLE_VALUES), dtype=object
+    )
+    in_world_frame = problem.finger_displacement_in_world_frame
+    finger_positions_W = np.zeros(
+        (problem.num_fingers, n, 2 if in_world_frame else 0), dtype=object
+    )
     torque = [0] * n
     for j, state in enumerate(finger_states):
         if state.is_contact:
@@ -1004,19 +1329,30 @@ def _add_segment(
             for k in range(n):
                 xs[j, k] = prog.NewContinuousVariables(2, f"x{j}_{k}")
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
+        if in_world_frame:
+            finger_positions_W[j] = add_finger_positions_in_world(prog, problem, obj.poses, xs[j])
         for k in range(n):
             add_finger_table_constraint(prog, problem, obj.poses[k], xs[j, k], state.beyond_table_edge)
             if problem.wall is not None:
                 add_finger_wall_constraint(
                     prog, problem.wall, problem.finger_radius, obj.poses[k], xs[j, k]
                 )
+            if problem.arms is not None:
+                finger_W = (
+                    finger_positions_W[j, k]
+                    if in_world_frame
+                    else point_in_world(obj.poses[k], xs[j, k])
+                )
+                arm_cos_sin[j, k] = add_arm_constraints(
+                    prog, problem.arms[j], finger_W, obj.hand_pose(k)
+                )
+        add_displacement_cost(
+            prog,
+            problem.finger_displacement_weight,
+            finger_positions_W[j] if in_world_frame else xs[j],
+        )
         for k in range(n - 1):
-            step = xs[j, k + 1] - xs[j, k]
-            prog.AddQuadraticCost(
-                problem.finger_displacement_weight * (step @ step)
-                + problem.force_weight * (fs[j, k] @ fs[j, k]),
-                is_convex=True,
-            )
+            prog.AddQuadraticCost(problem.force_weight * (fs[j, k] @ fs[j, k]), is_convex=True)
         if n - 1 in obj.knot_points_with_forces and state.is_contact:
             prog.AddQuadraticCost(problem.force_weight * (fs[j, -1] @ fs[j, -1]), is_convex=True)
     for k in obj.knot_points_with_forces:
@@ -1026,7 +1362,7 @@ def _add_segment(
         prog.AddConstraint(obj.finger_torques[k] - torque[k] == 0)
     add_object_segment_constraints(prog, problem, object_state, obj)
     add_orientation_of_faces_in_contact(prog, problem, object_state, obj.poses)
-    return obj, xs, fs
+    return _SegmentVariables(obj, xs, fs, arm_cos_sin, finger_positions_W)
 
 
 def add_finger_table_constraint(
@@ -1037,11 +1373,301 @@ def add_finger_table_constraint(
     beyond_table_edge: bool,
 ) -> None:
     """Adds w_z ≥ r, or w_x ≥ x_e + r when beyond_table_edge, for the finger at w = p + R x."""
-    finger_W = _corner_in_world(pose, x)
+    finger_W = point_in_world(pose, x)
     if beyond_table_edge:
         prog.AddConstraint(finger_W[0] >= problem.table_edge_x + problem.finger_radius)
     else:
         prog.AddConstraint(finger_W[1] >= problem.finger_radius)
+
+
+def add_finger_positions_in_world(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    poses: npt.NDArray[np.object_],
+    xs: npt.NDArray[np.object_],
+) -> npt.NDArray[np.object_]:
+    """Returns new variables w, the finger's positions in W, one row per knot point, with the
+    constraints
+
+        wₖ = pₖ + Rₖ xₖ
+        −b_W ≤ wₖ ≤ b_W
+
+    where (pₖ, Rₖ) is the object's pose and xₖ the finger's position in the object's frame at knot
+    point k, and b_W the workspace's half width. The equality is bilinear in the pose and xₖ.
+    """
+    finger_positions_W = np.asarray(prog.NewContinuousVariables(len(poses), 2, "w"), dtype=object)
+    bound = problem.workspace_half_width
+    for w, pose, x in zip(finger_positions_W, poses, xs):
+        prog.AddBoundingBoxConstraint(-bound, bound, w)
+        for row, value in enumerate(point_in_world(pose, x)):
+            prog.AddConstraint(w[row] - value == 0)
+    return finger_positions_W
+
+
+def add_displacement_cost(
+    prog: MathematicalProgram, weight: float, positions: npt.NDArray[np.object_]
+) -> None:
+    """Adds the cost Σₖ ρ ‖yₖ₊₁ − yₖ‖² over consecutive rows yₖ of positions, where ρ = weight."""
+    for position, next_position in zip(positions[:-1], positions[1:]):
+        step = next_position - position
+        prog.AddQuadraticCost(weight * (step @ step), is_convex=True)
+
+
+def add_arm_constraints(
+    prog: MathematicalProgram,
+    arm: TwoLinkArm,
+    finger_W: npt.NDArray[np.object_],
+    hand_pose: npt.NDArray[np.object_] | None = None,
+) -> npt.NDArray[np.object_]:
+    """Adds the constraints that put the arm's tip at the finger's center, keep its elbow at or
+    above the table top, and keep its joint angles in their ranges, at one knot point. Returns
+    a = (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂), the new variables.
+
+    Here (c₁, s₁) and (c₂, s₂) are the cosine and sine of the angles of link 1 and link 2 from W's
+    x axis, q₁ is the angle of link 1 from the x axis of the hand's frame, or of W without a hand,
+    and q₂ the angle from link 1 to link 2. Let b = (b_x, b_z) be the arm's base in W, (l₁, l₂) its
+    link lengths, and w = finger_W the finger's position in W. Without hand_pose, b is arm.base
+    and (cos ψ, sin ψ) = (1, 0). With hand_pose = (h, cos ψ, sin ψ), the hand's pose,
+    b = h + R(ψ) β, where β = arm.base is in the hand's frame and R(ψ) is the rotation by ψ. The
+    constraints are
+
+        c₁² + s₁² = 1,  c₂² + s₂² = 1,  cos² q₁ + sin² q₁ = 1,  cos² q₂ + sin² q₂ = 1
+        b + l₁ (c₁, s₁) + l₂ (c₂, s₂) = w
+        b_z + l₁ s₁ ≥ 0
+
+    and
+
+    - the constraints of _add_rotation_constraints that make q₁ the angle from (cos ψ, sin ψ) to
+      (c₁, s₁) and q₂ the angle from (c₁, s₁) to (c₂, s₂)
+    - the constraints of _add_joint_angle_range for q₂ in arm.elbow_angle_range()
+    - if arm.shoulder_angle_range is given, those for q₁ in it
+    - each entry of a in [−1, 1]
+
+    They are quadratic in a and bilinear in a and the hand's pose. With finger_W = p + R x, the tip
+    equality is also bilinear in the object's pose (p, R) and x.
+
+    NOTE: The unit circle equalities imply the bounds on a. A semidefinite relaxation imposes
+    these equalities only on the second moments, and the bounds then also bound the first moments
+    of a.
+    """
+    angle_cos_sin = np.asarray(
+        prog.NewContinuousVariables(NUM_ARM_ANGLE_VALUES, "arm"), dtype=object
+    )
+    link_1, link_2, joint_1, joint_2 = angle_cos_sin.reshape(4, 2)
+    l_1, l_2 = arm.link_lengths
+    b_x, b_z = arm.base if hand_pose is None else point_in_world(hand_pose, np.array(arm.base))
+    hand_cos_sin = np.array([1.0, 0.0]) if hand_pose is None else hand_pose[2:]
+    elbow = np.array([b_x, b_z]) + l_1 * link_1
+    tip = elbow + l_2 * link_2
+    for cos_sin in (link_1, link_2, joint_1, joint_2):
+        prog.AddConstraint(cos_sin[0] ** 2 + cos_sin[1] ** 2 == 1)
+    prog.AddBoundingBoxConstraint(-1, 1, angle_cos_sin)
+    for row in range(2):
+        prog.AddConstraint(tip[row] - finger_W[row] == 0)
+    prog.AddLinearConstraint(elbow[1] >= 0)
+    _add_rotation_constraints(prog, hand_cos_sin, link_1, joint_1)
+    _add_rotation_constraints(prog, link_1, link_2, joint_2)
+    _add_joint_angle_range(prog, joint_2, arm.elbow_angle_range())
+    if arm.shoulder_angle_range is not None:
+        _add_joint_angle_range(prog, joint_1, arm.shoulder_angle_range)
+    return angle_cos_sin
+
+
+def _add_rotation_constraints(
+    prog: MathematicalProgram,
+    u: npt.NDArray[np.object_] | npt.NDArray[np.float64],
+    v: npt.NDArray[np.object_],
+    r: npt.NDArray[np.object_],
+) -> None:
+    """Adds the constraints that make r = (cos φ, sin φ) the rotation from the unit vector u to the
+    unit vector v:
+
+        v = R(φ) u
+        r = (uᵀv, u₁v₂ − u₂v₁)
+
+    where R(φ) is the rotation by φ. For unit vectors u, v and r, each equation implies the other.
+    When u is a constant, the second equation is linear and equivalent to the first, so only the
+    first is added.
+    """
+    prog.AddConstraint(v[0] - (u[0] * r[0] - u[1] * r[1]) == 0)
+    prog.AddConstraint(v[1] - (u[1] * r[0] + u[0] * r[1]) == 0)
+    if isinstance(u[0], float):
+        return
+    prog.AddConstraint(r[0] - (u[0] * v[0] + u[1] * v[1]) == 0)
+    prog.AddConstraint(r[1] - (u[0] * v[1] - u[1] * v[0]) == 0)
+
+
+def _add_joint_angle_range(
+    prog: MathematicalProgram,
+    joint_cos_sin: npt.NDArray[np.object_],
+    angle_range: tuple[float, float],
+) -> None:
+    """Adds the constraints that keep the angle q of joint_cos_sin = (cos q, sin q) in
+    angle_range = [q⁻, q⁺], with q⁺ − q⁻ < 2π.
+
+    Let m = (q⁻ + q⁺) / 2, δ = (q⁺ − q⁻) / 2, γ = cos(q − m) and η = sin(q − m), both linear in
+    (cos q, sin q). For (cos q, sin q) on the unit circle, q ∈ [q⁻, q⁺] if and only if γ ≥ cos δ.
+    The constraints are
+
+        γ − cos δ ≥ 0
+        (γ − cos δ)(1 − γ) ≥ 0
+        (γ − cos δ)(1 + η) ≥ 0
+        (γ − cos δ)(1 − η) ≥ 0
+
+    The last three are products of the first with 1 − γ ≥ 0 and 1 ± η ≥ 0, which hold on the unit
+    circle, so every q in the range meets them.
+    """
+    lower, upper = angle_range
+    middle, half_width = (lower + upper) / 2, (upper - lower) / 2
+    cos_q, sin_q = joint_cos_sin
+    cos_offset = np.cos(middle) * cos_q + np.sin(middle) * sin_q
+    sin_offset = np.cos(middle) * sin_q - np.sin(middle) * cos_q
+    in_range = cos_offset - np.cos(half_width)
+    prog.AddLinearConstraint(in_range >= 0)
+    for factor in (1 - cos_offset, 1 + sin_offset, 1 - sin_offset):
+        prog.AddConstraint(in_range * factor >= 0)
+
+
+class ArmInverseKinematics(NamedTuple):
+    """Configurations of an arm, one per row.
+
+    - values: one row a = (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂) per configuration, where
+      (c₁, s₁) and (c₂, s₂) are the cosine and sine of the angles φ₁ and φ₂ of link 1 and link 2
+      from W's x axis, q₁ is the angle of link 1 from the x axis of the hand's frame, or of W
+      without a hand, and q₂ the angle from link 1 to link 2
+    - is_out_of_reach: per row, whether the row's tip was out of the arm's reach, so that the arm
+      was stretched or folded towards it instead
+    """
+
+    values: npt.NDArray[np.float64]
+    is_out_of_reach: npt.NDArray[np.bool_]
+
+
+def arm_inverse_kinematics(
+    arm: TwoLinkArm,
+    tip_W: npt.NDArray[np.float64],
+    hand_pose: npt.NDArray[np.float64] | None,
+) -> ArmInverseKinematics:
+    """Returns the arm's two configurations with its tip at tip_W, as the rows of values, the first
+    with q₂ ≥ 0 and the second with q₂ ≤ 0. The two are mirror images about the line from the base
+    to the tip.
+
+    hand_pose = (h, cos ψ, sin ψ) is the hand's pose, with h its position in W, or None without a
+    hand, in which case ψ = 0. (cos ψ, sin ψ) is normalized first. Let b be the arm's base in W,
+    which is arm.base without a hand and h + R(ψ) arm.base with one, where R(ψ) is the rotation by
+    ψ. Let d = tip_W − b and (l₁, l₂) be the link lengths. The configurations are
+
+        cos q₂ = (‖d‖² − l₁² − l₂²) / (2 l₁ l₂)
+        sin q₂ = ±(1 − cos² q₂)^{1/2}
+        φ₁ = atan2(d) − atan2(l₂ sin q₂, l₁ + l₂ cos q₂)
+        φ₂ = φ₁ + q₂,  q₁ = φ₁ − ψ
+
+    When tip_W is out of reach, |cos q₂| > 1, cos q₂ is clipped to [−1, 1], and the tip lies on the
+    ray from b through tip_W instead.
+    """
+    if hand_pose is None:
+        base, psi = np.array(arm.base), 0.0
+    else:
+        psi = np.arctan2(hand_pose[3], hand_pose[2])
+        hand_pose_normalized = np.array([*hand_pose[:2], np.cos(psi), np.sin(psi)])
+        base = point_in_world(hand_pose_normalized, np.array(arm.base))
+    l_1, l_2 = arm.link_lengths
+    d = tip_W - base
+    cos_q2 = (d @ d - l_1**2 - l_2**2) / (2 * l_1 * l_2)
+    is_out_of_reach = abs(cos_q2) > 1
+    cos_q2 = np.clip(cos_q2, -1.0, 1.0)
+    configurations = []
+    for sign in (1, -1):
+        q_2 = sign * np.arccos(cos_q2)
+        phi_1 = np.arctan2(d[1], d[0]) - np.arctan2(l_2 * np.sin(q_2), l_1 + l_2 * np.cos(q_2))
+        angles = [phi_1, phi_1 + q_2, phi_1 - psi, q_2]
+        configurations.append(
+            [value for angle in angles for value in (np.cos(angle), np.sin(angle))]
+        )
+    return ArmInverseKinematics(np.array(configurations), np.array([is_out_of_reach] * 2))
+
+
+def arm_angle_values_from_inverse_kinematics(
+    arm: TwoLinkArm,
+    tips_W: npt.NDArray[np.float64],
+    hand_poses: npt.NDArray[np.float64] | None,
+) -> ArmInverseKinematics:
+    """Returns one configuration of arm_inverse_kinematics per row of tips_W, chosen knot point by
+    knot point.
+
+    hand_poses holds the hand's pose at each knot point, or is None without a hand. At each knot
+    point, the configuration chosen is the one of the two whose sum over its joints of the angle
+    outside the joint's range is the smallest. A joint at angle q with range [q⁻, q⁺] is outside it
+    by max(0, |q − m| − δ), where m = (q⁻ + q⁺) / 2, δ = (q⁺ − q⁻) / 2 and q − m is taken in
+    (−π, π]. The ranges are arm.elbow_angle_range() for q₂ and, if given, arm.shoulder_angle_range
+    for q₁. If both sums are equal, the configuration chosen is the one whose
+    (cos q₁, sin q₁, cos q₂, sin q₂) is closest in Euclidean norm to that of the configuration
+    chosen at the previous knot point. At the first knot point, ties go to q₂ ≥ 0.
+    """
+    chosen = []
+    is_out_of_reach = []
+    for k, tip_W in enumerate(tips_W):
+        configurations = arm_inverse_kinematics(
+            arm, tip_W, None if hand_poses is None else hand_poses[k]
+        )
+
+        def distance_to_previous(a: npt.NDArray[np.float64]) -> float:
+            return 0.0 if not chosen else float(np.linalg.norm(a[4:] - chosen[-1][4:]))
+
+        best = min(
+            configurations.values,
+            key=lambda a: (_joint_range_violation(arm, a), distance_to_previous(a)),
+        )
+        chosen.append(best)
+        is_out_of_reach.append(configurations.is_out_of_reach[0])
+    return ArmInverseKinematics(np.array(chosen), np.array(is_out_of_reach))
+
+
+def arm_configurations_at_knot_points(
+    problem: VerticalPlaneProblem, knot_points: list[npt.NDArray[np.float64]]
+) -> list[ArmInverseKinematics]:
+    """Returns, for each arm of the problem, the configurations of
+    arm_angle_values_from_inverse_kinematics at the knot points, one row per knot point.
+
+    The knot points are ordered as in knot_point_values. Finger j's tip is at p + R x, where
+    (p, R) is the object's pose and x finger j's position in the object's frame at the knot point.
+
+    Raises ValueError if the problem has no arms.
+    """
+    if problem.arms is None:
+        raise ValueError("The problem has no arms. Give a problem with arms.")
+    num_arm_values = NUM_ARM_ANGLE_VALUES * problem.num_fingers
+    hand_poses = (
+        None
+        if problem.hand is None
+        # The hand's pose is the 4 entries before the arms' entries.
+        else np.array([z[-num_arm_values - 4 : -num_arm_values] for z in knot_points])
+    )
+    return [
+        arm_angle_values_from_inverse_kinematics(
+            arm,
+            np.array([point_in_world(z[:4], z[4 + 2 * j : 6 + 2 * j]) for z in knot_points]),
+            hand_poses,
+        )
+        for j, arm in enumerate(problem.arms)
+    ]
+
+
+def _joint_range_violation(arm: TwoLinkArm, a: npt.NDArray[np.float64]) -> float:
+    """Returns the sum over the arm's joints of the angle in radians by which the joint is outside
+    its range, for the arm's entries a. The ranges are arm.elbow_angle_range() for q₂ and, if
+    given, arm.shoulder_angle_range for q₁. A joint at angle q with range [q⁻, q⁺] is outside it by
+    max(0, |q − m| − δ), where m = (q⁻ + q⁺) / 2, δ = (q⁺ − q⁻) / 2 and q − m is taken in
+    (−π, π]."""
+    joint_ranges = [(a[6:8], arm.elbow_angle_range())]
+    if arm.shoulder_angle_range is not None:
+        joint_ranges.append((a[4:6], arm.shoulder_angle_range))
+    violation = 0.0
+    for (cos_q, sin_q), (lower, upper) in joint_ranges:
+        middle, half_width = (lower + upper) / 2, (upper - lower) / 2
+        offset = np.angle(np.exp(1j * (np.arctan2(sin_q, cos_q) - middle)))
+        violation += max(0.0, abs(offset) - half_width)
+    return violation
 
 
 def add_finger_wall_constraint(
@@ -1053,7 +1679,7 @@ def add_finger_wall_constraint(
 ) -> None:
     """Adds w_x ≤ x_w − r for the finger at w = p + R x, where x_w is the wall's x and r the
     finger's radius."""
-    finger_W = _corner_in_world(pose, x)
+    finger_W = point_in_world(pose, x)
     prog.AddConstraint(finger_W[0] <= wall.x - finger_radius)
 
 
@@ -1088,7 +1714,13 @@ def _add_wall_force_constraints(
         prog.AddLinearEqualityConstraint(tangential - sliding * mu * normal_component == 0)
 
 
-def _corner_in_world(pose: npt.NDArray, corner: npt.NDArray) -> npt.NDArray[np.object_]:
-    """Returns p + R c, for a point c in B."""
+def pose_values(pose: PlanarPose) -> npt.NDArray[np.float64]:
+    """Returns (x, z, cos θ, sin θ), with PlanarPose.y as the height z."""
+    return np.array([pose.x, pose.y, np.cos(pose.theta), np.sin(pose.theta)])
+
+
+def point_in_world(pose: npt.NDArray, point: npt.NDArray) -> npt.NDArray:
+    """Returns p + R c, for a pose (p, cos θ, sin θ) with rotation R and a point c in the pose's
+    frame."""
     p, cos_th, sin_th = pose[:2], pose[2], pose[3]
-    return p + np.array([cos_th * corner[0] - sin_th * corner[1], sin_th * corner[0] + cos_th * corner[1]])
+    return p + np.array([cos_th * point[0] - sin_th * point[1], sin_th * point[0] + cos_th * point[1]])

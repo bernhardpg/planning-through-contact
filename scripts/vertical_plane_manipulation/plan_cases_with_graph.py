@@ -12,22 +12,27 @@ GIF of the best rounded plan, and writes run.json, with one entry per case and p
 Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_cases_with_graph.py [--no-tie-second-moments] \
-        [--no-cut-paths-without-sliding-or-lifting] [case ...]
+        [--no-cut-paths-without-sliding-or-lifting] [--separate-kinematics-and-force-groups] \
+        [--finger-displacement-in-world-frame] [--arm-rounding-options] [case ...]
 
 Pairs tie the second moments across segments, as plan's tie_second_moments_across_segments, unless
 --no-tie-second-moments is given. The relaxation has plan's cut on paths that never slide or lift
 the object, as cut_paths_without_sliding_or_lifting, unless
---no-cut-paths-without-sliding-or-lifting is given.
+--no-cut-paths-without-sliding-or-lifting is given. With --separate-kinematics-and-force-groups, the
+cases are planned with plan's separate_kinematics_and_force_groups. With
+--finger-displacement-in-world-frame, the cases' problems have finger_displacement_in_world_frame.
+With --arm-rounding-options, SNOPT runs with ARM_ROUNDING_OPTIONS of cases.py.
 """
 
 import argparse
+import dataclasses
 import json
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
-from cases import Case, all_cases
+from cases import ARM_ROUNDING_OPTIONS, Case, all_cases
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import (
     FingerState,
@@ -36,6 +41,7 @@ from planning_through_contact.planning.planar.multi_finger_pushing import (
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     ObjectState,
     RelaxationMethod,
+    RoundingOptions,
     TableContact,
 )
 from planning_through_contact.planning.planar.vertical_plane_manipulation_time_expanded import (
@@ -72,18 +78,54 @@ def main() -> None:
         action="store_true",
         help="Plan with cut_paths_without_sliding_or_lifting=False.",
     )
+    parser.add_argument(
+        "--separate-kinematics-and-force-groups",
+        action="store_true",
+        help="Plan with separate_kinematics_and_force_groups=True.",
+    )
+    parser.add_argument(
+        "--finger-displacement-in-world-frame",
+        action="store_true",
+        help="Plan with the problems' finger_displacement_in_world_frame=True.",
+    )
+    parser.add_argument(
+        "--arm-rounding-options",
+        action="store_true",
+        help="Run SNOPT with ARM_ROUNDING_OPTIONS of cases.py: a guess of the arms' angles from "
+        "inverse kinematics, a cost on the change of each joint angle and a cap on each joint's turn "
+        "between knot points.",
+    )
     arguments = parser.parse_args()
     tie_second_moments = not arguments.no_tie_second_moments
     cut_paths = not arguments.no_cut_paths_without_sliding_or_lifting
     names = arguments.cases or CASES_IN_GRAPH
     cases = [case for case in all_cases() if case.name in names]
+    if arguments.finger_displacement_in_world_frame:
+        cases = [
+            case._replace(
+                problem=dataclasses.replace(case.problem, finger_displacement_in_world_frame=True)
+            )
+            for case in cases
+        ]
     if len(cases) != len(names):
         raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
+    separate_groups = arguments.separate_kinematics_and_force_groups
+    rounding_options = (
+        ARM_ROUNDING_OPTIONS if arguments.arm_rounding_options else RoundingOptions()
+    )
     entries = [
-        _plan_and_save(case, pairwise_coupling, tie_second_moments, cut_paths, output_dir)
+        _plan_and_save(
+            case,
+            pairwise_coupling,
+            tie_second_moments,
+            cut_paths,
+            separate_groups,
+            rounding_options,
+            output_dir,
+        )
         for case in cases
         for pairwise_coupling in PAIRWISE_COUPLING_SETTINGS
     ]
@@ -92,6 +134,9 @@ def main() -> None:
         "num_mosek_threads": NUM_MOSEK_THREADS,
         "tie_second_moments_across_segments": tie_second_moments,
         "cut_paths_without_sliding_or_lifting": cut_paths,
+        "separate_kinematics_and_force_groups": separate_groups,
+        "finger_displacement_in_world_frame": arguments.finger_displacement_in_world_frame,
+        "rounding_options": dataclasses.asdict(rounding_options),
         "settings": [SETTING],
         "cases": entries,
     }
@@ -104,6 +149,8 @@ def _plan_and_save(
     pairwise_coupling: bool,
     tie_second_moments: bool,
     cut_paths: bool,
+    separate_groups: bool,
+    rounding_options: RoundingOptions,
     output_dir: Path,
 ) -> dict:
     """Plans the case, prints and saves the outcome, and returns its run.json entry."""
@@ -124,6 +171,8 @@ def _plan_and_save(
         num_mosek_threads=NUM_MOSEK_THREADS,
         tie_second_moments_across_segments=tie_second_moments and pairwise_coupling,
         cut_paths_without_sliding_or_lifting=cut_paths,
+        separate_kinematics_and_force_groups=separate_groups,
+        rounding_options=rounding_options,
     )
     pairs = "with pairs" if pairwise_coupling else "without pairs"
     print(
@@ -218,6 +267,7 @@ def _plan_and_save(
                 "rounding": {
                     "success": best.rounded.success,
                     "cost": _finite_or_none(best.rounded.cost),
+                    "rounding_options_cost": best.rounded.rounding_options_cost,
                     "snopt_wall_time": best.rounded.wall_time,
                     "knot_points": [z.tolist() for z in rounded_knot_points],
                 },
@@ -237,6 +287,8 @@ def _problem_data(case: Case) -> dict:
         "num_fingers": problem.num_fingers,
         "finger_radius": problem.finger_radius,
         "wall": None if problem.wall is None else problem.wall._asdict(),
+        "arms": None if problem.arms is None else [dataclasses.asdict(arm) for arm in problem.arms],
+        "hand": None if problem.hand is None else dataclasses.asdict(problem.hand),
     }
 
 

@@ -110,7 +110,8 @@ def add_time_expanded_graph_relaxation(
     is_vertex(s, σ) says whether the vertex (s, σ) is allowed.
     shared_entries maps a state's variables to (first, last), the entries at the segment's first
     and last instant that must agree across an edge. If given, initial_values fixes the first
-    entries on source edges and final_values the last entries on target edges.
+    entries on source edges and final_values the last entries on target edges. Each fixes only as
+    many leading entries as it has values.
     """
     vertex_sets = {state: Spectrahedron(state_programs[state].convex_program) for state in states}
 

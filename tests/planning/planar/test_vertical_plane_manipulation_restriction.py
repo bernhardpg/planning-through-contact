@@ -4,16 +4,44 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
+from pydrake.solvers import MathematicalProgram
+
+from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    Hand,
     ObjectState,
     RelaxationMethod,
     RestrictionSolution,
+    RoundingOptions,
+    SnoptSolution,
     TableContact,
+    TwoLinkArm,
     VerticalPlaneProblem,
+    add_arm_constraints,
+    add_finger_positions_in_world,
+    add_object_segment_constraints,
+    add_object_segment_variables,
+    arm_angle_values_from_inverse_kinematics,
+    arm_inverse_kinematics,
     corners_on_table_at_pose,
+    point_in_world,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
+)
+
+ARM = TwoLinkArm(base=(-0.2, 0.0), link_lengths=(0.25, 0.25), elbow_sign=-1)
+ARM_WITH_JOINT_LIMITS = dataclasses.replace(
+    ARM, elbow_angle_margin=np.radians(10), shoulder_angle_range=(0.0, np.radians(120))
+)
+# An arm whose base is the center of HAND, which starts level above the box's left end.
+ARM_ON_HAND = TwoLinkArm(base=(0.0, 0.0), link_lengths=(0.25, 0.25), elbow_sign=-1)
+HAND = Hand(
+    width=0.2,
+    height=0.04,
+    initial_pose=PlanarPose(-0.1, 0.35, 0.0),
+    displacement_weight=100.0,
+    initial_pose_weight=100.0,
 )
 
 
@@ -243,3 +271,422 @@ def test_corners_on_table_at_pose() -> None:
     assert corners_on_table_at_pose(_box(), flat) == [0, 3]
     assert corners_on_table_at_pose(dataclasses.replace(_box(), table_edge_x=0.0), flat) == [3]
     assert corners_on_table_at_pose(_box(), lifted) == []
+
+
+_ARM_AT_ORIGIN = TwoLinkArm((0.0, 0.0), (0.2, 0.2), -1)
+
+
+def _arm_angle_values(
+    link_angles: tuple[float, float], hand_angle: float = 0.0
+) -> list[float]:
+    """Returns (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂) for link angles (φ₁, φ₂) from W's x
+    axis and a hand at angle ψ, with q₁ = φ₁ − ψ and q₂ = φ₂ − φ₁."""
+    phi_1, phi_2 = link_angles
+    angles = [phi_1, phi_2, phi_1 - hand_angle, phi_2 - phi_1]
+    return [value for angle in angles for value in (np.cos(angle), np.sin(angle))]
+
+
+def _is_satisfied(prog: MathematicalProgram, values: dict) -> bool:
+    """Returns whether the point with the given values of every variable of prog meets every
+    constraint of prog, to 1e-9."""
+    point = np.zeros(prog.num_vars())
+    # Drake's stubs type these arrays as arrays whose shape is float64, which no array matches.
+    for variable, value in values.items():
+        prog.SetDecisionVariableValueInVector(
+            variable, value, point  # pyright: ignore[reportArgumentType]
+        )
+    return prog.CheckSatisfied(  # pyright: ignore[reportCallIssue]
+        prog.GetAllConstraints(), point, tol=1e-9  # pyright: ignore[reportArgumentType]
+    )
+
+
+@pytest.mark.parametrize(
+    "arm, link_angles, is_satisfied",
+    [
+        (_ARM_AT_ORIGIN, (np.pi / 2, 0.0), True),
+        (_ARM_AT_ORIGIN, (0.0, np.pi / 2), False),
+        (dataclasses.replace(_ARM_AT_ORIGIN, elbow_angle_margin=np.pi / 4), (np.pi / 2, 0.0), True),
+        (dataclasses.replace(_ARM_AT_ORIGIN, elbow_angle_margin=np.pi / 4), (0.3, 0.0), False),
+        (dataclasses.replace(_ARM_AT_ORIGIN, shoulder_angle_range=(1.0, 2.0)), (np.pi / 2, 0.0), True),
+        (
+            dataclasses.replace(_ARM_AT_ORIGIN, shoulder_angle_range=(-1.0, 1.0)),
+            (np.pi / 2, 0.0),
+            False,
+        ),
+    ],
+)
+def test_arm_constraints_hold_only_with_the_joint_angles_in_their_ranges(
+    arm: TwoLinkArm, link_angles: tuple[float, float], is_satisfied: bool
+) -> None:
+    """The arm has its base at 0, links of 0.2 m and elbow_sign = −1, so its elbow angle q₂ must be
+    in [−π + ε, −ε], where ε is elbow_angle_margin. The link angles (φ₁, φ₂) are from W's x axis,
+    with q₁ = φ₁ and q₂ = φ₂ − φ₁, and the finger is at the tip. Every case keeps the elbow at or
+    above the table, so it breaks a constraint only when a joint angle is out of its range.
+
+    - (90°, 0°) has q₁ = 90° and q₂ = −90°, which every range holds except the shoulder range
+      [−1, 1] rad.
+    - (0°, 90°) has q₂ = 90°, an elbow bent backwards.
+    - (0.3 rad, 0°) has q₂ = −0.3 rad, outside [−135°, −45°].
+    """
+    prog = MathematicalProgram()
+    pose = np.asarray(prog.NewContinuousVariables(4, "pose"), dtype=object)
+    x = np.asarray(prog.NewContinuousVariables(2, "x"), dtype=object)
+    angles = add_arm_constraints(prog, arm, point_in_world(pose, x))
+    phi_1, phi_2 = link_angles
+    tip = 0.2 * np.array([np.cos(phi_1) + np.cos(phi_2), np.sin(phi_1) + np.sin(phi_2)])
+    values = {
+        **dict(zip(pose, [tip[0], tip[1] - 0.1, 1.0, 0.0])),
+        **dict(zip(x, [0.0, 0.1])),
+        **dict(zip(angles, _arm_angle_values(link_angles))),
+    }
+    assert _is_satisfied(prog, values) == is_satisfied
+
+
+@pytest.mark.parametrize("arm", [ARM, ARM_WITH_JOINT_LIMITS])
+def test_restriction_of_pivot_with_arm_puts_the_tip_at_the_finger(arm: TwoLinkArm) -> None:
+    """Checks that the restriction of _solve_restriction_of_pivot_with_one_finger with an arm, with
+    and without a margin on the elbow angle and a shoulder angle range, is feasible, and that at
+    every knot point its first moments put the arm's tip, b + l₁ (c₁, s₁) + l₂ (c₂, s₂), at the
+    finger's position p + R x in the world frame. The tip equality is bilinear in the pose and x,
+    so its first moments meet it only when the relaxation is tight there."""
+    problem = dataclasses.replace(_box(), arms=(arm,))
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    assert restriction.success
+    l_1, l_2 = arm.link_lengths
+    for knot_point in restriction.knot_points:
+        p, cos_th, sin_th, x = knot_point[:2], knot_point[2], knot_point[3], knot_point[4:6]
+        c_1, s_1, c_2, s_2 = knot_point[-8:-4]
+        R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
+        tip = np.array(arm.base) + l_1 * np.array([c_1, s_1]) + l_2 * np.array([c_2, s_2])
+        np.testing.assert_allclose(tip, p + R @ x, atol=1e-4)
+
+
+def test_problem_rejects_a_number_of_arms_other_than_the_number_of_fingers() -> None:
+    """Checks that a problem with one finger and two arms raises ValueError."""
+    with pytest.raises(ValueError, match="arms has 2 arms, and the problem has 1 fingers"):
+        dataclasses.replace(_box(), arms=(ARM, ARM))
+
+
+def test_arm_rejects_an_elbow_sign_other_than_plus_or_minus_one() -> None:
+    """Checks that elbow_sign = 0 raises ValueError, since it would drop the constraint on the side
+    to which the elbow bends."""
+    with pytest.raises(ValueError, match="elbow_sign is 0"):
+        TwoLinkArm(base=(0.0, 0.0), link_lengths=(0.2, 0.2), elbow_sign=0)
+
+
+@pytest.mark.parametrize(
+    "margin_and_range, message",
+    [
+        ((np.pi / 2, None), "elbow_angle_margin is"),
+        ((-0.1, None), "elbow_angle_margin is"),
+        ((0.0, (1.0, 0.0)), "shoulder_angle_range is"),
+        ((0.0, (0.0, 2 * np.pi)), "shoulder_angle_range is"),
+    ],
+)
+def test_arm_rejects_joint_angle_ranges_out_of_bounds(
+    margin_and_range: tuple[float, tuple[float, float] | None], message: str
+) -> None:
+    """Checks that an elbow_angle_margin outside [0, pi / 2), or a shoulder_angle_range
+    (lower, upper) with upper - lower outside [0, 2 pi), raises ValueError."""
+    margin, shoulder_angle_range = margin_and_range
+    with pytest.raises(ValueError, match=message):
+        TwoLinkArm(
+            base=(0.0, 0.0),
+            link_lengths=(0.2, 0.2),
+            elbow_sign=1,
+            elbow_angle_margin=margin,
+            shoulder_angle_range=shoulder_angle_range,
+        )
+
+
+@pytest.mark.parametrize("hand_angle, is_satisfied", [(np.pi / 2, True), (0.0, False)])
+def test_arm_constraints_with_a_hand_put_the_base_on_the_hand(
+    hand_angle: float, is_satisfied: bool
+) -> None:
+    """The hand's center is h = (0.1, 0.3), the arm's base is β = (0.1, 0) in the hand's frame, and
+    link 1 points down and link 2 right, each 0.2 m long, with elbow_sign = 1. The finger is at
+    (0.3, 0.2).
+
+    - With ψ = 90°, the base is at h + R(ψ) β = (0.1, 0.4), the elbow at (0.1, 0.2) and the tip at
+      the finger, so every constraint holds.
+    - With ψ = 0, the base is at (0.2, 0.3) and the tip at (0.4, 0.1), so the tip constraint fails.
+    """
+    arm = TwoLinkArm(base=(0.1, 0.0), link_lengths=(0.2, 0.2), elbow_sign=1)
+    prog = MathematicalProgram()
+    pose = np.asarray(prog.NewContinuousVariables(4, "pose"), dtype=object)
+    x = np.asarray(prog.NewContinuousVariables(2, "x"), dtype=object)
+    hand_pose = np.asarray(prog.NewContinuousVariables(4, "hand"), dtype=object)
+    angles = add_arm_constraints(prog, arm, point_in_world(pose, x), hand_pose)
+    values = {
+        **dict(zip(pose, [0.3, 0.1, 1.0, 0.0])),
+        **dict(zip(x, [0.0, 0.1])),
+        **dict(zip(hand_pose, [0.1, 0.3, np.cos(hand_angle), np.sin(hand_angle)])),
+        **dict(zip(angles, _arm_angle_values((-np.pi / 2, 0.0), hand_angle))),
+    }
+    assert _is_satisfied(prog, values) == is_satisfied
+
+
+def test_restriction_of_pivot_with_hand_puts_the_tip_at_the_finger() -> None:
+    """Checks that the restriction of _solve_restriction_of_pivot_with_one_finger with an arm on a
+    hand is feasible, and that its first moments
+
+    - keep the hand at its initial pose at the first knot point
+    - put the arm's tip h + R(ψ) β + l₁ (c₁, s₁) + l₂ (c₂, s₂) at the finger's position p + R x
+      in the world frame at every knot point
+
+    where (h, cos ψ, sin ψ) is the hand's pose, R(ψ) the rotation by ψ and β the arm's base in the
+    hand's frame. The tip equality is linear in the hand's pose and bilinear in the object's pose
+    and x. So the restriction's first moments meet the tip equality only where the relaxation is
+    tight."""
+    problem = dataclasses.replace(_box(), arms=(ARM_ON_HAND,), hand=HAND)
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    assert restriction.success
+    l_1, l_2 = ARM_ON_HAND.link_lengths
+    first_hand_pose = restriction.knot_points[0][-12:-8]
+    np.testing.assert_allclose(first_hand_pose, [-0.1, 0.35, 1.0, 0.0], atol=1e-6)
+    for knot_point in restriction.knot_points:
+        p, cos_th, sin_th, x = knot_point[:2], knot_point[2], knot_point[3], knot_point[4:6]
+        h, cos_psi, sin_psi = knot_point[-12:-10], knot_point[-10], knot_point[-9]
+        c_1, s_1, c_2, s_2 = knot_point[-8:-4]
+        R = np.array([[cos_th, -sin_th], [sin_th, cos_th]])
+        R_hand = np.array([[cos_psi, -sin_psi], [sin_psi, cos_psi]])
+        base = h + R_hand @ np.array(ARM_ON_HAND.base)
+        tip = base + l_1 * np.array([c_1, s_1]) + l_2 * np.array([c_2, s_2])
+        np.testing.assert_allclose(tip, p + R @ x, atol=1e-4)
+
+
+def test_problem_rejects_a_hand_without_arms() -> None:
+    """Checks that a problem with a hand and no arms raises ValueError, since the hand only holds
+    the arms' bases."""
+    with pytest.raises(ValueError, match="A problem with a hand needs arms"):
+        dataclasses.replace(_box(), hand=HAND)
+
+
+@pytest.mark.parametrize("finger_W, is_satisfied", [((0.3, 0.2), True), ((0.2, 0.2), False)])
+def test_finger_positions_in_world_are_the_finger_positions_in_w(
+    finger_W: tuple[float, float], is_satisfied: bool
+) -> None:
+    """With the object at p = (0.3, 0.1), turned by 90°, and the finger at x = (0.1, 0) in the
+    object's frame, the finger is at p + R x = (0.3, 0.2) in W. The constraints of
+    add_finger_positions_in_world hold for w = (0.3, 0.2) and not for w = (0.2, 0.2)."""
+    prog = MathematicalProgram()
+    pose = np.asarray(prog.NewContinuousVariables(4, "pose"), dtype=object)
+    x = np.asarray(prog.NewContinuousVariables(2, "x"), dtype=object)
+    finger_positions_W = add_finger_positions_in_world(
+        prog, _box(), np.array([pose]), np.array([x])
+    )
+    values = {
+        **dict(zip(pose, [0.3, 0.1, 0.0, 1.0])),
+        **dict(zip(x, [0.1, 0.0])),
+        **dict(zip(finger_positions_W[0], finger_W)),
+    }
+    assert _is_satisfied(prog, values) == is_satisfied
+
+
+@pytest.mark.parametrize("arms", [None, (ARM_WITH_JOINT_LIMITS,)])
+def test_restriction_of_pivot_with_finger_displacement_in_world_frame_is_feasible(
+    arms: tuple[TwoLinkArm, ...] | None,
+) -> None:
+    """Checks that the restriction of _solve_restriction_of_pivot_with_one_finger with the finger's
+    displacement cost in W, with and without an arm, is feasible with a finite cost."""
+    problem = dataclasses.replace(_box(), arms=arms, finger_displacement_in_world_frame=True)
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    assert restriction.success
+    assert np.isfinite(restriction.cost)
+
+
+def test_hand_cost_is_the_weighted_displacement_and_distance_from_the_initial_pose() -> None:
+    """Checks the hand's costs over a segment of 3 knot points against
+
+        ρ_h Σₖ ‖yₖ₊₁ − yₖ‖² + σ_h Σ_{k ≥ 1} ‖yₖ − y₀*‖²
+
+    where yₖ = (h, cos ψ, sin ψ) is the hand's pose at knot point k, y₀* that of HAND.initial_pose,
+    ρ_h = HAND.displacement_weight and σ_h = HAND.initial_pose_weight. The hand stays level and
+    moves up by 0.1 and then by 0.2, so the displacement terms are 0.1² + 0.2² and the distance
+    terms 0.1² + 0.3²."""
+    problem = dataclasses.replace(_box(), arms=(ARM_ON_HAND,), hand=HAND)
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    prog = MathematicalProgram()
+    variables = add_object_segment_variables(
+        prog, problem, flat, 3, corners_on_table_at_last_knot_point=None
+    )
+    add_object_segment_constraints(prog, problem, flat, variables)
+    h_x, h_z = HAND.initial_pose.x, HAND.initial_pose.y
+    hand_values = [[h_x, h_z + dz, 1.0, 0.0] for dz in (0.0, 0.1, 0.3)]
+    value_by_id = {
+        v.get_id(): value
+        for v, value in zip(variables.hand_poses.flatten(), np.array(hand_values).flatten())
+    }
+    hand_costs = [
+        cost
+        for cost in prog.GetAllCosts()
+        if all(v.get_id() in value_by_id for v in cost.variables())
+    ]
+    total = sum(
+        cost.evaluator().Eval(np.array([value_by_id[v.get_id()] for v in cost.variables()]))[0]
+        for cost in hand_costs
+    )
+    expected = HAND.displacement_weight * (0.1**2 + 0.2**2) + HAND.initial_pose_weight * (
+        0.1**2 + 0.3**2
+    )
+    assert total == pytest.approx(expected)
+
+
+def _tip_of_arm_values(
+    arm: TwoLinkArm, a: npt.NDArray[np.float64], hand_pose: npt.NDArray[np.float64] | None
+) -> npt.NDArray[np.float64]:
+    """Returns b + l₁ (c₁, s₁) + l₂ (c₂, s₂) for the arm's entries a, where b is the base in W."""
+    base = np.array(arm.base)
+    if hand_pose is not None:
+        base = point_in_world(hand_pose, base)
+    l_1, l_2 = arm.link_lengths
+    return base + l_1 * a[0:2] + l_2 * a[2:4]
+
+
+@pytest.mark.parametrize(
+    "hand_pose", [None, np.array([0.05, 0.1, np.cos(0.3), np.sin(0.3)])]
+)
+def test_arm_inverse_kinematics_gives_two_mirrored_configurations_at_the_tip(
+    hand_pose: npt.NDArray[np.float64] | None,
+) -> None:
+    """Checks that both configurations of arm_inverse_kinematics put the tip at a reachable point,
+    without and with a rotated hand, that each meets (c₂, s₂) = R(q₂)(c₁, s₁) and
+    (c₁, s₁) = R(q₁)(cos ψ, sin ψ), and that their elbow angles q₂ have opposite signs."""
+    arm = TwoLinkArm(base=(0.1, 0.2), link_lengths=(0.3, 0.25), elbow_sign=-1)
+    tip = np.array([0.3, -0.1])
+    configurations = arm_inverse_kinematics(arm, tip, hand_pose)
+    assert not configurations.is_out_of_reach.any()
+    psi = 0.0 if hand_pose is None else 0.3
+    for a in configurations.values:
+        np.testing.assert_allclose(_tip_of_arm_values(arm, a, hand_pose), tip, atol=1e-12)
+        phi_1, phi_2 = np.arctan2(a[1], a[0]), np.arctan2(a[3], a[2])
+        q_1, q_2 = np.arctan2(a[5], a[4]), np.arctan2(a[7], a[6])
+        np.testing.assert_allclose(np.exp(1j * (phi_1 - psi)), np.exp(1j * q_1), atol=1e-12)
+        np.testing.assert_allclose(np.exp(1j * (phi_2 - phi_1)), np.exp(1j * q_2), atol=1e-12)
+    assert configurations.values[0][7] > 0 > configurations.values[1][7]
+
+
+def test_arm_inverse_kinematics_stretches_the_arm_towards_a_tip_out_of_reach() -> None:
+    """Checks that a tip 1 m from the base of an arm of reach 0.5 m is marked out of reach, and
+    that the arm is then straight and points at the tip."""
+    configurations = arm_inverse_kinematics(ARM, np.array([0.8, 0.0]), None)
+    assert configurations.is_out_of_reach.all()
+    for a in configurations.values:
+        np.testing.assert_allclose(_tip_of_arm_values(ARM, a, None), [0.3, 0.0], atol=1e-12)
+
+
+def test_arm_configurations_from_inverse_kinematics_are_continuous_on_a_smooth_tip_path() -> None:
+    """Checks that on a quarter circle of tips around the base, with 50 knot points, the chosen
+    configurations keep the tip on the path, keep q₂ in the elbow range of ARM_WITH_JOINT_LIMITS,
+    and change their joint angles by less than 0.1 rad between consecutive knot points. Switching to
+    the other configuration would change q₂ by 2|q₂|, more than 2 · 10°."""
+    angles = np.linspace(0.1, np.pi / 2, 50)
+    tips_W = np.array(ARM_WITH_JOINT_LIMITS.base) + 0.4 * np.column_stack(
+        [np.cos(angles), np.sin(angles)]
+    )
+    chosen = arm_angle_values_from_inverse_kinematics(ARM_WITH_JOINT_LIMITS, tips_W, None)
+    assert not chosen.is_out_of_reach.any()
+    lower, upper = ARM_WITH_JOINT_LIMITS.elbow_angle_range()
+    for a, tip in zip(chosen.values, tips_W):
+        np.testing.assert_allclose(
+            _tip_of_arm_values(ARM_WITH_JOINT_LIMITS, a, None), tip, atol=1e-12
+        )
+        assert lower <= np.arctan2(a[7], a[6]) <= upper
+    joint_angles = np.arctan2(chosen.values[:, 5::2], chosen.values[:, 4::2])
+    steps = np.abs(np.diff(np.unwrap(joint_angles, axis=0), axis=0))
+    assert steps.max() < 0.1
+
+
+def _round_pivot_with_arm(rounding_options: RoundingOptions) -> SnoptSolution:
+    """Returns SNOPT's solution of the one-finger pivot of
+    _solve_restriction_of_pivot_with_one_finger with ARM, from the restriction's first moments,
+    with rounding_options."""
+    problem = dataclasses.replace(_box(), arms=(ARM,))
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    pivot = ObjectState(TableContact.PIVOT, 0, 0)
+    return solve_state_sequence_with_snopt(
+        problem,
+        [flat, flat, pivot, pivot, pivot],
+        [
+            (FingerState(2, False),),
+            (FingerState(1, False),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+            (FingerState(1, True),),
+        ],
+        3,  # knot points per segment
+        np.array([0.0, 0.05, 1.0, 0.0]),
+        np.array([[-0.2, 0.0]]),
+        np.array([0.15, 0.1, np.cos(-np.pi / 2), np.sin(-np.pi / 2)]),
+        restriction.knot_points,
+        rounding_options=rounding_options,
+    )
+
+
+def test_rounding_of_pivot_with_arm_options_cap_the_joint_turns_and_report_their_cost() -> None:
+    """Checks that with every option of RoundingOptions on, SNOPT's plan of the one-finger pivot
+    with an arm succeeds, that every joint turns by at most 45° between consecutive knot points,
+    and that rounding_options_cost is ρ_q Σ ‖r′ − r‖² over the values r, r′ of each joint at
+    consecutive knot points."""
+    weight, max_turn = 2.0, np.radians(45)
+    solution = _round_pivot_with_arm(
+        RoundingOptions(
+            arm_guess_from_inverse_kinematics=True,
+            joint_angle_change_weight=weight,
+            max_joint_angle_change=max_turn,
+        )
+    )
+    assert solution.success
+    joints = np.array([z[-4:].reshape(2, 2) for z in solution.knot_points])
+    dots = np.einsum("kji,kji->kj", joints[:-1], joints[1:])
+    assert dots.min() >= np.cos(max_turn) - 1e-6
+    changes = np.diff(joints, axis=0)
+    np.testing.assert_allclose(
+        solution.rounding_options_cost, weight * np.sum(changes**2), rtol=1e-6
+    )
+
+
+def test_rounding_with_options_off_is_the_rounding_without_options() -> None:
+    """Checks that RoundingOptions() adds no cost and leaves SNOPT's plan of the one-finger pivot
+    with an arm unchanged: the same cost and knot points as with every option off but given
+    explicitly. Both calls build the same program from the same guess, and SNOPT is
+    deterministic."""
+    default = _round_pivot_with_arm(RoundingOptions())
+    explicit = _round_pivot_with_arm(
+        RoundingOptions(
+            arm_guess_from_inverse_kinematics=False,
+            joint_angle_change_weight=0.0,
+            max_joint_angle_change=None,
+        )
+    )
+    assert default.rounding_options_cost == 0.0
+    assert default.cost == explicit.cost
+    for z, z_explicit in zip(default.knot_points, explicit.knot_points):
+        np.testing.assert_array_equal(z, z_explicit)
+
+
+@pytest.mark.parametrize(
+    "rounding_options",
+    [
+        RoundingOptions(arm_guess_from_inverse_kinematics=True),
+        RoundingOptions(joint_angle_change_weight=1.0),
+        RoundingOptions(max_joint_angle_change=np.radians(45)),
+    ],
+)
+def test_rounding_options_reject_a_problem_without_arms(rounding_options: RoundingOptions) -> None:
+    """Checks that SNOPT's rounding with any option of RoundingOptions on raises ValueError on a
+    problem without arms."""
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    with pytest.raises(ValueError, match="need a problem with arms"):
+        solve_state_sequence_with_snopt(
+            _box(),
+            [flat],
+            [(FingerState(2, False),)],
+            3,  # knot points per segment
+            np.array([0.0, 0.05, 1.0, 0.0]),
+            np.array([[-0.2, 0.0]]),
+            np.array([0.0, 0.05, 1.0, 0.0]),
+            [np.zeros(4 + 4 + 8 + 2)] * 3,
+            rounding_options=rounding_options,
+        )

@@ -195,3 +195,29 @@ def test_second_moments_of_requested_pairs():
     ad, ee, _ = second_moments.coefficients @ result.GetSolution(second_moments.variables)
     assert ad == pytest.approx(result.GetSolution(c), abs=1e-6)
     assert ee == pytest.approx(result.GetSolution(e) ** 2, abs=1e-6)
+
+
+def test_overlapping_groups_share_the_second_moment_of_a_shared_variable():
+    """Checks that the overlapping groups {p, q} and {p, r} give the same bound, −5/4, as the
+    single group {p, q, r}, for the program over p, q, r ∈ [−1, 1] with
+
+        p² + q² = 1,  r = p²,  minimize q − r
+
+    whose optimal cost is −5/4, at p² = 3/4, q = −1/2 and r = 3/4. Let P be the second moment of
+    p. With the groups {p, q} and {p, r}, the moment matrix of {p, q} gives Q = 1 − P, with Q the
+    second moment of q, and so q ≥ −√(1 − P). The moment matrix of {p, r} gives r = P. If both use
+    one P, the bound is the minimum of −√(1 − P) − P over P ∈ [0, 1], which is −5/4. If each moment
+    matrix had its own P, the one of {p, q} could take P = 0 and the one of {p, r} P = 1, for the
+    bound −2."""
+    prog = MathematicalProgram()
+    x = prog.NewContinuousVariables(3, "x")
+    p, q, r = x
+    prog.AddBoundingBoxConstraint(-1, 1, x)
+    prog.AddQuadraticConstraint(p**2 + q**2, 1, 1)
+    prog.AddQuadraticConstraint(r - p**2, 0, 0)
+    prog.AddLinearCost(q - r)
+    p_and_q, p_and_r = Variables(x[:2]), Variables(x[[0, 2]])
+    for groups in ([p_and_q, p_and_r], [Variables(x)]):
+        result = MosekSolver().Solve(make_relaxation(prog, groups, "pivot"))
+        assert result.is_success()
+        np.testing.assert_allclose(result.get_optimal_cost(), -1.25, atol=1e-6)
