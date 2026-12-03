@@ -109,8 +109,8 @@ def polygon_face(
 class FingerState(NamedTuple):
     """Whether a finger touches face face_idx, or is free beyond it.
 
-    beyond_table_edge is used only with a table in a vertical plane: whether the finger is past the
-    table's edge, where it may go below the table top, instead of above the table.
+    beyond_table_edge: whether the finger is past the table's edge, where it may go below the table
+    top, instead of above the table.
     """
 
     face_idx: int

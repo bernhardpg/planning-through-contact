@@ -7,13 +7,19 @@ from pydrake.solvers import MathematicalProgram, MosekSolver, SolverOptions
 from pydrake.symbolic import Variable
 
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
+from planning_through_contact.planning.planar.time_expanded_graph import holds_values
 from planning_through_contact.planning.planar.vertical_plane_manipulation import RelaxationMethod
 from planning_through_contact.planning.spatial.spatial_manipulation import (
+    SLIDING_WHILE_TURNING,
     ObjectState,
     SpatialManipulationProblem,
     add_contact_position_constraints,
+    add_object_segment_constraints,
     add_object_segment_variables,
+    add_finger_table_constraint,
     add_rotation_constraints,
+    corners_on_table,
+    corners_on_table_at_last_knot_point,
     corners_on_table_at_pose,
     distance_to_rotation,
     pose_values,
@@ -214,6 +220,266 @@ def test_distance_to_object_cost_moves_the_free_finger_away_from_the_face() -> N
     without_cost = clearance(PROBLEM)
     with_cost = clearance(dataclasses.replace(PROBLEM, distance_to_object=0.1))
     assert with_cost > without_cost + 0.005
+
+
+def _box_segment_holds(
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    poses: npt.NDArray[np.float64],
+    table_forces: npt.NDArray[np.float64],
+    finger_force: npt.NDArray[np.float64],
+    finger_torque: npt.NDArray[np.float64],
+    edge_values: npt.NDArray[np.float64] = np.zeros(0),
+    last_table_forces: npt.NDArray[np.float64] | None = None,
+) -> bool:
+    """Returns whether the box's constraints of the state over a segment of len(poses) knot points
+    hold at the poses, with table_forces[c] at each corner c on the table, the fingers' summed
+    force and torque, and, overhanging, edge_values ordered as ObjectSegmentVariables.edge_values,
+    at every knot point with forces. Forces act at the first len(poses) − 1 knot points. If
+    last_table_forces is given, forces also act at the last knot point, with last_table_forces[c] at
+    each corner c on the table, no finger force or torque, and edge_values."""
+    prog = MathematicalProgram()
+    on_table = corners_on_table(problem, state)
+    variables = add_object_segment_variables(
+        prog, problem, state, len(poses), None if last_table_forces is None else on_table
+    )
+    add_object_segment_constraints(prog, problem, state, variables)
+    entries, values = [], []
+    for k in range(len(poses)):
+        entries += list(variables.poses[k])
+        values += list(poses[k])
+        is_last = k == len(poses) - 1
+        if is_last and last_table_forces is None:
+            continue
+        for c in on_table:
+            entries += list(variables.table_forces[k, c])
+            values += list(last_table_forces[c] if is_last and last_table_forces is not None else table_forces[c])
+        entries += list(variables.finger_forces[k]) + list(variables.finger_torques[k])
+        values += [0.0] * 6 if is_last else list(finger_force) + list(finger_torque)
+        if state.overhang_face is not None:
+            entries += list(variables.edge_values(k))
+            values += list(edge_values)
+    return holds_values(prog, np.array(entries), np.array(values))
+
+
+def _pushed_along_y(sign: float) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Returns the poses, corner forces and finger force of the cube flat on face 5 pushed at
+    constant speed along +y, at its center height, from the −y face.
+
+    The weight m g₀ and the finger force μ_T m g₀ e_y balance the table's forces, each
+    λ_c = (0, −μ_T w_c, w_c). The torque about the center is 0 when the corners with c_y = +h carry
+    w = (1 + μ_T) m g₀ / 4 each and the others (1 − μ_T) m g₀ / 4, where h is the half edge, since
+    the torque of the friction about x is then −μ_T h m g₀ and that of the normal forces +μ_T h m g₀.
+    With sign = −1, the forces are those of a push along −y, with the poses unchanged.
+    """
+    poses = np.array([pose_values(np.array([0.0, 0.03 * k, 0.05]), np.eye(3)) for k in range(3)])
+    mu, weight = PROBLEM.table_friction_coeff, PROBLEM.mass * PROBLEM.gravity
+    forces = np.zeros((8, 3))
+    for c in PROBLEM.corners_on_faces((5,)):
+        w = (1 + sign * mu * np.sign(PROBLEM.corners[c][1])) * weight / 4
+        forces[c] = [0.0, -sign * mu * w, w]
+    finger_force = np.array([0.0, sign * mu * weight, 0.0])
+    return poses, forces, finger_force
+
+
+def test_a_box_pushed_along_y_meets_the_sliding_constraints() -> None:
+    """The cube pushed along +y at constant speed, with Coulomb friction −μ_T λ_z e_y at every
+    corner, meets the constraints of flat on face 5 sliding along +y, so the state holds this real
+    motion. It meets neither those of sliding along −y, since the corners move along +y and the
+    friction points the wrong way, nor those of sticking, since the corners move."""
+    poses, forces, finger_force = _pushed_along_y(1.0)
+    assert _box_segment_holds(PROBLEM, ObjectState((5,), (0, 1, 0)), poses, forces, finger_force, np.zeros(3))
+    assert not _box_segment_holds(PROBLEM, ObjectState((5,), (0, -1, 0)), poses, forces, finger_force, np.zeros(3))
+    assert not _box_segment_holds(PROBLEM, ObjectState((5,)), poses, forces, finger_force, np.zeros(3))
+    _, wrong_direction_forces, wrong_finger_force = _pushed_along_y(-1.0)
+    assert not _box_segment_holds(
+        PROBLEM, ObjectState((5,), (0, 1, 0)), poses, wrong_direction_forces, wrong_finger_force, np.zeros(3)
+    )
+
+
+def test_a_sliding_box_does_not_turn() -> None:
+    """Flat on face 5 and sliding along +y, a pose turned by 0.1 rad about z after a translation
+    along +y breaks eᵀΔ = 0 at the corners, so a sliding state only translates."""
+    poses, forces, finger_force = _pushed_along_y(1.0)
+    angle = 0.1
+    turned = np.array([[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]])
+    poses[2] = pose_values(poses[2][:3], turned)
+    assert not _box_segment_holds(PROBLEM, ObjectState((5,), (0, 1, 0)), poses, forces, finger_force, np.zeros(3))
+
+
+def test_only_flat_states_slide() -> None:
+    """A pivot that slides, or a flat state sliding along z, is rejected, and a sticking state keeps
+    its name."""
+    for state in [ObjectState((0, 5), (0, 1, 0)), ObjectState((5,), (0, 0, 1))]:
+        with pytest.raises(ValueError, match="Only a state flat on one face slides"):
+            _box_segment_holds(PROBLEM, state, np.zeros((2, 12)), np.zeros((8, 3)), np.zeros(3), np.zeros(3))
+    assert ObjectState((5,)).name() == "flat_5"
+    assert ObjectState((5,), (0, -1, 0)).name() == "flat_5_slide-y"
+
+
+def _turned_while_pushed(friction_sign: float) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Returns the poses of the cube flat on face 5 while it turns about z by 0.2 rad per knot
+    interval and translates by 0.02 along x, and the force at each corner on the table at the first
+    knot point: the normal force m g₀ / 4 and Coulomb friction μ_T m g₀ / 4 opposite to that corner's
+    motion to the next knot point, or along it if friction_sign = −1."""
+    poses = []
+    for k in range(3):
+        angle = 0.2 * k
+        R = np.array([[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]])
+        poses.append(pose_values(np.array([0.02 * k, 0.0, 0.05]), R))
+    weight = PROBLEM.mass * PROBLEM.gravity
+    forces = np.zeros((8, 3))
+    for c in PROBLEM.corners_on_faces((5,)):
+        corner = PROBLEM.corners[c]
+        motion = (poses[1][:3] + poses[1][3:].reshape(3, 3) @ corner - poses[0][:3] - poses[0][3:].reshape(3, 3) @ corner)[:2]
+        friction = -friction_sign * PROBLEM.table_friction_coeff * (weight / 4) * motion / np.linalg.norm(motion)
+        forces[c] = [*friction, weight / 4]
+    return np.array(poses), forces
+
+
+def _balancing_finger_wrench(
+    pose: npt.NDArray[np.float64], forces: npt.NDArray[np.float64]
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Returns the fingers' summed force and torque in B that balance the corner forces and the
+    weight at the pose."""
+    R = pose[3:].reshape(3, 3)
+    weight = np.array([0.0, 0.0, -PROBLEM.mass * PROBLEM.gravity])
+    force = -R.T @ (forces.sum(axis=0) + weight)
+    torque = -np.sum([np.cross(corner, R.T @ f) for corner, f in zip(PROBLEM.corners, forces)], axis=0)
+    return force, torque
+
+
+def test_a_box_turned_while_pushed_meets_the_sliding_while_turning_constraints() -> None:
+    """The cube turning about z while it translates, with Coulomb friction at each corner opposite
+    to that corner's own motion and the fingers' wrench that balances it, meets the constraints of
+    flat on face 5 sliding while turning, so the state holds this real motion. Friction along the
+    motion breaks them, and the sticking state and the state sliding along +x reject the motion,
+    since the corners move and turn."""
+    poses, forces = _turned_while_pushed(1.0)
+    finger_force, finger_torque = _balancing_finger_wrench(poses[0], forces)
+    turning = ObjectState((5,), SLIDING_WHILE_TURNING)
+    assert _box_segment_holds(PROBLEM, turning, poses[:2], forces, finger_force, finger_torque)
+    for state in [ObjectState((5,)), ObjectState((5,), (1, 0, 0))]:
+        assert not _box_segment_holds(PROBLEM, state, poses[:2], forces, finger_force, finger_torque)
+    _, wrong_forces = _turned_while_pushed(-1.0)
+    wrong_force, wrong_torque = _balancing_finger_wrench(poses[0], wrong_forces)
+    assert not _box_segment_holds(PROBLEM, turning, poses[:2], wrong_forces, wrong_force, wrong_torque)
+    assert turning.name() == "flat_5_slide_turn"
+
+
+
+@pytest.mark.parametrize("sliding", [(0, 1, 0), SLIDING_WHILE_TURNING])
+def test_a_sliding_box_is_at_rest_at_the_last_knot_point(sliding: tuple[int, int, int]) -> None:
+    """Checks that the table forces of a sliding state at the last knot point are those of a
+    sticking contact.
+
+    The cube slides flat on face 5 along +y, or while it turns, from knot point 0 to 1, and is at
+    rest at knot point 1 with no finger force, held up by m g₀ / 4 at each corner on the table and no
+    friction. This meets the constraints, though friction of a sliding contact has magnitude
+    μ_T λ_z. Without forces at the last knot point, the same forces at knot point 0 break them."""
+    if sliding == SLIDING_WHILE_TURNING:
+        poses, forces = _turned_while_pushed(1.0)
+        finger_force, finger_torque = _balancing_finger_wrench(poses[0], forces)
+    else:
+        poses, forces, finger_force = _pushed_along_y(1.0)
+        finger_torque = np.zeros(3)
+    state = ObjectState((5,), sliding)
+    at_rest = np.zeros((8, 3))
+    at_rest[PROBLEM.corners_on_faces((5,))] = [0.0, 0.0, PROBLEM.mass * PROBLEM.gravity / 4]
+    assert _box_segment_holds(PROBLEM, state, poses[:2], forces, finger_force, finger_torque, last_table_forces=at_rest)
+    assert not _box_segment_holds(PROBLEM, state, poses[:2], at_rest, np.zeros(3), np.zeros(3))
+
+
+TABLE_EDGE_X = 0.08
+EDGE_PROBLEM = dataclasses.replace(PROBLEM, table_edge_x=TABLE_EDGE_X)
+
+
+def _overhang_values(p_x: float, s: float) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Returns the pose, corner forces and edge values of the cube flat on face 5 with its center
+    at x = p_x, at rest with no finger, overhanging the edge x_e = 0.08 with face 0.
+
+    The table holds the cube up at the corners on the table, at x = p_x − h, with w_n / 2 each, and
+    at the two crossing points, at x = x_e, with w_e / 2 each, where h = 0.05 is the half edge. The
+    torque about the center is 0 when w_n (p_x − h − p_x) + w_e (x_e − p_x) = 0, and
+    w_n + w_e = m g₀. The crossing points are at s along the edges from the corners on the table.
+    """
+    h, x_e = 0.05, TABLE_EDGE_X
+    weight = PROBLEM.mass * PROBLEM.gravity
+    w_e = weight * h / (h + x_e - p_x)
+    w_n = weight - w_e
+    pose = pose_values(np.array([p_x, 0.0, h]), np.eye(3))
+    state = ObjectState((5,), overhang_face=0)
+    forces = np.zeros((8, 3))
+    for c in corners_on_table(EDGE_PROBLEM, state):
+        forces[c] = [0.0, 0.0, w_n / 2]
+    edge_force = np.array([0.0, 0.0, w_e / 2])
+    edge_values = np.concatenate([[s, s], edge_force, edge_force, edge_force, edge_force])
+    return pose, forces, edge_values
+
+
+def test_a_box_at_rest_overhanging_the_edge_meets_the_overhang_constraints() -> None:
+    """The cube at rest with its center 0.07 along x, overhanging the edge at 0.08 with face 0,
+    held up at its corners on the table and where the edge crosses its bottom face, meets the
+    constraints of flat on face 5 overhanging with face 0. The crossing point at s = 0.6 is at
+    x = 0.07 − 0.05 + 0.6 · 0.1 = 0.08. Moved to s = 0.5 it is off the edge, and the same forces at
+    a box that does not reach past the edge break the constraints too."""
+    state = ObjectState((5,), overhang_face=0)
+    pose, forces, edge_values = _overhang_values(0.07, 0.6)
+    assert _box_segment_holds(EDGE_PROBLEM, state, np.array([pose, pose]), forces, np.zeros(3), np.zeros(3), edge_values)
+    _, _, off_edge = _overhang_values(0.07, 0.5)
+    assert not _box_segment_holds(EDGE_PROBLEM, state, np.array([pose, pose]), forces, np.zeros(3), np.zeros(3), off_edge)
+    on_table_pose = pose_values(np.array([0.02, 0.0, 0.05]), np.eye(3))
+    assert not _box_segment_holds(
+        EDGE_PROBLEM, state, np.array([on_table_pose, on_table_pose]), forces, np.zeros(3), np.zeros(3), edge_values
+    )
+    assert state.name() == "flat_5_overhang_0"
+
+
+def test_corners_on_table_at_last_knot_point_of_an_overhanging_target() -> None:
+    """The cube at rest with its center at x = 0.07 overhangs the edge at 0.08 with face 0. Its two
+    corners on the table carry forces at the last knot point when the state overhangs. In a state
+    that does not overhang, such as pivoting on the edge of faces 1 and 5, no forces act there, as
+    the state has no forces where the edge crosses the bottom face."""
+    pose = pose_values(np.array([0.07, 0.0, 0.05]), np.eye(3))
+    near = EDGE_PROBLEM.corners_on_faces((1, 5))
+    overhang = ObjectState((5,), overhang_face=0)
+    assert corners_on_table_at_last_knot_point(EDGE_PROBLEM, overhang, pose) == near
+    assert corners_on_table_at_last_knot_point(EDGE_PROBLEM, ObjectState((1, 5)), pose) is None
+    on_table = pose_values(np.array([0.0, 0.0, 0.05]), np.eye(3))
+    assert corners_on_table_at_last_knot_point(EDGE_PROBLEM, ObjectState((5,)), on_table) == PROBLEM.corners_on_faces((5,))
+
+
+def test_overhang_needs_a_table_edge() -> None:
+    """A state that overhangs is rejected when the table has no edge."""
+    with pytest.raises(ValueError, match="needs a table edge"):
+        _box_segment_holds(PROBLEM, ObjectState((5,), overhang_face=0), np.zeros((2, 12)), np.zeros((8, 3)), np.zeros(3), np.zeros(3))
+
+
+def test_a_lifted_box_has_no_table_forces_and_stays_above_the_table() -> None:
+    """Lifted, a box turned by 0.3 rad about x and held by the fingers alone, with F = −Rᵀ m g, meets
+    the constraints, and the same box lowered so that a corner is below the table top does not."""
+    angle = 0.3
+    R = np.array([[1.0, 0.0, 0.0], [0.0, np.cos(angle), -np.sin(angle)], [0.0, np.sin(angle), np.cos(angle)]])
+    finger_force = -R.T @ np.array([0.0, 0.0, -PROBLEM.mass * PROBLEM.gravity])
+    lifted = ObjectState(())
+    assert corners_on_table(EDGE_PROBLEM, lifted) == []
+    high = pose_values(np.array([0.1, 0.0, 0.2]), R)
+    low = pose_values(np.array([0.1, 0.0, 0.05]), R)
+    assert _box_segment_holds(EDGE_PROBLEM, lifted, np.array([high, high]), np.zeros((8, 3)), finger_force, np.zeros(3))
+    assert not _box_segment_holds(EDGE_PROBLEM, lifted, np.array([low, low]), np.zeros((8, 3)), finger_force, np.zeros(3))
+    assert lifted.name() == "lifted"
+
+
+@pytest.mark.parametrize("finger_x, is_feasible", [(0.095, True), (0.094, False)])
+def test_finger_beyond_the_edge_stays_a_radius_past_it(finger_x: float, is_feasible: bool) -> None:
+    """Beyond the edge at 0.08, a finger of radius 0.015 below the table top has its center at
+    x ≥ 0.095 and no closer."""
+    prog = MathematicalProgram()
+    x = prog.NewContinuousVariables(3, "x")
+    # Drake's type stubs reject arrays of Variable and float arrays where they accept them at run time.
+    add_finger_table_constraint(prog, EDGE_PROBLEM, pose_values(np.zeros(3), np.eye(3)), x, beyond_table_edge=True)  # pyright: ignore[reportArgumentType]
+    values = np.array([finger_x, 0.0, -0.05], dtype=np.float64)
+    assert all(prog.CheckSatisfied(c, values) for c in prog.GetAllConstraints()) == is_feasible  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 @pytest.mark.parametrize("final_angle_change, is_feasible", [(0.0, True), (0.2, False)])

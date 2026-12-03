@@ -17,24 +17,76 @@ NOTE: RRᵀ = I is redundant in the nonconvex program but tightens the semidefin
 
 Object states. The corners on the table are the corners that lie on every face of a set of faces:
 one face when the box is flat on it, two adjacent faces when it pivots on their shared edge, and
-three pairwise adjacent faces when it rests on their shared corner. The contacts stick: a corner
-on the table is at height 0 and keeps its x and y. Every corner stays at or above height 0.
+three pairwise adjacent faces when it rests on their shared corner. A corner on the table is at
+height 0, and every corner stays at or above height 0. The contacts stick, or, flat on a face, slide
+in translation or slide while the box turns about z. When they stick, a corner on the table keeps
+its x and y. When they slide in a direction d in W, one of ±e_x and ±e_y, each corner on the table
+moves by a nonnegative multiple of d between consecutive knot points, so that
 
-Table forces. Each corner on the table gets a force λ = (λ_x, λ_y, λ_z) in W, in the friction
-pyramid
+    dᵀ(cₖ₊₁ − cₖ) ≥ 0,   eᵀ(cₖ₊₁ − cₖ) = 0
+
+where cₖ is the corner's position in W at knot point k and e is the horizontal unit vector
+orthogonal to d. These hold at the four corners at height 0, also at the two beyond the edge of an
+overhang, which move with the box. Flat on a face, R = R_z(θ) R₀ for a fixed R₀, and
+eᵀ(cₖ₊₁ − cₖ) = 0 at the four corners fixes θ, so the box does not turn while it slides in d. When
+the box slides while it turns, each corner on the table moves in its own horizontal direction, and its x and y are
+free.
+
+Table edge. Optionally, the table ends at a straight edge and covers x ≤ x_e. A corner on the table
+then has x ≤ x_e. The box can also be flat on face i and overhang the edge: the four corners of face
+i are at height 0, the two corners of the edge of faces i and j, for an adjacent face j, are beyond
+the edge, x ≥ x_e, and the other two are on the table. The table then touches face i where x ≤ x_e,
+a rectangle or trapezoid whose corners are the two corners on the table and the two points where
+the edge line x = x_e crosses the face's edges from a corner on the table to a corner beyond. Each
+crossing point is u(s) = c_near + s (c_far − c_near) in B, with s ∈ [0, 1] and (p + R u(s))_x = x_e,
+which is bilinear in R and s. Finally, the box can be lifted, with no table contact. Lifted, every
+corner stays at or above height 0, also beyond the edge.
+
+NOTE: These states leave out real plans. A box flat on a face with one or three corners beyond the
+edge has no state, so the box goes from flat on the table to an overhang only at a pose where the
+two corners that go beyond the edge are both on it. A lifted corner beyond the edge cannot go below
+the table top.
+
+Table forces. Each corner on the table, and each crossing point of an overhang, gets a force
+λ = (λ_x, λ_y, λ_z) in W. A force at a crossing point acts at u(s), so it enters the balance through
+γ = Rᵀλ, a force in B with its own variables, and its torque u(s) × γ is bilinear in s and γ. Any
+pressure over the part of face i on the table has the wrench of forces at the four corners of that
+part, since a force f at a point y = Σ wₘ yₘ, a convex combination of the corners yₘ, has the
+wrench of the forces wₘ f at them. When the contacts stick, λ is in the friction pyramid
 
     λ_z ≥ 0,   |λ_x| ≤ μ_T λ_z,   |λ_y| ≤ μ_T λ_z
 
-where μ_T is the friction coefficient of the table, and each component of λ is bounded by
-TABLE_FORCE_COMPONENT_BOUND in absolute value.
+where μ_T is the friction coefficient of the table. When they slide in d, every corner moves along
+d, and Coulomb friction is opposite to the motion, on the boundary of the friction cone:
+
+    λ_z ≥ 0,   (λ_x, λ_y) = −μ_T λ_z (d_x, d_y)
+
+When the box slides while it turns, the friction at each corner is opposite to that corner's own
+motion vₖ = cₖ₊₁ − cₖ, restricted to x and y, with magnitude μ_T λ_z:
+
+    λ_x² + λ_y² = μ_T² λ_z²,   λ_x v_y − λ_y v_x = 0,   λ_x v_x + λ_y v_y ≤ 0
+
+The first is quadratic in λ, and the other two are bilinear in λ and the poses at knot points k
+and k + 1. With vₖ ≠ 0 they say
+(λ_x, λ_y) = −μ_T λ_z vₖ / ‖vₖ‖, which is Coulomb friction at a point contact moving along vₖ.
+
+NOTE: Point contacts at the corners on the table, each with Coulomb friction, approximate Coulomb
+friction over the pressure distribution of the face. The friction opposes the corner's displacement vₖ to the next
+knot point, not its velocity at knot point k. While the box turns, the two differ in direction by
+about half the angle it turns between the knot points, so a motion with Coulomb friction against
+the velocity at each knot point does not meet these constraints. A corner at rest, vₖ = 0, would by
+Coulomb friction allow ‖(λ_x, λ_y)‖ < μ_T λ_z, which these constraints exclude.
+
+Each component of λ is bounded by TABLE_FORCE_COMPONENT_BOUND in absolute value.
 
 Force balance. With F and τ the summed force and torque of the fingers on the box, in B,
 
-    F + Rᵀ(Σ_c λ_c + m g) = 0
-    τ + Σ_c c × (Rᵀ λ_c) = 0
+    F + Rᵀ(Σ_c λ_c + m g) + Σ_m γ_m = 0
+    τ + Σ_c c × (Rᵀ λ_c) + Σ_m u(s_m) × γ_m = 0
 
-where λ_c are the forces at the corners on the table and m g = (0, 0, −m g₀) the weight, which acts
-at the origin of B. Every product is of two of the box's variables, and F and τ enter linearly.
+where λ_c are the forces at the corners on the table, γ_m those at the crossing points m of an
+overhang, and m g = (0, 0, −m g₀) the weight, which acts at the origin of B. Every product is of two
+of the box's variables, and F and τ enter linearly.
 
 Fingers. A finger is a sphere of radius r with center x in B. It is in contact with face i, or free
 beyond face i, where nᵢ is the face's outward normal and the face lies in the plane nᵢᵀy = dᵢ. In
@@ -44,15 +96,22 @@ along the face's two tangents t. Its force f in B lies in the friction pyramid o
     −nᵢᵀf ≥ 0,   |tᵀf| ≤ μ_F (−nᵢᵀf)   for both tangents t
 
 and it adds (x − r nᵢ) × f to τ. Free, nᵢᵀx ≥ dᵢ + r. A finger at w = p + R x in W stays above the
-table top, w_z ≥ r, which is bilinear in R and x.
+table top, w_z ≥ r, or, when its state says it is beyond the table's edge, w_x ≥ x_e + r. Both are
+bilinear in R and x.
 
 The box's position p and the position x of a free finger are bounded by the workspace half
 width in each coordinate.
 
 A trajectory has segments of n knot points, and consecutive segments share their boundary instant.
 In every segment but the last, forces act at the first n − 1 knot points, so the forces at a shared
-instant are those of the later segment. In the last segment, forces act at all n knot points, so
-the force balance holds at every knot point of the trajectory.
+instant are those of the later segment. In the last segment, forces act at all n knot points, so the force balance holds at every knot
+point of the trajectory, with one exception given below. The box is at rest at the last knot
+point, so the table forces there are in the friction pyramid of a sticking contact, also when the
+last segment's state slides. Table forces act there at the corners of the target pose that are at
+height 0 and on the table, and, in an overhang, at the crossing points. The exception is a target
+pose with a corner at height 0 beyond the table's edge and a last segment's state that does not
+overhang. Then no forces act at the last knot point, as the state has no forces at the points
+where the table's edge crosses the face.
 """
 
 import itertools
@@ -86,6 +145,12 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
 
 # The corners (±1, ±1, ±1), to be scaled by the half extents.
 CORNER_SIGNS = np.array(list(itertools.product([1.0, -1.0], repeat=3)))
+STICKING = (0, 0, 0)
+# The directions d in W in which the corners on the table can slide.
+TABLE_SLIDING_DIRECTIONS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0))
+# The value of ObjectState.sliding for a box that slides while it turns about z, with each corner
+# on the table moving in its own horizontal direction.
+SLIDING_WHILE_TURNING = (1, 1, 1)
 
 
 @dataclass(frozen=True)
@@ -100,6 +165,17 @@ class SpatialManipulationProblem:
     A finger's contact point stays at least contact_margin_from_face_ends from every edge of its
     face. Set to finger_radius, it keeps the whole finger within the face's edges. Unless
     allow_fingers_on_same_face, no two fingers are in contact with the same face in one segment.
+
+    - allow_table_sliding: whether the box's states include flat on a face and sliding in each
+      direction of TABLE_SLIDING_DIRECTIONS.
+    - allow_table_sliding_while_turning: whether they include flat on a face and sliding while
+      turning about z.
+    - table_edge_x: the table covers x ≤ table_edge_x, or the whole plane z = 0 if None. With an
+      edge, the box's states include flat on a face and overhanging the edge, sticking and, if
+      allow_table_sliding, sliding along ±x, and lifted.
+    - faces_in_object_states: if given, the box's states are only those whose faces and overhang
+      face are all in faces_in_object_states.
+    - finger_contact_faces: if given, the fingers touch only those faces.
 
     If distance_to_object is not None, a free finger beyond a face has a cost at every knot point.
     The cost is distance_to_object_weight with the finger on the face, and half of it with the
@@ -121,6 +197,11 @@ class SpatialManipulationProblem:
     table_force_weight: float
     contact_margin_from_face_ends: float = 0.0
     allow_fingers_on_same_face: bool = False
+    allow_table_sliding: bool = False
+    allow_table_sliding_while_turning: bool = False
+    table_edge_x: float | None = None
+    faces_in_object_states: tuple[int, ...] | None = None
+    finger_contact_faces: tuple[int, ...] | None = None
     distance_to_object: float | None = None
     distance_to_object_weight: float = 0.1
 
@@ -153,15 +234,70 @@ class SpatialManipulationProblem:
 
 
 class ObjectState(NamedTuple):
-    """The box rests on the table with the corners that lie on every face in faces: one face when
-    flat on it, two adjacent faces when pivoting on their shared edge, and three pairwise adjacent
-    faces when resting on their shared corner. The contacts stick."""
+    """The box's contact with the table.
+
+    - faces: the box is at height 0 with the corners that lie on every face in faces. One face when
+      flat on it, two adjacent faces when pivoting on their shared edge, three pairwise adjacent
+      faces when resting on their shared corner, and no face when lifted off the table.
+    - sliding: the direction d in W in which the corners on the table slide, one of
+      TABLE_SLIDING_DIRECTIONS, SLIDING_WHILE_TURNING when the box slides while it turns about z,
+      or STICKING when they stick. Only flat states slide.
+    - overhang_face: the face j whose edge with the face the box is flat on lies beyond the table's
+      edge, or None when the box does not overhang.
+    """
 
     faces: tuple[int, ...]
+    sliding: tuple[int, int, int] = STICKING
+    overhang_face: int | None = None
 
     def name(self) -> str:
+        if not self.faces:
+            return "lifted"
         kind = {1: "flat", 2: "pivot", 3: "corner"}[len(self.faces)]
-        return f"{kind}_{'_'.join(str(i) for i in self.faces)}"
+        overhang = "" if self.overhang_face is None else f"_overhang_{self.overhang_face}"
+        return f"{kind}_{'_'.join(str(i) for i in self.faces)}{overhang}{_sliding_name(self.sliding)}"
+
+
+def corners_at_zero_height(problem: SpatialManipulationProblem, state: ObjectState) -> list[int]:
+    """Returns the corners at height 0 in the state: those on every face of state.faces, and none
+    when lifted."""
+    return problem.corners_on_faces(state.faces) if state.faces else []
+
+
+def corners_on_table(problem: SpatialManipulationProblem, state: ObjectState) -> list[int]:
+    """Returns the corners that rest on the table and carry a table force: those at height 0, except
+    the two corners beyond the edge when overhanging."""
+    beyond = [] if state.overhang_face is None else problem.corners_on_faces((*state.faces, state.overhang_face))
+    return [c for c in corners_at_zero_height(problem, state) if c not in beyond]
+
+
+def overhang_crossing_edges(problem: SpatialManipulationProblem, state: ObjectState) -> list[tuple[int, int]]:
+    """Returns, for an overhanging state, the two edges of the face the box is flat on that cross
+    the table's edge, each as (corner on the table, corner beyond the edge), and no edge otherwise.
+
+    Flat on face i and overhanging with face j, these are the edges of face i with the two faces k
+    whose normals are on the axis of neither i nor j. Face j′, opposite j, has the corner on the table and face j the corner beyond.
+    """
+    if state.overhang_face is None:
+        return []
+    (i,), j = state.faces, state.overhang_face
+    # j ^ 1 is the face opposite j, as faces 2a and 2a + 1 have opposite normals on axis a.
+    third_axis = 3 - i // 2 - j // 2
+    return [
+        (problem.corners_on_faces((i, k, j ^ 1))[0], problem.corners_on_faces((i, k, j))[0])
+        for k in (2 * third_axis, 2 * third_axis + 1)
+    ]
+
+
+def _sliding_name(direction: tuple[int, int, int]) -> str:
+    """Returns "" for sticking, "_slide_turn" for sliding while turning, and otherwise "_slide" and
+    the direction, such as "_slide-x"."""
+    if direction == STICKING:
+        return ""
+    if direction == SLIDING_WHILE_TURNING:
+        return "_slide_turn"
+    axis = int(np.flatnonzero(direction)[0])
+    return f"_slide{'+' if direction[axis] > 0 else '-'}{'xyz'[axis]}"
 
 
 class ObjectSegmentVariables(NamedTuple):
@@ -171,15 +307,26 @@ class ObjectSegmentVariables(NamedTuple):
     - table_forces[k, c] is the force of the table on corner c in W at knot point k. It is a
       decision variable when forces act at k and corner c rests on the table at k, and 0 otherwise.
     - finger_forces and finger_torques hold F and τ in B, or 0 when no forces act at k.
+    - For the two crossing edges e of an overhang, as overhang_crossing_edges orders them,
+      edge_fractions[k, e] is s, edge_forces[k, e] the force λ in W at the crossing point and
+      edge_forces_in_B[k, e] the same force γ = Rᵀλ in B, each 0 when the box does not overhang or
+      no forces act at k.
 
-    A force that does not act is the number 0, and a force that acts holds decision variables. The
-    methods below read which forces act from this.
+    A force that does not act is the number 0, and a force that acts holds decision variables.
     """
 
     poses: npt.NDArray[np.object_]
     table_forces: npt.NDArray[np.object_]
     finger_forces: npt.NDArray[np.object_]
     finger_torques: npt.NDArray[np.object_]
+    edge_fractions: npt.NDArray[np.object_]
+    edge_forces: npt.NDArray[np.object_]
+    edge_forces_in_B: npt.NDArray[np.object_]
+
+    def edge_values(self, k: int) -> npt.NDArray[np.object_]:
+        """Returns (s₀, s₁, λ_e₀, λ_e₁, γ₀, γ₁) at knot point k, where s_e, λ_e and γ_e are s, λ
+        and γ of crossing edge e."""
+        return np.concatenate([self.edge_fractions[k], self.edge_forces[k].flatten(), self.edge_forces_in_B[k].flatten()])
 
     # TODO: share knot_points_with_forces and corners_with_table_forces with the
     # ObjectSegmentVariables of vertical_plane_manipulation.
@@ -205,10 +352,21 @@ def knot_point_values(
     finger_positions: npt.NDArray[np.float64],
     finger_forces: npt.NDArray[np.float64],
     table_forces: npt.NDArray[np.float64],
+    edge_values: npt.NDArray,
 ) -> npt.NDArray[np.float64]:
-    """Returns (p, R, x₀, …, f₀, …, λ₀, …, λ₇), with R flattened row by row and one λ per corner, 0
-    when the corner is not on the table."""
-    return np.concatenate([pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten()])
+    """Returns (p, R, x₀, …, f₀, …, λ₀, …, λ₇) followed by edge_values, with R flattened row by row
+    and one λ per corner, 0 when the corner is not on the table. edge_values is empty without a
+    table edge, and otherwise ObjectSegmentVariables.edge_values."""
+    return np.concatenate(
+        [pose, finger_positions.flatten(), finger_forces.flatten(), table_forces.flatten(), edge_values]
+    )
+
+
+def object_edge_values(
+    problem: SpatialManipulationProblem, variables: ObjectSegmentVariables, k: int
+) -> npt.NDArray:
+    """Returns variables.edge_values(k) with a table edge, and no entries without one."""
+    return np.zeros(0) if problem.table_edge_x is None else variables.edge_values(k)
 
 
 def nearest_rotation(R: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -234,27 +392,38 @@ def add_object_segment_variables(
 ) -> ObjectSegmentVariables:
     """Returns new variables for the box over a segment of n knot points, with F and τ.
 
-    Forces act at the first n − 1 knot points, with table forces at the corners on the state's
-    faces. If corners_on_table_at_last_knot_point is given, forces also act at the last knot point,
-    with table forces at those corners.
+    Forces act at the first n − 1 knot points, with table forces at the corners of corners_on_table
+    and at the crossing points of an overhang. If corners_on_table_at_last_knot_point is given,
+    forces also act at the last knot point, with table forces at those corners and at the crossing
+    points of an overhang.
     """
     with_forces_at_last_knot_point = corners_on_table_at_last_knot_point is not None
     num_knot_points_with_forces = n if with_forces_at_last_knot_point else n - 1
     table_forces = np.zeros((n, len(problem.corners), 3), dtype=object)
+    edge_fractions = np.zeros((n, 2), dtype=object)
+    edge_forces = np.zeros((n, 2, 3), dtype=object)
+    edge_forces_in_B = np.zeros((n, 2, 3), dtype=object)
     for k in range(num_knot_points_with_forces):
         on_table = (
             corners_on_table_at_last_knot_point
             if k == n - 1 and corners_on_table_at_last_knot_point is not None
-            else problem.corners_on_faces(state.faces)
+            else corners_on_table(problem, state)
         )
         for c in on_table:
             table_forces[k, c] = prog.NewContinuousVariables(3, f"lambda_{k}_{c}")
+        for e, _ in enumerate(overhang_crossing_edges(problem, state)):
+            edge_fractions[k, e] = prog.NewContinuousVariables(1, f"s_{k}_{e}")[0]
+            edge_forces[k, e] = prog.NewContinuousVariables(3, f"lambda_edge_{k}_{e}")
+            edge_forces_in_B[k, e] = prog.NewContinuousVariables(3, f"gamma_{k}_{e}")
     no_forces = np.zeros((n - num_knot_points_with_forces, 3))
     return ObjectSegmentVariables(
         poses=prog.NewContinuousVariables(n, 12, "pose"),
         table_forces=table_forces,
         finger_forces=np.vstack([prog.NewContinuousVariables(num_knot_points_with_forces, 3, "F"), no_forces]),
         finger_torques=np.vstack([prog.NewContinuousVariables(num_knot_points_with_forces, 3, "tau"), no_forces]),
+        edge_fractions=edge_fractions,
+        edge_forces=edge_forces,
+        edge_forces_in_B=edge_forces_in_B,
     )
 
 
@@ -286,8 +455,12 @@ def add_orientation_constraints(
     - Pivoting or on a corner, Σᵢ nᵢᵀr ≤ −1 over the state's faces, since numbers in [−1, 0]
       whose squares sum to 1 sum to at most −1.
 
+    Lifted, the state has no faces and no constraint is added.
+
     NOTE: The relaxation does not imply these constraints from RᵀR = I and the corner heights.
     """
+    if not state.faces:
+        return
     normals = [problem.face(i)[0] for i in state.faces]
     r = R[2]
     if len(state.faces) == 1:
@@ -298,13 +471,24 @@ def add_orientation_constraints(
         prog.AddLinearConstraint(sum(normal @ r for normal in normals) <= -1)
 
 
-# Distance in metres within which corners_on_table_at_pose counts a corner as on the table.
+# Distance in metres from height 0, and past the table's edge, within which a corner is on the table.
 CORNER_ON_TABLE_TOLERANCE = 1e-9
 
 
 def corners_on_table_at_pose(problem: SpatialManipulationProblem, pose: npt.NDArray[np.float64]) -> list[int]:
     """Returns the corners within CORNER_ON_TABLE_TOLERANCE of height 0 at the pose pose = (p, R),
-    where p is the box's position and R its rotation, flattened row by row."""
+    where p is the box's position and R its rotation, flattened row by row. With a table edge at
+    x_e, a corner also needs x ≤ x_e + CORNER_ON_TABLE_TOLERANCE."""
+    edge_x = np.inf if problem.table_edge_x is None else problem.table_edge_x
+    return [
+        c
+        for c in _corners_at_zero_height_at_pose(problem, pose)
+        if point_in_world(pose, problem.corners[c])[0] <= edge_x + CORNER_ON_TABLE_TOLERANCE
+    ]
+
+
+def _corners_at_zero_height_at_pose(problem: SpatialManipulationProblem, pose: npt.NDArray[np.float64]) -> list[int]:
+    """Returns the corners within CORNER_ON_TABLE_TOLERANCE of height 0 at the pose pose = (p, R)."""
     return [
         c
         for c, corner in enumerate(problem.corners)
@@ -312,20 +496,45 @@ def corners_on_table_at_pose(problem: SpatialManipulationProblem, pose: npt.NDAr
     ]
 
 
+def corners_on_table_at_last_knot_point(
+    problem: SpatialManipulationProblem, state: ObjectState, pose: npt.NDArray[np.float64]
+) -> list[int] | None:
+    """Returns the corners with a table force at the last knot point of the last segment, where the
+    box in the state has the pose pose = (p, R): those of corners_on_table_at_pose. Returns None, for
+    no forces at that knot point, when the state does not overhang and a corner within
+    CORNER_ON_TABLE_TOLERANCE of height 0 is beyond the table's edge. In that case the table also
+    supports the face where the table's edge crosses it, and only an overhanging state has forces
+    there.
+    """
+    on_table = corners_on_table_at_pose(problem, pose)
+    at_zero_height = _corners_at_zero_height_at_pose(problem, pose)
+    if state.overhang_face is None and len(on_table) < len(at_zero_height):
+        return None
+    return on_table
+
+
 def add_object_pose_constraints(
     prog: MathematicalProgram, problem: SpatialManipulationProblem, state: ObjectState, pose: npt.NDArray[np.object_]
 ) -> None:
     """Adds the state's constraints on one pose (p, R): those of add_orientation_constraints, height
-    0 for each corner on the table, and height at least 0 for every other corner."""
+    0 for each corner of corners_at_zero_height, and height at least 0 for every other corner. With
+    a table edge at x_e, also x ≤ x_e for each corner on the table and x ≥ x_e for each corner
+    beyond the edge of an overhang."""
     p, R = pose[:3], pose[3:].reshape(3, 3)
     add_orientation_constraints(prog, problem, state, R)
-    on_table = problem.corners_on_faces(state.faces)
+    at_zero_height = corners_at_zero_height(problem, state)
     for c, corner in enumerate(problem.corners):
         height = (p + R @ corner)[2]
-        if c in on_table:
+        if c in at_zero_height:
             prog.AddLinearEqualityConstraint(height == 0)
         else:
             prog.AddLinearConstraint(height >= 0)
+    if problem.table_edge_x is None:
+        return
+    for c in corners_on_table(problem, state):
+        prog.AddLinearConstraint((p + R @ problem.corners[c])[0] <= problem.table_edge_x)
+    for _, c in overhang_crossing_edges(problem, state):
+        prog.AddLinearConstraint((p + R @ problem.corners[c])[0] >= problem.table_edge_x)
 
 
 def add_object_segment_constraints(
@@ -336,8 +545,34 @@ def add_object_segment_constraints(
 ) -> None:
     """Adds the box's constraints and cost of the state, with F and τ as given in variables. The
     force balance holds at each knot point k of variables.knot_points_with_forces, with table
-    forces at the corners that variables.corners_with_table_forces(k) returns."""
-    on_table = problem.corners_on_faces(state.faces)
+    forces at the corners that variables.corners_with_table_forces(k) returns.
+
+    The table forces of a sliding state are those of its sliding at every knot point but the last.
+    At the last knot point, when forces act there, the box is at rest, so the table forces there are
+    in the friction pyramid of a sticking contact.
+
+    Overhanging, the forces at the crossing points get the constraints of the corners on the table,
+    with γ = Rᵀλ, s ∈ [0, 1] and (p + R u(s))_x = x_e, where u(s) = c_near + s (c_far − c_near) for
+    the crossing edge (c_near, c_far) and x_e is the table's edge, and the bound of
+    _add_crossing_point_constraints on γ, which every Rᵀλ meets.
+
+    Raises ValueError if the state slides and is not flat on a face, or slides in a direction not in
+    TABLE_SLIDING_DIRECTIONS and not SLIDING_WHILE_TURNING, or overhangs and slides while turning,
+    or overhangs without a table edge.
+    """
+    sliding_values = (*TABLE_SLIDING_DIRECTIONS, SLIDING_WHILE_TURNING)
+    if state.sliding != STICKING and (len(state.faces) != 1 or state.sliding not in sliding_values):
+        raise ValueError(
+            f"{state} slides in {state.sliding}. Only a state flat on one face slides, in a direction of "
+            "TABLE_SLIDING_DIRECTIONS or as SLIDING_WHILE_TURNING. Use STICKING for the other states."
+        )
+    if state.overhang_face is not None and (problem.table_edge_x is None or state.sliding == SLIDING_WHILE_TURNING):
+        raise ValueError(
+            f"{state} overhangs, which needs a table edge and sticking or sliding in a direction of "
+            "TABLE_SLIDING_DIRECTIONS. Set the problem's table_edge_x or change the state's sliding."
+        )
+    n = len(variables.poses)
+    crossing_edges = overhang_crossing_edges(problem, state)
     weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
         R = pose[3:].reshape(3, 3)
@@ -347,22 +582,51 @@ def add_object_segment_constraints(
         if k not in variables.knot_points_with_forces:
             continue
         with_table_force = variables.corners_with_table_forces(k)
-        total_table_force = sum(variables.table_forces[k, c] for c in with_table_force)
-        for row in variables.finger_forces[k] + R.T @ (total_table_force + weight):
+        # The box is at rest at the last knot point, so its contacts with the table stick there.
+        sliding = STICKING if k == n - 1 else state.sliding
+        total_table_force = sum((variables.table_forces[k, c] for c in with_table_force), np.zeros(3))
+        total_edge_force = sum((variables.edge_forces_in_B[k, e] for e, _ in enumerate(crossing_edges)), np.zeros(3))
+        for row in variables.finger_forces[k] + R.T @ (total_table_force + weight) + total_edge_force:
             prog.AddConstraint(row == 0)
         table_torque = sum(
-            cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in with_table_force
+            (cross(problem.corners[c], R.T @ variables.table_forces[k, c]) for c in with_table_force), np.zeros(3)
         )
-        for row in variables.finger_torques[k] + table_torque:
+        crossing_points = [
+            problem.corners[near] + variables.edge_fractions[k, e] * (problem.corners[far] - problem.corners[near])
+            for e, (near, far) in enumerate(crossing_edges)
+        ]
+        edge_torque = sum(
+            (cross(u, variables.edge_forces_in_B[k, e]) for e, u in enumerate(crossing_points)), np.zeros(3)
+        )
+        for row in variables.finger_torques[k] + table_torque + edge_torque:
             prog.AddConstraint(row == 0)
+        for e, u in enumerate(crossing_points):
+            _add_crossing_point_constraints(
+                prog,
+                problem,
+                sliding,
+                pose,
+                u,
+                variables.edge_fractions[k, e],
+                variables.edge_forces[k, e],
+                variables.edge_forces_in_B[k, e],
+            )
         for c in with_table_force:
-            _add_table_force_constraints(prog, problem.table_friction_coeff, variables.table_forces[k, c])
+            force = variables.table_forces[k, c]
+            if sliding == SLIDING_WHILE_TURNING:
+                change = point_in_world(variables.poses[k + 1], problem.corners[c]) - point_in_world(pose, problem.corners[c])
+                _add_friction_opposite_to_motion(prog, problem.table_friction_coeff, force, change)
+            else:
+                _add_table_force_constraints(prog, problem.table_friction_coeff, sliding, force)
 
+    corners_with_motion_constraints = (
+        [] if state.sliding == SLIDING_WHILE_TURNING else corners_at_zero_height(problem, state)
+    )
     for pose, next_pose in zip(variables.poses[:-1], variables.poses[1:]):
-        for c in on_table:
+        for c in corners_with_motion_constraints:
             corner = problem.corners[c]
-            change = point_in_world(next_pose, corner)[:2] - point_in_world(pose, corner)[:2]
-            prog.AddLinearEqualityConstraint(change, np.zeros(2))
+            change = point_in_world(next_pose, corner) - point_in_world(pose, corner)
+            _add_corner_motion_constraints(prog, state.sliding, change)
         displacement = next_pose[:3] - pose[:3]
         rotation_change = next_pose[3:] - pose[3:]
         prog.AddQuadraticCost(
@@ -377,8 +641,41 @@ def add_object_segment_constraints(
             for c in variables.corners_with_table_forces(k)
             for f in variables.table_forces[k, c]
         ]
+        + [
+            f
+            for k in variables.knot_points_with_forces
+            for e, _ in enumerate(crossing_edges)
+            for f in variables.edge_forces[k, e]
+        ]
     )
-    prog.AddQuadraticCost(problem.table_force_weight * (table_forces @ table_forces), is_convex=True)
+    if len(table_forces):
+        prog.AddQuadraticCost(problem.table_force_weight * (table_forces @ table_forces), is_convex=True)
+
+
+def _add_crossing_point_constraints(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    sliding: tuple[int, int, int],
+    pose: npt.NDArray[np.object_],
+    u: npt.NDArray[np.object_],
+    fraction: Variable,
+    force: npt.NDArray[np.object_],
+    force_in_B: npt.NDArray[np.object_],
+) -> None:
+    """Adds, for the crossing point u = u(s) in B at the pose (p, R), with s = fraction and its
+    force λ = force in W and γ = force_in_B in B, the constraints on λ of
+    _add_table_force_constraints, γ = Rᵀλ with each component of γ at most
+    √3 TABLE_FORCE_COMPONENT_BOUND in absolute value, s ∈ [0, 1] and (p + R u)_x = x_e, where x_e is
+    the table's edge."""
+    assert problem.table_edge_x is not None
+    R = pose[3:].reshape(3, 3)
+    _add_table_force_constraints(prog, problem.table_friction_coeff, sliding, force)
+    bound = np.sqrt(3) * TABLE_FORCE_COMPONENT_BOUND
+    prog.AddBoundingBoxConstraint(-bound, bound, force_in_B)
+    for row in force_in_B - R.T @ force:
+        prog.AddConstraint(row == 0)
+    prog.AddBoundingBoxConstraint(0.0, 1.0, fraction)
+    prog.AddConstraint(point_in_world(pose, u)[0] == problem.table_edge_x)
 
 
 def solve_state_sequence_restriction(
@@ -415,7 +712,9 @@ def solve_state_sequence_restriction(
     ) -> list[Variable]:
         knot_entries = np.concatenate(
             [
-                knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k]),
+                knot_point_values(
+                    obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], object_edge_values(problem, obj, k)
+                ),
                 obj.finger_forces[k],
                 obj.finger_torques[k],
             ]
@@ -521,8 +820,9 @@ def _build_state_sequence_program(
 ]:
     """Returns the nonconvex program of a state sequence, its segments, and its knot point entries
     ordered as knot_point_values, one per segment and knot point. In the last segment, forces act
-    at every knot point. At its last knot point, table forces act at the corners that
-    corners_on_table_at_pose gives for target_pose.
+    at the first n − 1 knot points, and also at the last unless corners_on_table_at_last_knot_point
+    returns None for the segment's state and target_pose. Table forces act there at the corners it
+    returns.
 
     Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
     as SpatialManipulationProblem.allows_contact_faces says.
@@ -543,7 +843,9 @@ def _build_state_sequence_program(
             fingers,
             n,
             corners_on_table_at_last_knot_point=(
-                corners_on_table_at_pose(problem, target_pose) if s == len(object_states) - 1 else None
+                corners_on_table_at_last_knot_point(problem, object_state, target_pose)
+                if s == len(object_states) - 1
+                else None
             ),
         )
         for s, (object_state, fingers) in enumerate(zip(object_states, finger_states))
@@ -557,7 +859,7 @@ def _build_state_sequence_program(
         prog.AddLinearEqualityConstraint(x[0], initial_x)
     prog.AddLinearEqualityConstraint(segments[-1][0].poses[-1], target_pose)
     entries = [
-        knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k])
+        knot_point_values(obj.poses[k], xs[:, k], fs[:, k], obj.table_forces[k], object_edge_values(problem, obj, k))
         for obj, xs, fs in segments
         for k in range(n)
     ]
@@ -581,7 +883,7 @@ def _add_segment(
     fs = np.zeros((problem.num_fingers, n, 3), dtype=object)
     torque = np.zeros((n, 3), dtype=object)
     for j, state in enumerate(finger_states):
-        if state.beyond_table_edge:
+        if state.beyond_table_edge and problem.table_edge_x is None:
             raise ValueError("The table has no edge, so no finger state can be beyond it.")
         normal, _, _ = problem.face(state.face_idx)
         if state.is_contact:
@@ -601,8 +903,7 @@ def _add_segment(
             if problem.distance_to_object is not None:
                 add_distance_to_object_cost(prog, problem, xs[j], state.face_idx)
         for k in range(n):
-            finger_height = point_in_world(obj.poses[k], xs[j, k])[2]
-            prog.AddConstraint(finger_height >= problem.finger_radius)
+            add_finger_table_constraint(prog, problem, obj.poses[k], xs[j, k], state.beyond_table_edge)
         for k in range(n - 1):
             step = xs[j, k + 1] - xs[j, k]
             prog.AddQuadraticCost(
@@ -619,6 +920,29 @@ def _add_segment(
             prog.AddConstraint(row == 0)
     add_object_segment_constraints(prog, problem, object_state, obj)
     return obj, xs, fs
+
+
+# TODO: share this function with vertical_plane_manipulation, which has the same one for its
+# problem type.
+def add_finger_table_constraint(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    pose: npt.NDArray,
+    x: npt.NDArray,
+    beyond_table_edge: bool,
+) -> None:
+    """Adds w_z ≥ r, or w_x ≥ x_e + r when beyond_table_edge, for the finger with center x in B and
+    radius r, at w = p + R x in W, where pose = (p, R) and x_e is the table's edge.
+
+    NOTE: A finger with 0 < w_z < r and x_e < w_x < x_e + r is clear of the table when its distance
+    to the edge line is at least r, but neither constraint allows it.
+    """
+    w = point_in_world(pose, x)
+    if beyond_table_edge:
+        assert problem.table_edge_x is not None
+        prog.AddConstraint(w[0] >= problem.table_edge_x + problem.finger_radius)
+    else:
+        prog.AddConstraint(w[2] >= problem.finger_radius)
 
 
 def contact_faces(finger_states: tuple[FingerState, ...]) -> tuple[int | None, ...]:
@@ -691,14 +1015,59 @@ def add_distance_to_object_cost(
         )
 
 
-def _add_table_force_constraints(prog: MathematicalProgram, mu: float, force: npt.NDArray[np.object_]) -> None:
-    """Adds λ_z ≥ 0 and |λ_x|, |λ_y| ≤ μ_T λ_z, with μ_T = mu, and bounds each component."""
+def _add_table_force_constraints(
+    prog: MathematicalProgram, mu: float, sliding: tuple[int, int, int], force: npt.NDArray[np.object_]
+) -> None:
+    """Adds λ_z ≥ 0 and, for a = x, y,
+
+        |λ_a| ≤ μ_T λ_z         when sticking, sliding = (0, 0, 0)
+        λ_a = −μ_T λ_z d_a      when sliding in the direction d = sliding
+
+    with μ_T = mu, and bounds each component of λ by TABLE_FORCE_COMPONENT_BOUND in absolute value.
+    """
     normal = force[2]
     prog.AddLinearConstraint(normal >= 0)
     prog.AddBoundingBoxConstraint(-TABLE_FORCE_COMPONENT_BOUND, TABLE_FORCE_COMPONENT_BOUND, force)
-    for tangential in force[:2]:
-        prog.AddLinearConstraint(tangential <= mu * normal)
-        prog.AddLinearConstraint(-mu * normal <= tangential)
+    for a, tangential in enumerate(force[:2]):
+        if sliding == STICKING:
+            prog.AddLinearConstraint(tangential <= mu * normal)
+            prog.AddLinearConstraint(-mu * normal <= tangential)
+        else:
+            prog.AddLinearEqualityConstraint(tangential + mu * sliding[a] * normal == 0)
+
+
+def _add_friction_opposite_to_motion(
+    prog: MathematicalProgram, mu: float, force: npt.NDArray[np.object_], change: npt.NDArray[np.object_]
+) -> None:
+    """Adds, for the force λ in W at a corner on the table and the change v of the corner's position
+    in W to the next knot point,
+
+        λ_z ≥ 0,   λ_x² + λ_y² = μ_T² λ_z²,   λ_x v_y − λ_y v_x = 0,   λ_x v_x + λ_y v_y ≤ 0
+
+    with μ_T = mu, and bounds each component of λ by TABLE_FORCE_COMPONENT_BOUND in absolute value.
+    With v_xy = (v_x, v_y) ≠ 0 they hold exactly when (λ_x, λ_y) = −μ_T λ_z v_xy / ‖v_xy‖.
+    """
+    prog.AddLinearConstraint(force[2] >= 0)
+    prog.AddBoundingBoxConstraint(-TABLE_FORCE_COMPONENT_BOUND, TABLE_FORCE_COMPONENT_BOUND, force)
+    prog.AddConstraint(force[0] ** 2 + force[1] ** 2 - mu**2 * force[2] ** 2 == 0)
+    prog.AddConstraint(force[0] * change[1] - force[1] * change[0] == 0)
+    prog.AddConstraint(force[0] * change[0] + force[1] * change[1] <= 0)
+
+
+def _add_corner_motion_constraints(
+    prog: MathematicalProgram, sliding: tuple[int, int, int], change: npt.NDArray[np.object_]
+) -> None:
+    """Adds the constraints on the change Δ in W of the position of a corner on the table between
+    two consecutive knot points. For a = x, y,
+
+        Δ_a = 0          when sliding[a] = 0, so for both a when sticking
+        d_a Δ_a ≥ 0      when sliding in the direction d = sliding and d_a ≠ 0
+    """
+    for a in range(2):
+        if sliding[a] == 0:
+            prog.AddLinearEqualityConstraint(change[a] == 0)
+        else:
+            prog.AddLinearConstraint(sliding[a] * change[a] >= 0)
 
 
 def point_in_world(pose: npt.NDArray, point: npt.NDArray) -> npt.NDArray[np.object_]:

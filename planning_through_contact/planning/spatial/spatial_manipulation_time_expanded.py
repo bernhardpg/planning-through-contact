@@ -3,7 +3,9 @@ pair of states.
 
 The box and each finger have their own time-expanded graph over the same segments. A graph has a
 vertex per segment and state, and a flow and a copy of the vertex sets per edge. The box's states
-are flat on a face, pivoting on an edge, or resting on a corner, with the contacts sticking. A
+are flat on a face, pivoting on an edge, or resting on a corner, with the contacts sticking.
+Optionally, the box flat on a face also slides along ±x or ±y, or slides while it turns about z.
+With a table edge, the box can also be flat on a face and overhang the edge, or be lifted. A
 finger's states are in contact with face i, or free beyond face i. A vertex set of either graph is
 only the bounding box of its variables.
 
@@ -30,7 +32,8 @@ copies.
 The graphs also leave out pairs and add constraints, and each holds in every plan the graphs allow:
 
 - A pair is left out when the box is flat on face i and the finger is on or beyond face i, where
-  the table is, or when MOSEK reports its set infeasible. A vertex with no pair is left out of the
+  the table is, unless the box overhangs and the finger is beyond the table's edge. A pair is also
+  left out when MOSEK reports its set infeasible. A vertex with no pair is left out of the
   graphs, since its flow can then only be 0.
 - When the linear equalities of every pair program of a segment fix the box's pose, or the finger's
   position, at the last knot point to one value, every pair program of the next segment fixes it at
@@ -51,6 +54,7 @@ import itertools
 import logging
 import time
 from concurrent.futures import Executor, ProcessPoolExecutor
+from functools import partial
 from typing import Any, Callable, NamedTuple
 
 import numpy as np
@@ -96,21 +100,25 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     RoundingSolution,
 )
 from planning_through_contact.planning.spatial.spatial_manipulation import (
+    SLIDING_WHILE_TURNING,
+    STICKING,
+    TABLE_SLIDING_DIRECTIONS,
     ObjectSegmentVariables,
     ObjectState,
     SpatialManipulationProblem,
     add_contact_force_constraints,
     add_contact_position_constraints,
     add_distance_to_object_cost,
+    add_finger_table_constraint,
     add_free_constraints,
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
     contact_faces,
-    corners_on_table_at_pose,
+    corners_on_table_at_last_knot_point,
     cross,
     knot_point_values,
-    point_in_world,
+    object_edge_values,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
 )
@@ -193,18 +201,52 @@ class _PairPrograms(NamedTuple):
     last_finger_position: npt.NDArray[np.float64] | None
 
 
-def all_object_states(include_corner_states: bool) -> list[ObjectState]:
-    """Returns flat on every face, pivoting on the edge of every two adjacent faces, and, if
-    include_corner_states, resting on the corner of every three pairwise adjacent faces.
+def all_object_states(problem: SpatialManipulationProblem, include_corner_states: bool) -> list[ObjectState]:
+    """Returns these states:
+
+    - sticking flat on every face, pivoting on the edge of every two adjacent faces, and, if
+      include_corner_states, resting on the corner of every three pairwise adjacent faces
+    - if problem.allow_table_sliding, flat on every face and sliding in every direction of
+      TABLE_SLIDING_DIRECTIONS
+    - if problem.allow_table_sliding_while_turning, flat on every face and sliding while turning
+      about z
+    - with a table edge, flat on every face i and overhanging with every adjacent face j, sticking
+      and, if problem.allow_table_sliding, sliding along ±x, and lifted
+
+    If problem.faces_in_object_states is given, only the states whose faces and overhang face are
+    all in problem.faces_in_object_states are returned.
+
+    NOTE: An overhang that slides along ±y is left out.
 
     Two faces are adjacent when their normals are on different axes, as face i's normal is on axis
     ⌊i/2⌋.
     """
     states = [ObjectState((i,)) for i in range(NUM_FACES)]
+    if problem.allow_table_sliding:
+        states += [ObjectState((i,), d) for i in range(NUM_FACES) for d in TABLE_SLIDING_DIRECTIONS]
+    if problem.allow_table_sliding_while_turning:
+        states += [ObjectState((i,), SLIDING_WHILE_TURNING) for i in range(NUM_FACES)]
+    if problem.table_edge_x is not None:
+        sliding = (STICKING, (1, 0, 0), (-1, 0, 0)) if problem.allow_table_sliding else (STICKING,)
+        states += [
+            ObjectState((i,), d, j)
+            for i in range(NUM_FACES)
+            for j in range(NUM_FACES)
+            if _on_distinct_axes((i, j))
+            for d in sliding
+        ]
+        states.append(ObjectState(()))
     states += [ObjectState(faces) for faces in itertools.combinations(range(NUM_FACES), 2) if _on_distinct_axes(faces)]
     if include_corner_states:
         states += [
             ObjectState(faces) for faces in itertools.combinations(range(NUM_FACES), 3) if _on_distinct_axes(faces)
+        ]
+    if problem.faces_in_object_states is not None:
+        allowed = set(problem.faces_in_object_states)
+        states = [
+            state
+            for state in states
+            if set(state.faces) <= allowed and (state.overhang_face is None or state.overhang_face in allowed)
         ]
     return states
 
@@ -218,25 +260,86 @@ def object_next_states(state: ObjectState, states: list[ObjectState]) -> list[Ob
     resting on a corner of face i. Pivoting on the edge of faces i and j goes to itself, to flat on
     face i or j, and to resting on a corner of the edge. Resting on a corner goes to itself and to
     every state of its faces.
+
+    The states that slide or overhang, and lifted, have these next states:
+
+    - Sticking flat on face i also goes to flat on face i sliding in every direction, to the
+      sticking overhangs on face i, and, with a table edge, to lifted.
+    - Sliding flat on face i goes to itself, to sticking flat on face i, and to the overhangs on
+      face i with the same sliding.
+    - An overhang on face i with overhang face j goes to itself, to flat on face i with its sliding,
+      and to the other overhangs on face i with overhang face j when one of the two sticks. A sticking
+      overhang also goes to lifted.
+    - Lifted goes to itself and to every sticking flat state, overhanging or not.
+
+    NOTE: Real plans that pivot from an overhang or a sliding state, go from one sliding state to
+    another with no sticking segment between them, or lift the box from or set it down on an edge, a
+    corner or a sliding state, have no path in the box's graph.
     """
+    if not state.faces:
+        return [s for s in states if not s.faces or (len(s.faces) == 1 and s.sliding == STICKING)]
+    if state.overhang_face is not None:
+        return [
+            s
+            for s in states
+            if s.faces == state.faces
+            and (
+                (s.overhang_face == state.overhang_face and (s == state or state.sliding == STICKING or s.sliding == STICKING))
+                or (s.overhang_face is None and s.sliding == state.sliding)
+            )
+        ] + ([s for s in states if not s.faces] if state.sliding == STICKING else [])
     faces = set(state.faces)
-    return [s for s in states if set(s.faces) <= faces or faces <= set(s.faces)]
+    flat_overhangs = [
+        s for s in states if s.overhang_face is not None and s.faces == state.faces and s.sliding == state.sliding
+    ]
+    lifted = [s for s in states if not s.faces] if len(state.faces) == 1 and state.sliding == STICKING else []
+    non_overhangs = [s for s in states if s.overhang_face is None and s.faces]
+    if state.sliding != STICKING:
+        return [s for s in non_overhangs if s == state or (s.faces == state.faces and s.sliding == STICKING)] + flat_overhangs
+    return (
+        [
+            s
+            for s in non_overhangs
+            if (set(s.faces) <= faces or faces <= set(s.faces)) and (s.sliding == STICKING or s.faces == state.faces)
+        ]
+        + flat_overhangs
+        + lifted
+    )
 
 
-def finger_states() -> list[FingerState]:
-    """Returns in contact with and free beyond every face."""
-    return [FingerState(i, is_contact) for i in range(NUM_FACES) for is_contact in (False, True)]
+def finger_states(problem: SpatialManipulationProblem) -> list[FingerState]:
+    """Returns in contact with and free beyond every face, and, with a table edge, each of these
+    beyond the table's edge too. If problem.finger_contact_faces is given, the states in contact are
+    only those with a face in problem.finger_contact_faces."""
+    states = [FingerState(i, is_contact) for i in range(NUM_FACES) for is_contact in (False, True)]
+    if problem.table_edge_x is not None:
+        states += [state._replace(beyond_table_edge=True) for state in states]
+    return [state for state in states if _finger_contact_allowed(problem, state)]
 
 
-def finger_next_states(state: FingerState) -> list[FingerState]:
-    """Returns the state itself, the other state on the same face, and, when free, free beyond
-    each adjacent face."""
+def _finger_contact_allowed(problem: SpatialManipulationProblem, state: FingerState) -> bool:
+    """Returns whether the state is free, or touches a face of the problem's finger_contact_faces."""
+    return not state.is_contact or problem.finger_contact_faces is None or state.face_idx in problem.finger_contact_faces
+
+
+def finger_next_states(problem: SpatialManipulationProblem, state: FingerState) -> list[FingerState]:
+    """Returns these states, without those in contact with a face outside
+    problem.finger_contact_faces:
+
+    - the state itself and the other state on the same face
+    - when free, free beyond each adjacent face, with the state's beyond_table_edge
+    - with a table edge, the state with beyond_table_edge flipped
+    """
     next_states = [state, state._replace(is_contact=not state.is_contact)]
     if not state.is_contact:
         next_states += [
-            FingerState(i, False) for i in range(NUM_FACES) if _on_distinct_axes((state.face_idx, i))
+            FingerState(i, False, state.beyond_table_edge)
+            for i in range(NUM_FACES)
+            if _on_distinct_axes((state.face_idx, i))
         ]
-    return next_states
+    if problem.table_edge_x is not None:
+        next_states.append(state._replace(beyond_table_edge=not state.beyond_table_edge))
+    return [next_state for next_state in next_states if _finger_contact_allowed(problem, next_state)]
 
 
 def plan(
@@ -356,7 +459,7 @@ def plan(
             is_largest,
             arguments[1],
             arguments[2],
-            _relaxed_knot_points(result, object_path, finger_paths, n),
+            _relaxed_knot_points(problem, result, object_path, finger_paths, n),
             restriction,
             rounded,
         )
@@ -689,13 +792,14 @@ def _object_graph_relaxation(
     _object_set_programs_by_segment: the box's program with (F, τ) in the set of
     _wrench_sets_by_segment at every knot point, coupled to the edges as _add_object_sets states.
     If object_state_sequence is given, the graph has only the vertex of that state in each segment.
+
     Raises NoPathThroughGraphsError if no path from an initial state to a final state of the
     box's graph has, in every segment, a state whose set MOSEK does not report infeasible.
 
     Argument for the bound. Take a plan of plan. Its box states form a path of the box's graph. In
     each segment s, each finger j is free or touches a face of a contact state of its graph's
-    segment s, and no finger touches the face that the box is flat on, so (F, τ) is in the set of
-    _wrench_sets_by_segment for the box's state, and the plan's box point is feasible for the set
+    segment s. No finger touches face i while the box is flat on face i and does not overhang, so
+    (F, τ) is in the set of _wrench_sets_by_segment for the box's state, and the plan's box point is feasible for the set
     of its edge. The lift of the plan, with weight 1 on these sets and 0 on the others, is then
     feasible for the relaxation. Its cost is the box's cost of the plan plus Σₖ (w / J) ‖Fₖ‖²,
     where w is the force weight and J the number of fingers, and Σⱼ w ‖fⱼₖ‖² ≥ (w / J) ‖Σⱼ fⱼₖ‖²
@@ -704,7 +808,7 @@ def _object_graph_relaxation(
     """
     graph_start = time.time()
     prog = MathematicalProgram()
-    object_states = all_object_states(include_corner_states)
+    object_states = all_object_states(problem, include_corner_states)
     object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
     object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
 
@@ -794,15 +898,16 @@ def _wrench_sets_by_segment(
     set is the sum over the fingers of the convex hull of 0 and the points of _finger_wrench_points
     over those faces without face i. It holds every summed wrench of the fingers, since the wrenches
     of one finger on those faces lie in that hull, as _finger_wrench_points argues. A plan has no
-    finger on the face the box is flat on, since plan has no pair of these states.
+    finger on face i while the box is flat on face i and does not overhang, since plan has no pair
+    of these states.
     """
-    states_of_finger = finger_states()
+    states_of_finger = finger_states(problem)
 
     def contact_faces_by_segment(position: npt.NDArray[np.float64]) -> list[set[int]]:
         vertices = vertices_on_paths(
             states_of_finger,
             num_segments,
-            finger_next_states,
+            partial(finger_next_states, problem),
             _free_states_holding_position(problem, states_of_finger, n, position),
             states_of_finger,
             lambda segment, state: True,
@@ -902,7 +1007,8 @@ def _object_set_programs_by_segment(
     is returned, then oₛ, a next state of oₛ₋₁, is a candidate state. By induction over s, oₛ is a
     candidate state in every segment.
 
-    The wrench set of a program is that of the segment for the face o′ is flat on, or for no face.
+    The wrench set of a program is the segment's set for face i when o′ is flat on face i and does
+    not overhang, and the set for no face otherwise.
 
     - In the first segment, initial_pose fixes the pose at the first knot point.
     - In the last segment, target_pose fixes the pose at the last knot point.
@@ -935,7 +1041,8 @@ def _object_set_programs_by_segment(
         programs = {}
         nonconvex = []
         for previous_state, state in keys:
-            wrench_set = wrench_sets_by_segment[segment][state.faces if len(state.faces) == 1 else ()]
+            is_flat_on_table = len(state.faces) == 1 and state.overhang_face is None
+            wrench_set = wrench_sets_by_segment[segment][state.faces if is_flat_on_table else ()]
             values_key = tuple(None if v is None else tuple(np.round(v, 9)) for v in (first_pose, last_pose))
             wrench_key = tuple(tuple(np.round(points, 9).ravel()) for points in wrench_set)
             key = (previous_state, state, wrench_key) + values_key
@@ -983,10 +1090,13 @@ def _object_set_nonconvex_program(
 
     and its variables. If given, first_pose fixes the pose at the first knot point and last_pose at
     the last, and the pose at the first knot point also meets the constraints of
-    add_object_pose_constraints for previous_state. At the last knot point, table forces act at
-    the corners that corners_on_table_at_pose gives for last_pose.
+    add_object_pose_constraints for previous_state. Forces act at the last knot point when
+    _corners_on_table_at_last_knot_point does not return None, with table forces at the corners it
+    returns.
     """
-    prog, obj = _object_segment_program(problem, state, n, _corners_on_table_at_last_knot_point(problem, last_pose))
+    prog, obj = _object_segment_program(
+        problem, state, n, _corners_on_table_at_last_knot_point(problem, state, last_pose)
+    )
     for k in obj.knot_points_with_forces:
         wrench = np.concatenate([obj.finger_forces[k], obj.finger_torques[k]])
         combination = np.zeros(6, dtype=object)
@@ -1077,10 +1187,10 @@ def _add_graphs(
     finger's pairs per segment and the contact face sets per segment. If object_state_sequence is
     given, the box's graph has only the vertex of that state in each segment. program_cache holds
     the programs, as plan states."""
-    object_states = all_object_states(include_corner_states)
+    object_states = all_object_states(problem, include_corner_states)
     object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
     object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
-    states_of_finger = finger_states()
+    states_of_finger = finger_states(problem)
     finger_initial_states = [
         _free_states_holding_position(problem, states_of_finger, n, initial_finger_positions[j])
         for j in range(problem.num_fingers)
@@ -1101,7 +1211,7 @@ def _add_graphs(
         return vertices_on_paths(
             states_of_finger,
             num_segments,
-            finger_next_states,
+            partial(finger_next_states, problem),
             finger_initial_states[j],
             states_of_finger,
             is_vertex,
@@ -1160,7 +1270,7 @@ def _add_graphs(
             states_of_finger,
             num_segments,
             {state: _finger_segment_bounds_program(problem, state, n) for state in states_of_finger},
-            finger_next_states,
+            partial(finger_next_states, problem),
             finger_initial_states[j],
             states_of_finger,
             lambda segment, state, j=j: state in finger_vertices[j][segment],
@@ -1321,10 +1431,11 @@ def _object_segment_program(
 # TODO: share this function with vertical_plane_manipulation_time_expanded, which has the same one
 # for its problem type.
 def _corners_on_table_at_last_knot_point(
-    problem: SpatialManipulationProblem, last_pose: npt.NDArray[np.float64] | None
+    problem: SpatialManipulationProblem, state: ObjectState, last_pose: npt.NDArray[np.float64] | None
 ) -> list[int] | None:
-    """Returns corners_on_table_at_pose at last_pose, or None if last_pose is not given."""
-    return None if last_pose is None else corners_on_table_at_pose(problem, last_pose)
+    """Returns corners_on_table_at_last_knot_point for the state at last_pose, or None if last_pose
+    is not given."""
+    return None if last_pose is None else corners_on_table_at_last_knot_point(problem, state, last_pose)
 
 
 def _add_finger_force_and_torque_bounds(
@@ -1521,10 +1632,11 @@ def _pair_programs(
     together in a segment, as _pair_program builds it, and the values that the linear equalities of
     every pair's nonconvex program fix at the last knot point.
 
-    A pair cannot occur when the box is flat on face i and the finger is on or beyond face i, where
-    the table is, or when MOSEK reports the pair's relaxed set infeasible. cache holds, per pair and
-    every argument the pair's program depends on, its nonconvex program, variables and relaxed
-    program, or None when the relaxed set is infeasible. A pair found in cache is not built again.
+    A pair is left out when the box is flat on face i and the finger is on or beyond face i, where
+    the table is, unless the box overhangs and the finger is beyond the table's edge. A pair is also
+    left out when MOSEK reports its relaxed set infeasible. cache holds, per pair and every argument
+    the pair's program depends on, its nonconvex program, variables and relaxed program, or None
+    when the relaxed set is infeasible. A pair found in cache is not built again.
     """
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
@@ -1536,7 +1648,7 @@ def _pair_programs(
     kept = []
     for o in object_states:
         for f in states_of_finger:
-            if len(o.faces) == 1 and f.face_idx == o.faces[0]:
+            if len(o.faces) == 1 and f.face_idx == o.faces[0] and not (o.overhang_face is not None and f.beyond_table_edge):
                 continue
             key = (o, f, n, with_object_cost, with_contact_force_cost, fingers_free) + values_key
             if key not in cache:
@@ -1583,8 +1695,8 @@ def _pair_nonconvex_program(
     variables.
 
     The joint program holds the box's constraints with the orientation constraints of its state,
-    the finger's constraints, and the finger-table constraint (p + R x)_z ≥ r at every knot point,
-    where p and R are the box's pose, x the finger's position and r its radius. Let f and τ_f be
+    the finger's constraints, and the finger-table constraint of add_finger_table_constraint at every
+    knot point. Let f and τ_f be
     the finger's force and torque.
 
     - With one finger, F = f and τ = τ_f.
@@ -1594,17 +1706,18 @@ def _pair_nonconvex_program(
       knot point, and last_pose fixes the box's pose at the last knot point.
     - If given, the box's pose at the first knot point also meets the constraints of
       add_object_pose_constraints for previous_object_state.
-    - Forces act at the first n − 1 knot points, and also at the last when last_pose is given,
-      with table forces at the corners that corners_on_table_at_pose gives for last_pose.
+    - Forces act at the first n − 1 knot points, and also at the last when
+      _corners_on_table_at_last_knot_point does not return None, with table forces at the corners
+      it returns.
 
     Its costs are the box's if with_object_cost, and the finger's, except the force cost of a
     finger in contact when not with_contact_force_cost. A free finger also has the cost of
     add_distance_to_object_cost if problem.distance_to_object is not None.
     """
-    with_forces_at_last_knot_point = last_pose is not None
     prog, obj = _object_segment_program(
-        problem, object_state, n, _corners_on_table_at_last_knot_point(problem, last_pose)
+        problem, object_state, n, _corners_on_table_at_last_knot_point(problem, object_state, last_pose)
     )
+    with_forces_at_last_knot_point = n - 1 in obj.knot_points_with_forces
     if not with_object_cost:
         for cost in prog.GetAllCosts():
             prog.RemoveCost(cost)
@@ -1616,7 +1729,7 @@ def _pair_nonconvex_program(
     if not finger_state.is_contact and problem.distance_to_object is not None:
         add_distance_to_object_cost(prog, problem, finger.xs, finger_state.face_idx)
     for pose, x in zip(obj.poses, finger.xs):
-        prog.AddConstraint(point_in_world(pose, x)[2] >= problem.finger_radius)
+        add_finger_table_constraint(prog, problem, pose, x, finger_state.beyond_table_edge)
     if problem.num_fingers == 1:
         for k in obj.knot_points_with_forces:
             prog.AddLinearEqualityConstraint(obj.finger_forces[k] - finger.fs[k], np.zeros(3))
@@ -1896,8 +2009,8 @@ def _contact_face_program(
     each knot point with forces, F = Σⱼ fⱼ and τ = Σⱼ τⱼ in B, with f = 0 and τ = 0 for a free
     finger. It does not hold the finger-table constraints. If given, first_pose fixes the box's pose
     at the first knot point and last_pose at the last. Forces act at the first n − 1 knot points,
-    and also at the last when last_pose is given, with table forces at the corners that
-    corners_on_table_at_pose gives for last_pose. The relaxation has one moment matrix per pair of
+    and also at the last when _corners_on_table_at_last_knot_point does not return None, with table
+    forces at the corners it returns. The relaxation has one moment matrix per pair of
     consecutive knot points, over the box's entries and those of every finger in contact.
     Its costs are the box's and the force costs of the fingers in contact.
 
@@ -1906,10 +2019,10 @@ def _contact_face_program(
     plan include these and F, τ are the fingers' summed forces and torques. So the plan's point is
     in the relaxation.
     """
-    with_forces_at_last_knot_point = last_pose is not None
     prog, obj = _object_segment_program(
-        problem, object_state, n, _corners_on_table_at_last_knot_point(problem, last_pose)
+        problem, object_state, n, _corners_on_table_at_last_knot_point(problem, object_state, last_pose)
     )
+    with_forces_at_last_knot_point = n - 1 in obj.knot_points_with_forces
     fingers = [
         add_finger_segment_constraints(prog, problem, FingerState(face, True), n, with_forces_at_last_knot_point)
         for face in contact_faces
@@ -2005,6 +2118,7 @@ def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> 
             *variables.table_forces[i].flatten(),
             *variables.finger_forces[i],
             *variables.finger_torques[i],
+            *variables.edge_values(i),
         ]
     ]
 
@@ -2026,6 +2140,7 @@ def _finger_entries(variables: FingerSegmentVariables, k: int | None = None) -> 
 
 
 def _relaxed_knot_points(
+    problem: SpatialManipulationProblem,
     result: MathematicalProgramResult,
     object_path: list[VertexCopy],
     finger_paths: list[list[VertexCopy]],
@@ -2051,6 +2166,7 @@ def _relaxed_knot_points(
                     np.array([values(c, c.variables.xs[k]) for c in finger_copies]),
                     np.array([values(c, c.variables.fs[k]) for c in finger_copies]),
                     values(object_copy, obj.table_forces[k]),
+                    values(object_copy, object_edge_values(problem, obj, k)),
                 )
             )
     return knot_points

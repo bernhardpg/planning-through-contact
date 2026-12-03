@@ -499,4 +499,163 @@ contact point is fixed within a segment, or the finger-table constraint. Stoppin
 rounded plan leaves a large gap with one finger. Searching longer after the first plan is an
 option of the script that we have not run in 3D.
 
+\section{Sliding, a table edge and lifting}
+\label{sec:capabilities}
+
+This section adds these box states to the planner of Section~\ref{sec:object_first}: flat
+on a face and sliding in translation, flat on a face and sliding while turning about $z$, and,
+with a table that ends at a straight edge, flat on a face and overhanging the edge, and lifted.
+Each is an option of \texttt{SpatialManipulationProblem} that is off by default. With every option
+off, the states are those of the earlier sections. The programs hold the force balance at the
+last knot point of paragraph \emph{Force balance at the last knot point} below. On
+\texttt{pivot\_by\_45\_degrees\_onto\_edge} with two fingers and every option off, the planner
+gives $L = 10.757$ and $U = 11.147$, the values of Section~\ref{sec:object_first}.
+
+\paragraph{Sliding in translation.} Flat on a face, the corners on the table may slide in a
+direction $d \in \{\pm e_x, \pm e_y\}$ of W. Between consecutive knot points every corner $c$ on the
+table then moves by a nonnegative multiple of $d$,
+\begin{equation}
+  d^T (c_{k+1} - c_k) \ge 0, \qquad e^T (c_{k+1} - c_k) = 0, \label{eq:slide_motion}
+\end{equation}
+where $e$ is the horizontal unit vector orthogonal to $d$, and the corner's force $\lambda$ in W is on
+the boundary of the friction cone, opposite to $d$,
+\begin{equation}
+  \lambda_z \ge 0, \qquad (\lambda_x, \lambda_y) = -\mu_T \lambda_z (d_x, d_y). \label{eq:slide_force}
+\end{equation}
+Flat on a face, $R = R_z(\theta) R_0$ for a fixed $R_0$, and $e^T(c_{k+1} - c_k) = 0$ at the four
+corners fixes $\theta$, so the box translates without turning. For a box that translates along $d$
+every corner moves along $d$, and Coulomb friction is exactly \eqref{eq:slide_force}, so every such
+motion meets \eqref{eq:slide_motion} and \eqref{eq:slide_force}. Both are linear. A sliding state
+follows only itself, sticking flat on the same face and, with a table edge, an overhang on that
+face with the same sliding. Sticking flat on a face also goes to its sliding states.
+
+\paragraph{Sliding while turning.} When the box turns about $z$ while it slides, each corner moves
+in its own direction. We model the table's contact as point contacts at the four corners on the
+table, each with Coulomb friction opposite to its own motion $v = (c_{k+1} - c_k)_{xy}$:
+\begin{equation}
+  \lambda_x^2 + \lambda_y^2 = \mu_T^2 \lambda_z^2, \qquad
+  \lambda_x v_y - \lambda_y v_x = 0, \qquad
+  \lambda_x v_x + \lambda_y v_y \le 0. \label{eq:turn_force}
+\end{equation}
+With $v \neq 0$ these hold exactly when $(\lambda_x, \lambda_y) = -\mu_T \lambda_z v / \|v\|$. They
+are quadratic in $\lambda$ and bilinear in $\lambda$ and the poses at knot points $k$ and $k + 1$,
+which share a moment matrix. Point contacts at the corners approximate Coulomb friction over the
+pressure distribution of the face, and are exact for a box supported at its corners. The friction opposes the corner's
+displacement to the next knot point, not its velocity at knot point $k$. While the box turns, the
+two differ in direction by about half the angle it turns between the knot points, so a motion
+with Coulomb friction against the velocity at each knot point does not meet \eqref{eq:turn_force}.
+A corner at rest, $v = 0$, would by
+Coulomb friction allow $\|(\lambda_x, \lambda_y)\| < \mu_T \lambda_z$, which \eqref{eq:turn_force}
+excludes. A corner at rest gets a friction force on the boundary of the cone, in any direction.
+Plans in which a corner at rest carries friction strictly inside the cone are therefore not in
+these states.
+
+\paragraph{Table edge.} The table may end at $x = x_e$ and cover $x \le x_e$. A corner on the table
+then has $x \le x_e$. Flat on face $i$, the box may overhang the edge with an adjacent face $j$. Then the
+four corners of face $i$ are at height 0, the two corners on face $j$ are beyond the edge,
+$x \ge x_e$, and the other two are on the table and carry forces. The table touches the face where
+$x \le x_e$. That region is a quadrilateral with the two corners on the table and the two points
+where the line $x = x_e$ crosses the face's edges from a corner on the table $c_\mathrm{near}$ to a corner
+beyond the edge, $c_\mathrm{far}$. A crossing point is
+\begin{equation}
+  u(s) = c_\mathrm{near} + s (c_\mathrm{far} - c_\mathrm{near}), \quad s \in [0, 1], \qquad (p + R\, u(s))_x = x_e, \label{eq:crossing}
+\end{equation}
+bilinear in $R$ and $s$. Any pressure over the quadrilateral has the wrench of forces at its four
+corners, since a force $f$ at a convex combination $y = \sum_m w_m y_m$ of the corners has the
+wrench of the forces $w_m f$ at them, each in the same friction cone. Each crossing point gets a
+force $\lambda$ in W with the constraints of a corner, sticking or sliding, and the same force
+$\gamma = R^T \lambda$ in B, with its own variables. Then $\gamma$ enters the force balance
+\eqref{eq:force} linearly, and its torque $u(s) \times \gamma$ in \eqref{eq:torque} is bilinear in
+$s$ and $\gamma$. Overhanging states stick or slide along $\pm e_x$.
+
+Lifted, the box has no table contact and no orientation constraint, and every corner stays at or
+above height 0. A finger may be beyond the edge: its center $w = p + R x$ then has
+$w_x \ge x_e + r$ in place of $w_z \ge r$, so it can be below the table top and touch the overhanging
+part of the bottom face. The fingers' graphs get a copy of each state beyond the edge, which follows
+the state and is followed by it.
+
+\paragraph{Force balance at the last knot point.} In the last segment, forces act at all $n$ knot
+points, so the force balance holds also at the last knot point, where the box is at rest at the
+target pose. The table forces there are in the friction pyramid of a sticking contact, also when the
+last segment's state slides. They act at the corners of the target pose at height 0 that are on the
+table, and, in an overhang, at the crossing points. A lifted target has finger forces only. The
+balance holds at the last knot point only, so the box still moves within the last segment.
+
+\paragraph{What is left out.} Each of these leaves real plans out of the graph. The friction while
+turning and the last knot point without forces also change the model.
+\begin{itemize}
+  \item Only flat states slide. An overhang slides only along $\pm e_x$ and does not turn.
+  \item An overhang has exactly the two corners of one edge beyond the table's edge. A face with one
+    or three corners beyond it has no state, so the box goes from flat on the table to an overhang
+    only at a pose where those two corners are both on the edge.
+  \item The box's graph has no edge from an overhang or a sliding state to a pivot, and lifted
+    follows and is followed only by itself and sticking flat states, overhanging or not.
+  \item In sliding while turning, friction opposes the displacement to the next knot point, not the
+    velocity.
+  \item When the target pose has a corner at height 0 beyond the table's edge and the last state does
+    not overhang, no forces act at the last knot point, so the balance does not hold there.
+  \item Lifted, and beyond the edge in every state, the corners stay at or above the table top.
+  \item A finger near the table's edge is either above the table or a radius beyond the edge, which
+    leaves out positions where the sphere clears the edge diagonally.
+  \item A sliding state goes to and from sticking flat on its face only, apart from the overhang
+    transitions. Changing the sliding direction takes a sticking segment.
+  \item With \texttt{finger\_contact\_faces}, the fingers touch only the given faces.
+\end{itemize}
+
+\paragraph{Results.} Each case is planned object-first with two fingers,
+\texttt{distance\_to\_object} $= 0.1$ and 2 Mosek threads, and stops at the first rounded plan unless
+said otherwise. In every rounded plan below, no corner is below the table, no finger is inside the
+box or the table, and a free finger applies no force. The table gives each case without and with
+the force balance at the last knot point.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrrrrr}
+  case & balance & $T$ & $L$ & $U$ & gap & Mosek coarse & Mosek fine \\
+  \hline
+  slide along $y$, then pivot onto $+x$ & without & 6 & 32.00 & 44.68 & 28.4\,\% & 47.1\,s & 111.2\,s \\
+   & with & 6 & 32.02 & 44.71 & 28.4\,\% & 48.0\,s & 106.7\,s \\
+  push and turn by $90^\circ$ & without & 5 & 25.24 & 38.44 & 34.4\,\% & 28.7\,s & 283.7\,s \\
+   & with & 5 & 25.26 & 42.84 & 41.0\,\% & 25.0\,s & 180.7\,s \\
+  edge, squeeze $\pm x$ and lift (cube graph) & without & 6 & 1.56 & 6.11 & 74.5\,\% & 43.5\,s & 31.7\,s \\
+   & with & 6 & 2.04 & 8.52 & 76.0\,\% & 45.7\,s & 26.1\,s \\
+  edge, overhang, lift from below (sequence by hand) & without & 6 & 5.40 & 5.75 & 6.1\,\% & -- & 123.2\,s \\
+   & with & 6 & 6.27 & 6.63 & 5.4\,\% & -- & 85.9\,s \\
+\end{tabular}
+\end{center}
+
+The runs, in the order of the table, are
+\begin{itemize}
+  \item without: \path{2026-12-03_00-43-13}, \path{2026-12-03_00-55-12},
+    \path{2026-12-03_01-11-26} and \path{2026-12-03_01-40-32}
+  \item with: \path{2026-12-03_04-31-53}, \path{2026-12-03_02-06-25},
+    \path{2026-12-03_04-47-29} and \path{2026-12-03_02-06-20}.
+\end{itemize}
+In the first case the planner pivots
+onto $+x$ first and then slides the box 0.15\,m along $+y$ on that face, the reverse of the order in
+the case's name, at a lower cost. In the second, one finger pushes the $-x$ face and turns the box
+by $90^\circ$ over four segments of sliding while turning, after one sticking segment. In the
+rounded plan without the balance, the friction at every moving corner is within $0.03^\circ$ of $-v$
+and $\|(\lambda_x, \lambda_y)\| = \mu_T \lambda_z$ to $10^{-6}$. In both cases the box still slides
+in the last segment, also with the balance, since it holds at the last knot point only.
+
+The edge cases have $x_e = 0.08$, sliding allowed, box states on faces 0, 1 and 5 only, and the
+target $p = (0.07, 0, 0.1)$, lifted by 0.05\,m with 0.04\,m beyond the edge. The cube graph returned a
+plan in which the two fingers squeeze the $\pm x$ faces, lift the box off the table without an
+overhang and carry it to the target. Without the balance, searching for 20 minutes after its first
+plan (run \path{2026-12-03_01-19-41}), it tried 8 box sequences and none of them slid into an
+overhang. Its bound $L$ is weak, since the set of finger wrenches of the lifted state includes a
+finger on the bottom face wherever the box is. With finger contacts only on faces 1 and 5 the cube
+graph's first sequence went straight from flat to lifted and its search ended without a plan. We
+then ran the fine step of object-first, \texttt{plan} with the box sequence fixed by hand to flat,
+sliding along $+x$, overhanging face 0 while sliding, overhanging, lifted, lifted, and the fingers'
+states free. Its $L$ is a lower bound for that box sequence only.
+Finger 0 pushes the $-x$ face. Finger 1 starts below the table top beyond the edge, moves to
+$x = x_e + r$ under the overhanging part of the bottom face and presses it from below, and the
+fingers lift the box. It costs less than the cube graph's plan. In the rounded plan each crossing
+point is at $x = x_e$, its force is $-\mu_T \lambda_z e_x$ while the box slides, and finger 1 stays
+at $x \ge x_e + r$ while it is below the table top. So the box's states contain this plan, and the
+cube graph did not find it in this case.
+
 \end{document}

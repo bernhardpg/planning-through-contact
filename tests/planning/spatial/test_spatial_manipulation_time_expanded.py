@@ -13,6 +13,9 @@ from planning_through_contact.planning.planar.multi_finger_pushing_time_expanded
 )
 from planning_through_contact.planning.planar.time_expanded_graph import holds_values
 from planning_through_contact.planning.spatial.spatial_manipulation import (
+    SLIDING_WHILE_TURNING,
+    STICKING,
+    TABLE_SLIDING_DIRECTIONS,
     ObjectState,
     SpatialManipulationProblem,
     add_object_segment_constraints,
@@ -27,6 +30,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation_time_expande
     _wrench_sets_by_segment,
     all_object_states,
     finger_next_states,
+    finger_states,
     object_next_states,
     plan,
     plan_object_states,
@@ -73,14 +77,89 @@ def _holds_pose(state: ObjectState, pose: npt.NDArray[np.float64]) -> bool:
 
 def test_all_object_states() -> None:
     """A cube has 6 faces, 12 edges and 8 corners, one state each."""
-    assert len(all_object_states(include_corner_states=False)) == 18
-    assert len(all_object_states(include_corner_states=True)) == 26
+    assert len(all_object_states(PROBLEM, include_corner_states=False)) == 18
+    assert len(all_object_states(PROBLEM, include_corner_states=True)) == 26
+
+
+def test_all_object_states_with_sliding() -> None:
+    """With allow_table_sliding, each of the 6 faces also has 4 sliding states, and without it the
+    states are the sticking states alone. With allow_table_sliding_while_turning, each face also has
+    one state sliding while turning, which goes only to itself and to sticking on the same face."""
+    sliding = dataclasses.replace(PROBLEM, allow_table_sliding=True)
+    states = all_object_states(sliding, include_corner_states=False)
+    assert len(states) == 18 + 24
+    assert all(state.sliding == STICKING for state in all_object_states(PROBLEM, include_corner_states=True))
+    turning = dataclasses.replace(PROBLEM, allow_table_sliding_while_turning=True)
+    turning_states = all_object_states(turning, include_corner_states=False)
+    assert len(turning_states) == 18 + 6
+    slide_turn = ObjectState((5,), SLIDING_WHILE_TURNING)
+    assert set(object_next_states(slide_turn, turning_states)) == {slide_turn, ObjectState((5,))}
+
+
+def test_object_next_states_of_sliding() -> None:
+    """Sliding goes only to itself and to sticking flat on the same face. Sticking flat on face 5
+    goes to its 4 sliding states and to its pivots, and a pivot goes to no sliding state."""
+    states = all_object_states(dataclasses.replace(PROBLEM, allow_table_sliding=True), include_corner_states=False)
+    slide = ObjectState((5,), (0, 1, 0))
+    assert set(object_next_states(slide, states)) == {slide, ObjectState((5,))}
+    after_flat = object_next_states(ObjectState((5,)), states)
+    assert {s for s in after_flat if s.sliding != STICKING} == {ObjectState((5,), d) for d in TABLE_SLIDING_DIRECTIONS}
+    assert {s.faces for s in after_flat} == {(5,), (0, 5), (1, 5), (2, 5), (3, 5)}
+    assert all(s.sliding == STICKING for s in object_next_states(ObjectState((0, 5)), states))
+
+
+def test_states_with_a_table_edge() -> None:
+    """With a table edge, the box also has the 24 overhangs of a face and an adjacent face and the
+    lifted state, and with sliding each overhang also slides along ±x. The fingers' states double,
+    with copies beyond the edge. Lifted goes to itself, every sticking flat state and every
+    sticking overhang. A sticking overhang goes to itself, its two sliding copies, flat on its face
+    and lifted."""
+    edge = dataclasses.replace(PROBLEM, table_edge_x=0.08)
+    assert len(all_object_states(edge, include_corner_states=False)) == 18 + 24 + 1
+    states = all_object_states(dataclasses.replace(edge, allow_table_sliding=True), include_corner_states=False)
+    assert len(states) == 18 + 24 + 72 + 1
+    assert len(finger_states(edge)) == 2 * len(finger_states(PROBLEM)) == 24
+    lifted = ObjectState(())
+    after_lifted = object_next_states(lifted, states)
+    assert len(after_lifted) == 1 + 6 + 24 and all(s.sliding == STICKING for s in after_lifted)
+    overhang = ObjectState((5,), overhang_face=0)
+    assert set(object_next_states(overhang, states)) == {
+        overhang,
+        overhang._replace(sliding=(1, 0, 0)),
+        overhang._replace(sliding=(-1, 0, 0)),
+        ObjectState((5,)),
+        lifted,
+    }
+    assert ObjectState((5,), (1, 0, 0), 0) in object_next_states(ObjectState((5,), (1, 0, 0)), states)
+    assert set(finger_next_states(edge, FingerState(5, True))) == {
+        FingerState(5, True),
+        FingerState(5, False),
+        FingerState(5, True, beyond_table_edge=True),
+    }
+
+
+def test_faces_in_object_states() -> None:
+    """With faces_in_object_states = (0, 5), only states on faces 0 and 5 remain: flat on each,
+    the pivot on their edge, each overhanging with the other, and lifted."""
+    problem = dataclasses.replace(PROBLEM, table_edge_x=0.08, faces_in_object_states=(0, 5))
+    names = {state.name() for state in all_object_states(problem, include_corner_states=True)}
+    assert names == {"flat_0", "flat_5", "pivot_0_5", "flat_0_overhang_5", "flat_5_overhang_0", "lifted"}
+
+
+def test_finger_contact_faces() -> None:
+    """With finger_contact_faces = (1, 5), the fingers touch only faces 1 and 5, and a finger free
+    beyond face 0 cannot go into contact with it."""
+    problem = dataclasses.replace(PROBLEM, finger_contact_faces=(1, 5))
+    assert {state.face_idx for state in finger_states(problem) if state.is_contact} == {1, 5}
+    assert len(finger_states(problem)) == 6 + 2
+    assert FingerState(0, True) not in finger_next_states(problem, FingerState(0, False))
+    assert FingerState(1, True) in finger_next_states(problem, FingerState(1, False))
 
 
 def test_object_next_states_of_flat_and_pivot() -> None:
     """Flat on face 5 goes to pivoting on its 4 edges and not to flat on another face. Pivoting on
     the edge of faces 0 and 5 goes to flat on either face."""
-    states = all_object_states(include_corner_states=False)
+    states = all_object_states(PROBLEM, include_corner_states=False)
     after_flat = object_next_states(ObjectState((5,)), states)
     assert {s.faces for s in after_flat} == {(5,), (0, 5), (1, 5), (2, 5), (3, 5)}
     after_pivot = object_next_states(ObjectState((0, 5)), states)
@@ -90,12 +169,12 @@ def test_object_next_states_of_flat_and_pivot() -> None:
 def test_finger_next_states() -> None:
     """Free beyond face 4 goes to contact with face 4 and free beyond the 4 adjacent faces, not
     beyond the opposite face 5. Contact only goes to itself and free beyond the same face."""
-    assert set(finger_next_states(FingerState(4, False))) == {
+    assert set(finger_next_states(PROBLEM, FingerState(4, False))) == {
         FingerState(4, False),
         FingerState(4, True),
         *(FingerState(i, False) for i in range(4)),
     }
-    assert set(finger_next_states(FingerState(4, True))) == {FingerState(4, True), FingerState(4, False)}
+    assert set(finger_next_states(PROBLEM, FingerState(4, True))) == {FingerState(4, True), FingerState(4, False)}
 
 
 def test_orientation_constraints_hold_on_every_pose_of_a_pivot() -> None:

@@ -12,10 +12,18 @@ Run from the repo root:
     PYTHONPATH=.:scripts/spatial_manipulation .venv/bin/python \
         scripts/spatial_manipulation/plan_object_states_first.py [--two-fingers] [--threads T] \
         [--rounding-processes P] [--seconds-after-first-plan S] [--max-seconds S] \
-        [--reference-run RUN_FOLDER] [--only-check] [--distance-to-object D] [case[=T] ...]
+        [--reference-run RUN_FOLDER] [--only-check] [--distance-to-object D] [--allow-table-sliding] \
+        [--allow-table-sliding-while-turning] [--table-edge-x X] [--faces-in-object-states I ...] \
+        [--finger-contact-faces I ...] [--finger-object-friction-coeff MU] [case[=T] ...]
 
 With --distance-to-object D, the problem has distance_to_object = D, which adds the cost of
-add_distance_to_object_cost to free fingers.
+add_distance_to_object_cost to free fingers. With --allow-table-sliding, the box's states include
+flat on a face and sliding along ±x or ±y, and with --allow-table-sliding-while-turning, flat on a
+face and sliding while turning about z. With --table-edge-x X, the table ends at x = X, and the
+box's states include overhanging it and lifted. With --faces-in-object-states, the box's states are
+only those whose faces and overhang face are among the given faces. With --finger-contact-faces,
+the fingers touch only the given faces. --finger-object-friction-coeff sets the fingers' friction
+coefficient on the box.
 """
 
 import argparse
@@ -77,6 +85,17 @@ def main() -> None:
         default=None,
         help="The problem's distance_to_object. Without it, free fingers have no distance-to-object cost.",
     )
+    parser.add_argument("--allow-table-sliding", action="store_true")
+    parser.add_argument("--allow-table-sliding-while-turning", action="store_true")
+    parser.add_argument("--table-edge-x", type=float, default=None)
+    parser.add_argument("--faces-in-object-states", type=int, nargs="+", default=None)
+    parser.add_argument("--finger-contact-faces", type=int, nargs="+", default=None)
+    parser.add_argument(
+        "--finger-object-friction-coeff",
+        type=float,
+        default=PROBLEM.finger_object_friction_coeff,
+        help=f"The fingers' friction coefficient on the box. Default: {PROBLEM.finger_object_friction_coeff}.",
+    )
     parser.add_argument("cases", nargs="*")
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -88,7 +107,19 @@ def main() -> None:
         for argument in arguments.cases:
             name, _, num_segments = argument.partition("=")
             cases.append(known[name]._replace(num_segments=int(num_segments)) if num_segments else known[name])
-    problem = dataclasses.replace(PROBLEM, num_fingers=num_fingers, distance_to_object=arguments.distance_to_object)
+    problem = dataclasses.replace(
+        PROBLEM,
+        num_fingers=num_fingers,
+        distance_to_object=arguments.distance_to_object,
+        allow_table_sliding=arguments.allow_table_sliding,
+        allow_table_sliding_while_turning=arguments.allow_table_sliding_while_turning,
+        table_edge_x=arguments.table_edge_x,
+        finger_object_friction_coeff=arguments.finger_object_friction_coeff,
+        finger_contact_faces=None if arguments.finger_contact_faces is None else tuple(arguments.finger_contact_faces),
+        faces_in_object_states=(
+            None if arguments.faces_in_object_states is None else tuple(arguments.faces_in_object_states)
+        ),
+    )
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}", flush=True)
@@ -105,7 +136,15 @@ def main() -> None:
     )
     results, drawn = [], []
     for case in cases:
-        numbers: dict = {"name": case.name, "num_segments": case.num_segments, "num_threads": arguments.threads}
+        numbers: dict = {
+            "name": case.name,
+            "num_segments": case.num_segments,
+            "num_threads": arguments.threads,
+            "allow_table_sliding": arguments.allow_table_sliding,
+            "allow_table_sliding_while_turning": arguments.allow_table_sliding_while_turning,
+            "faces_in_object_states": arguments.faces_in_object_states,
+            "finger_contact_faces": arguments.finger_contact_faces,
+        }
         if arguments.reference_run is not None:
             numbers["check"] = _check_bound(problem, case, arguments.reference_run, arguments.threads)
         if not arguments.only_check:
@@ -124,9 +163,11 @@ def main() -> None:
                 "table_friction_coeff": problem.table_friction_coeff,
                 "finger_object_friction_coeff": problem.finger_object_friction_coeff,
                 "distance_to_object": problem.distance_to_object,
+                "table_edge_x": problem.table_edge_x,
             },
             "knot_point_layout": "(p, R row by row, finger positions in B, finger forces in B, table "
-            "forces in W, one per corner in the order of corners)",
+            "forces in W, one per corner in the order of corners, and with a table edge (s0, s1, lambda_e0, "
+            "lambda_e1, gamma_e0, gamma_e1) of the two crossing edges of an overhang)",
             "cases": drawn,
         }
         (output_dir / "run.json").write_text(json.dumps(run, indent=1))
