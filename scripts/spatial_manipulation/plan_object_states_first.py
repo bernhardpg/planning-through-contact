@@ -18,12 +18,13 @@ Run from the repo root:
 
 Each case is planned in its problem from cases.py, which sets the table's edge, table sliding and
 sliding while turning where the case needs them. The flags below change that problem.
-With --distance-to-object D, the problem has distance_to_object = D, which adds the cost of
+With --distance-to-object D, the problem's distance_to_object_cost is
+DistanceToObjectCost(distance_to_object=D), with the default weight, which adds the cost of
 add_distance_to_object_cost to free fingers. With --allow-table-sliding, the box's states include
-flat on a face and sliding along ±x or ±y in every case, and with --allow-table-sliding-while-turning,
-flat on a face and sliding while turning about z. With --faces-in-object-states, the box's states are
-only those whose faces and overhang face are among the given faces. With --finger-contact-faces,
-the fingers touch only the given faces. --finger-object-friction-coeff sets the fingers' friction
+flat on a face and sliding along ±x or ±y in every case, and with
+--allow-table-sliding-while-turning, flat on a face and sliding while turning about z. With
+--faces-in-object-states, the box's states are only those whose faces and overhang face are among
+the given faces. With --finger-contact-faces, the fingers touch only the given faces. --finger-object-friction-coeff sets the fingers' friction
 coefficient on the box.
 """
 
@@ -51,6 +52,7 @@ from plan_with_graph import (
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState, drop_repeated_knot_points
 from planning_through_contact.planning.planar.vertical_plane_manipulation import RelaxationMethod
 from planning_through_contact.planning.spatial.spatial_manipulation import (
+    DistanceToObjectCost,
     ObjectState,
     SpatialManipulationProblem,
     contact_faces,
@@ -87,7 +89,8 @@ def main() -> None:
         "--distance-to-object",
         type=float,
         default=None,
-        help="The problem's distance_to_object. Without it, free fingers have no distance-to-object cost.",
+        help="The distance_to_object of the problem's DistanceToObjectCost. Without it, free fingers "
+        "have no distance-to-object cost.",
     )
     parser.add_argument("--allow-table-sliding", action="store_true")
     parser.add_argument("--allow-table-sliding-while-turning", action="store_true")
@@ -157,14 +160,18 @@ def main() -> None:
 def _apply_flags(
     problem: SpatialManipulationProblem, num_fingers: int, arguments: argparse.Namespace
 ) -> SpatialManipulationProblem:
-    """Returns problem with num_fingers fingers and with distance_to_object,
+    """Returns problem with num_fingers fingers and with distance_to_object_cost,
     finger_object_friction_coeff, finger_contact_faces and faces_in_object_states set by the
     flags. Table sliding and sliding while turning are allowed if problem or the flags allow
     them."""
     return dataclasses.replace(
         problem,
         num_fingers=num_fingers,
-        distance_to_object=arguments.distance_to_object,
+        distance_to_object_cost=(
+            None
+            if arguments.distance_to_object is None
+            else DistanceToObjectCost(distance_to_object=arguments.distance_to_object)
+        ),
         allow_table_sliding=problem.allow_table_sliding or arguments.allow_table_sliding,
         allow_table_sliding_while_turning=(
             problem.allow_table_sliding_while_turning or arguments.allow_table_sliding_while_turning

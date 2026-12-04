@@ -11,6 +11,7 @@ from planning_through_contact.planning.planar.time_expanded_graph import holds_v
 from planning_through_contact.planning.planar.vertical_plane_manipulation import RelaxationMethod
 from planning_through_contact.planning.spatial.spatial_manipulation import (
     SLIDING_WHILE_TURNING,
+    DistanceToObjectCost,
     ObjectState,
     SpatialManipulationProblem,
     _add_rotation_constraints_without_implied_entries,
@@ -230,7 +231,7 @@ def test_pivot_relaxation_bounds_snopt_cost() -> None:
 def test_distance_to_object_cost_moves_the_free_finger_away_from_the_face() -> None:
     """Checks that, in the restriction of a 90° pivot whose finger starts free above the top face,
     the finger at the middle knot point of segment 0 is farther from the top face with
-    distance_to_object = 0.1 than without it."""
+    DistanceToObjectCost(distance_to_object=0.1) than without it."""
     top_face = 4
     object_states = [ObjectState((5,)), ObjectState((0, 5)), ObjectState((0,))]
     finger_states = [(FingerState(top_face, False),), (FingerState(top_face, True),), (FingerState(top_face, True),)]
@@ -258,7 +259,9 @@ def test_distance_to_object_cost_moves_the_free_finger_away_from_the_face() -> N
         return float(normal @ x - offset - problem.finger_radius)
 
     without_cost = clearance(PROBLEM)
-    with_cost = clearance(dataclasses.replace(PROBLEM, distance_to_object=0.1))
+    with_cost = clearance(
+        dataclasses.replace(PROBLEM, distance_to_object_cost=DistanceToObjectCost(distance_to_object=0.1))
+    )
     assert with_cost > without_cost + 0.005
 
 

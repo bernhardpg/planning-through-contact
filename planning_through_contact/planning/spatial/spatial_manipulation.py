@@ -157,6 +157,27 @@ SLIDING_WHILE_TURNING = (1, 1, 1)
 
 
 @dataclass(frozen=True)
+class DistanceToObjectCost:
+    """The distance and the weight of a cost on a free finger's distance to the plane of a face.
+
+    The cost is distance_to_object_weight with the finger's surface on the plane, and half of it
+    with the finger's surface at distance distance_to_object from the plane. Both are positive, and
+    distance_to_object_weight is 0.1 unless given.
+    """
+
+    distance_to_object: float
+    distance_to_object_weight: float = 0.1
+
+    def __post_init__(self) -> None:
+        if self.distance_to_object <= 0 or self.distance_to_object_weight <= 0:
+            raise ValueError(
+                f"DistanceToObjectCost needs a positive distance_to_object and "
+                f"distance_to_object_weight, and has {self.distance_to_object} and "
+                f"{self.distance_to_object_weight}. Give positive values."
+            )
+
+
+@dataclass(frozen=True)
 class SpatialManipulationProblem:
     """A box on a table in 3D, with fingers and quasi-static balance.
 
@@ -180,9 +201,8 @@ class SpatialManipulationProblem:
       face are all in faces_in_object_states.
     - finger_contact_faces: if given, the fingers touch only those faces.
 
-    If distance_to_object is not None, a free finger beyond a face has a cost at every knot point.
-    The cost is distance_to_object_weight with the finger on the face, and half of it with the
-    finger at distance distance_to_object from the plane of the face.
+    If distance_to_object_cost is not None, every free finger beyond a face has that cost at every
+    knot point.
     """
 
     half_extents: npt.NDArray[np.float64]
@@ -205,8 +225,7 @@ class SpatialManipulationProblem:
     table_edge_x: float | None = None
     faces_in_object_states: tuple[int, ...] | None = None
     finger_contact_faces: tuple[int, ...] | None = None
-    distance_to_object: float | None = None
-    distance_to_object_weight: float = 0.1
+    distance_to_object_cost: DistanceToObjectCost | None = None
 
     def allows_contact_faces(self, contact_faces: Iterable[int | None]) -> bool:
         """Returns whether the fingers may touch contact_faces at the same time, where None marks
@@ -1088,8 +1107,10 @@ def _add_segment(
             for k in range(n):
                 xs[j, k] = prog.NewContinuousVariables(3, f"x{j}_{k}")
                 add_free_constraints(prog, problem, xs[j, k], state.face_idx)
-            if problem.distance_to_object is not None:
-                add_distance_to_object_cost(prog, problem, xs[j], state.face_idx)
+            if problem.distance_to_object_cost is not None:
+                add_distance_to_object_cost(
+                    prog, problem, problem.distance_to_object_cost, xs[j], state.face_idx
+                )
         for k in range(n):
             add_finger_table_constraint(prog, problem, obj.poses[k], xs[j, k], state.beyond_table_edge)
         for k in range(n - 1):
@@ -1178,6 +1199,7 @@ def add_free_constraints(
 def add_distance_to_object_cost(
     prog: MathematicalProgram,
     problem: SpatialManipulationProblem,
+    cost: DistanceToObjectCost,
     xs: Iterable[npt.NDArray[np.object_]],
     face_idx: int,
 ) -> None:
@@ -1187,14 +1209,12 @@ def add_distance_to_object_cost(
         [s; 1/c₁ + (c₂/c₁) φ; 1] ∈ RotatedLorentzCone
 
     which is s ≥ c₁ / (1 + c₂ φ). Here φ = nᵢᵀx − dᵢ − r is the distance from the finger to the
-    plane nᵢᵀy = dᵢ of face i, r = finger_radius, c₁ = distance_to_object_weight and
-    c₂ = 1 / distance_to_object. Raises if problem.distance_to_object is None.
+    plane nᵢᵀy = dᵢ of face i, r = problem.finger_radius, c₁ = cost.distance_to_object_weight and
+    c₂ = 1 / cost.distance_to_object.
     """
-    if problem.distance_to_object is None:
-        raise ValueError("add_distance_to_object_cost needs problem.distance_to_object to be set.")
     normal, offset, _ = problem.face(face_idx)
-    c_1 = problem.distance_to_object_weight
-    c_2 = 1 / problem.distance_to_object
+    c_1 = cost.distance_to_object_weight
+    c_2 = 1 / cost.distance_to_object
     for x in xs:
         s = prog.NewContinuousVariables(1, "s")[0]
         prog.AddLinearCost(s)

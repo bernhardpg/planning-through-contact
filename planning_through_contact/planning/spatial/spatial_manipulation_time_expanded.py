@@ -1865,7 +1865,7 @@ def _pair_nonconvex_program(
 
     Its costs are the box's if with_object_cost, and the finger's, except the force cost of a
     finger in contact when not with_contact_force_cost. A free finger also has the cost of
-    add_distance_to_object_cost if problem.distance_to_object is not None.
+    add_distance_to_object_cost if problem.distance_to_object_cost is not None.
     """
     prog, obj = _object_segment_program(
         problem, object_state, n, _corners_on_table_at_last_knot_point(problem, object_state, last_pose)
@@ -1879,8 +1879,10 @@ def _pair_nonconvex_program(
     if finger_state.is_contact and not with_contact_force_cost:
         for cost in prog.GetAllCosts()[num_costs:]:
             prog.RemoveCost(cost)
-    if not finger_state.is_contact and problem.distance_to_object is not None:
-        add_distance_to_object_cost(prog, problem, finger.xs, finger_state.face_idx)
+    if not finger_state.is_contact and problem.distance_to_object_cost is not None:
+        add_distance_to_object_cost(
+            prog, problem, problem.distance_to_object_cost, finger.xs, finger_state.face_idx
+        )
     for pose, x in zip(obj.poses, finger.xs):
         add_finger_table_constraint(prog, problem, pose, x, finger_state.beyond_table_edge)
     if problem.num_fingers == 1:

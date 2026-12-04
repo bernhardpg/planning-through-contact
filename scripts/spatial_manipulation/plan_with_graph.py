@@ -230,10 +230,20 @@ def write_run_details(output_dir: Path, problem: SpatialManipulationProblem, set
     patch = subprocess.run(["git", "diff", "HEAD"], capture_output=True, text=True, check=True).stdout
     details = {
         "commit": sha.strip(),
-        "problem": {key: getattr(value, "tolist", lambda: value)() for key, value in vars(problem).items()},
+        "problem": {key: _json_value(value) for key, value in vars(problem).items()},
     } | settings
     (output_dir / "run_details.json").write_text(json.dumps(details, indent=1))
     (output_dir / "uncommitted.patch").write_text(patch)
+
+
+def _json_value(value: object) -> object:
+    """Returns value as JSON can hold it: a NumPy array or scalar as a list or a number, a dataclass
+    as a dict, and any other value as it is."""
+    if isinstance(value, np.ndarray | np.generic):
+        return value.tolist()
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    return value
 
 
 def make_problem_values_for_run(problem: SpatialManipulationProblem) -> dict:
