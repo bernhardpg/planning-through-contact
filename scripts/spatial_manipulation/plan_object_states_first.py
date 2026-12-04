@@ -13,14 +13,15 @@ Run from the repo root:
         scripts/spatial_manipulation/plan_object_states_first.py [--two-fingers] [--threads T] \
         [--rounding-processes P] [--seconds-after-first-plan S] [--max-seconds S] \
         [--reference-run RUN_FOLDER] [--only-check] [--distance-to-object D] [--allow-table-sliding] \
-        [--allow-table-sliding-while-turning] [--table-edge-x X] [--faces-in-object-states I ...] \
+        [--allow-table-sliding-while-turning] [--faces-in-object-states I ...] \
         [--finger-contact-faces I ...] [--finger-object-friction-coeff MU] [case[=T] ...]
 
+Each case is planned in its problem from cases.py, which sets the table's edge, table sliding and
+sliding while turning where the case needs them. The flags below change that problem.
 With --distance-to-object D, the problem has distance_to_object = D, which adds the cost of
 add_distance_to_object_cost to free fingers. With --allow-table-sliding, the box's states include
-flat on a face and sliding along ±x or ±y, and with --allow-table-sliding-while-turning, flat on a
-face and sliding while turning about z. With --table-edge-x X, the table ends at x = X, and the
-box's states include overhanging it and lifted. With --faces-in-object-states, the box's states are
+flat on a face and sliding along ±x or ±y in every case, and with --allow-table-sliding-while-turning,
+flat on a face and sliding while turning about z. With --faces-in-object-states, the box's states are
 only those whose faces and overhang face are among the given faces. With --finger-contact-faces,
 the fingers touch only the given faces. --finger-object-friction-coeff sets the fingers' friction
 coefficient on the box.
@@ -38,10 +39,13 @@ import numpy as np
 
 from cases import INITIAL_POSE, PROBLEM
 from plan_with_graph import (
+    KNOT_POINT_LAYOUT,
     NUM_KNOT_POINTS_PER_SEGMENT,
     GraphCase,
     _sequence_names,
     graph_cases,
+    make_case_problem_values,
+    make_problem_values_for_run,
     write_run_details,
 )
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState, drop_repeated_knot_points
@@ -87,7 +91,6 @@ def main() -> None:
     )
     parser.add_argument("--allow-table-sliding", action="store_true")
     parser.add_argument("--allow-table-sliding-while-turning", action="store_true")
-    parser.add_argument("--table-edge-x", type=float, default=None)
     parser.add_argument("--faces-in-object-states", type=int, nargs="+", default=None)
     parser.add_argument("--finger-contact-faces", type=int, nargs="+", default=None)
     parser.add_argument(
@@ -107,25 +110,13 @@ def main() -> None:
         for argument in arguments.cases:
             name, _, num_segments = argument.partition("=")
             cases.append(known[name]._replace(num_segments=int(num_segments)) if num_segments else known[name])
-    problem = dataclasses.replace(
-        PROBLEM,
-        num_fingers=num_fingers,
-        distance_to_object=arguments.distance_to_object,
-        allow_table_sliding=arguments.allow_table_sliding,
-        allow_table_sliding_while_turning=arguments.allow_table_sliding_while_turning,
-        table_edge_x=arguments.table_edge_x,
-        finger_object_friction_coeff=arguments.finger_object_friction_coeff,
-        finger_contact_faces=None if arguments.finger_contact_faces is None else tuple(arguments.finger_contact_faces),
-        faces_in_object_states=(
-            None if arguments.faces_in_object_states is None else tuple(arguments.faces_in_object_states)
-        ),
-    )
+    base_problem = _apply_flags(PROBLEM, num_fingers, arguments)
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}", flush=True)
     write_run_details(
         output_dir,
-        problem,
+        base_problem,
         {
             "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
             "num_sampled_paths": NUM_SAMPLED_PATHS,
@@ -136,12 +127,12 @@ def main() -> None:
     )
     results, drawn = [], []
     for case in cases:
+        problem = _apply_flags(case.problem, num_fingers, arguments)
         numbers: dict = {
             "name": case.name,
             "num_segments": case.num_segments,
             "num_threads": arguments.threads,
-            "allow_table_sliding": arguments.allow_table_sliding,
-            "allow_table_sliding_while_turning": arguments.allow_table_sliding_while_turning,
+            **make_case_problem_values(problem),
             "faces_in_object_states": arguments.faces_in_object_states,
             "finger_contact_faces": arguments.finger_contact_faces,
         }
@@ -155,34 +146,43 @@ def main() -> None:
         results.append(numbers)
         (output_dir / "results.json").write_text(json.dumps(results, indent=1))
         run = {
-            "problem": {
-                "half_extents": problem.half_extents.tolist(),
-                "corners": problem.corners.tolist(),
-                "num_fingers": problem.num_fingers,
-                "finger_radius": problem.finger_radius,
-                "table_friction_coeff": problem.table_friction_coeff,
-                "finger_object_friction_coeff": problem.finger_object_friction_coeff,
-                "distance_to_object": problem.distance_to_object,
-                "table_edge_x": problem.table_edge_x,
-            },
-            "knot_point_layout": "(p, R row by row, finger positions in B, finger forces in B, table "
-            "forces in W, one per corner in the order of corners, and with a table edge (s0, s1, lambda_e0, "
-            "lambda_e1, gamma_e0, gamma_e1) of the two crossing edges of an overhang)",
+            "problem": make_problem_values_for_run(base_problem),
+            "knot_point_layout": KNOT_POINT_LAYOUT,
             "cases": drawn,
         }
         (output_dir / "run.json").write_text(json.dumps(run, indent=1))
     print(f"Wrote {output_dir / 'run.json'}")
 
 
+def _apply_flags(
+    problem: SpatialManipulationProblem, num_fingers: int, arguments: argparse.Namespace
+) -> SpatialManipulationProblem:
+    """Returns problem with num_fingers fingers and with distance_to_object,
+    finger_object_friction_coeff, finger_contact_faces and faces_in_object_states set by the
+    flags. Table sliding and sliding while turning are allowed if problem or the flags allow
+    them."""
+    return dataclasses.replace(
+        problem,
+        num_fingers=num_fingers,
+        distance_to_object=arguments.distance_to_object,
+        allow_table_sliding=problem.allow_table_sliding or arguments.allow_table_sliding,
+        allow_table_sliding_while_turning=(
+            problem.allow_table_sliding_while_turning or arguments.allow_table_sliding_while_turning
+        ),
+        finger_object_friction_coeff=arguments.finger_object_friction_coeff,
+        finger_contact_faces=None if arguments.finger_contact_faces is None else tuple(arguments.finger_contact_faces),
+        faces_in_object_states=(
+            None if arguments.faces_in_object_states is None else tuple(arguments.faces_in_object_states)
+        ),
+    )
+
+
 def _states_from_sequence(sequence: str) -> tuple[list[ObjectState], list[tuple[FingerState, ...]]]:
     """Returns the box and finger states of a sequence written by _sequence_names, such as
     "flat_5/free_4, pivot_0_5/contact_4"."""
     segments = [segment.split("/") for segment in sequence.split(", ")]
-    object_states = [ObjectState(tuple(int(i) for i in names[0].split("_")[1:])) for names in segments]
-    finger_states = [
-        tuple(FingerState(int(name.split("_")[1]), name.startswith("contact")) for name in names[1:])
-        for names in segments
-    ]
+    object_states = [ObjectState.from_name(names[0]) for names in segments]
+    finger_states = [tuple(FingerState.from_name(name) for name in names[1:]) for names in segments]
     return object_states, finger_states
 
 
@@ -383,6 +383,7 @@ def _plan_case(
         "initial_pose": INITIAL_POSE.tolist(),
         "initial_finger_positions": case.initial_finger_positions.tolist(),
         "target_pose": case.target_pose.tolist(),
+        **make_case_problem_values(problem),
         "relaxation": {
             "success": finger_plan.relaxed_success,
             "cost": finger_plan.relaxed_cost,

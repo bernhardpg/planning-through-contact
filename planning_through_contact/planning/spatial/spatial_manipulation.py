@@ -115,9 +115,10 @@ where the table's edge crosses the face.
 """
 
 import itertools
+import re
 import time
 from dataclasses import dataclass
-from typing import Iterable, NamedTuple
+from typing import Iterable, NamedTuple, Self
 
 import numpy as np
 import numpy.typing as npt
@@ -260,6 +261,24 @@ class ObjectState(NamedTuple):
         overhang = "" if self.overhang_face is None else f"_overhang_{self.overhang_face}"
         return f"{kind}_{'_'.join(str(i) for i in self.faces)}{overhang}{_sliding_name(self.sliding)}"
 
+    @classmethod
+    def from_name(cls, name: str) -> Self:
+        """Returns the state whose name() is name, such as "flat_5_overhang_0_slide+x"."""
+        if name == "lifted":
+            return cls(())
+        match = re.fullmatch(r"(?:flat|pivot|corner)((?:_\d)+)(?:_overhang_(\d))?(_slide_turn|_slide[+-][xyz])?", name)
+        if match is None:
+            raise ValueError(f"{name} is not the name of an object state, as ObjectState.name writes it.")
+        faces, overhang_face, sliding = match.groups()
+        state = cls(
+            tuple(int(i) for i in faces[1:].split("_")),
+            _sliding_from_name(sliding or ""),
+            None if overhang_face is None else int(overhang_face),
+        )
+        if state.name() != name:
+            raise ValueError(f"{name} is not the name of an object state, as ObjectState.name writes it.")
+        return state
+
 
 def corners_at_zero_height(problem: SpatialManipulationProblem, state: ObjectState) -> list[int]:
     """Returns the corners at height 0 in the state: those on every face of state.faces, and none
@@ -290,6 +309,17 @@ def overhang_crossing_edges(problem: SpatialManipulationProblem, state: ObjectSt
         (problem.corners_on_faces((i, k, j ^ 1))[0], problem.corners_on_faces((i, k, j))[0])
         for k in (2 * third_axis, 2 * third_axis + 1)
     ]
+
+
+def _sliding_from_name(name: str) -> tuple[int, int, int]:
+    """Returns the sliding direction whose _sliding_name is name."""
+    if name == "":
+        return STICKING
+    if name == "_slide_turn":
+        return SLIDING_WHILE_TURNING
+    direction = [0, 0, 0]
+    direction["xyz".index(name[-1])] = 1 if name[-2] == "+" else -1
+    return (direction[0], direction[1], direction[2])
 
 
 def _sliding_name(direction: tuple[int, int, int]) -> str:

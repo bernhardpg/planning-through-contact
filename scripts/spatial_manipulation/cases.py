@@ -3,12 +3,13 @@ target.
 
 The cube has edge 0.1 m and mass 0.1 kg and starts flat on its −z face, with its center at
 (0, 0, 0.05) and R = I. Faces are numbered +x (0), −x (1), +y (2), −y (3), +z (4), −z (5). Finger
-positions are in the object frame. A case that needs the problem's allow_table_sliding,
-allow_table_sliding_while_turning or table_edge_x says so in its docstring. In the other cases the
-table contacts only stick, so the cube moves only by pivots about bottom edges and rotations about
-bottom corners.
+positions are in the object frame. Each case holds the problem it is posed in: PROBLEM, with
+allow_table_sliding, allow_table_sliding_while_turning or table_edge_x set where the case needs
+them. In the cases posed in PROBLEM, the table contacts only stick, so the cube moves only by pivots
+about bottom edges and rotations about bottom corners.
 """
 
+import dataclasses
 from typing import NamedTuple
 
 import numpy as np
@@ -48,7 +49,7 @@ TABLE_EDGE_X = 0.08
 
 
 class Case(NamedTuple):
-    """A fixed state sequence with its start and target."""
+    """A fixed state sequence with its start and target, and the problem it is posed in."""
 
     name: str
     description: str
@@ -56,6 +57,7 @@ class Case(NamedTuple):
     finger_states: list[tuple[FingerState, ...]]
     initial_finger_positions: npt.NDArray[np.float64]
     target_pose: npt.NDArray[np.float64]
+    problem: SpatialManipulationProblem = PROBLEM
 
 
 def all_cases() -> list[Case]:
@@ -439,7 +441,7 @@ def _slide_along_y_then_pivot_onto_x() -> Case:
     toward +x onto face 0, so that it ends at (0.1, 0.15, 0.05).
 
     Finger 0 pushes the −y face while the cube slides, and finger 1 presses the −x face in the
-    pivot. The problem must have allow_table_sliding.
+    pivot. The problem has allow_table_sliding.
     """
     sliding = ObjectState((BOTTOM,), (0, 1, 0))
     return Case(
@@ -469,6 +471,7 @@ def _slide_along_y_then_pivot_onto_x() -> Case:
         target_pose=pose_values(
             np.array([2 * HALF_EDGE, 0.15, HALF_EDGE]), _rotation_taking(_normal(TOP), _normal(0))
         ),
+        problem=dataclasses.replace(PROBLEM, allow_table_sliding=True),
     )
 
 
@@ -476,8 +479,8 @@ def _push_and_turn_by_90_degrees() -> Case:
     """Pushes the cube across the table to (0.15, 0.1, 0.05) while it turns by 90° about z, sliding
     flat on its bottom face.
 
-    Finger 0 pushes the −x face and finger 1 the −y face while the cube slides. The problem must
-    have allow_table_sliding_while_turning.
+    Finger 0 pushes the −x face and finger 1 the −y face while the cube slides. The problem has
+    allow_table_sliding_while_turning.
     """
     turning = ObjectState((BOTTOM,), SLIDING_WHILE_TURNING)
     return Case(
@@ -497,8 +500,8 @@ def _push_and_turn_by_90_degrees() -> Case:
             np.array([0.15, 0.1, HALF_EDGE]),
             np.asarray(RotationMatrix.MakeZRotation(np.deg2rad(90.0)).matrix(), dtype=np.float64),
         ),
+        problem=dataclasses.replace(PROBLEM, allow_table_sliding_while_turning=True),
     )
-
 
 
 def _push_over_table_edge_then_lift() -> Case:
@@ -507,7 +510,7 @@ def _push_over_table_edge_then_lift() -> Case:
 
     Finger 0 pushes the −x face. Finger 1 starts below the table top and beyond the edge, moves under
     the overhanging part of the bottom face and presses it from below. The two fingers then lift
-    the cube. The problem must have allow_table_sliding and table_edge_x = TABLE_EDGE_X.
+    the cube. The problem has allow_table_sliding and table_edge_x = TABLE_EDGE_X.
     """
     slide = ObjectState((BOTTOM,), (1, 0, 0))
     below_edge = FingerState(BOTTOM, True, beyond_table_edge=True)
@@ -534,6 +537,7 @@ def _push_over_table_edge_then_lift() -> Case:
         ],
         initial_finger_positions=np.array([[-0.15, 0.0, 0.0], [0.2, 0.0, -0.1]]),
         target_pose=pose_values(np.array([0.07, 0.0, 2 * HALF_EDGE]), np.eye(3)),
+        problem=dataclasses.replace(PROBLEM, allow_table_sliding=True, table_edge_x=TABLE_EDGE_X),
     )
 
 

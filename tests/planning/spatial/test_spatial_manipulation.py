@@ -48,6 +48,43 @@ PROBLEM = SpatialManipulationProblem(
 REFLECTION = np.diag([1.0, 1.0, -1.0])
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        ObjectState(()),
+        ObjectState((0, 5)),
+        ObjectState((0, 2, 5)),
+        ObjectState((5,), (0, -1, 0)),
+        ObjectState((5,), SLIDING_WHILE_TURNING),
+        ObjectState((5,), (1, 0, 0), overhang_face=0),
+    ],
+)
+def test_object_state_from_name_inverts_name(state: ObjectState) -> None:
+    """Scripts read states back from the names they write, so from_name must invert name for every
+    kind of state: lifted, pivoting, on a corner, sliding, sliding while turning and overhanging."""
+    assert ObjectState.from_name(state.name()) == state
+
+
+@pytest.mark.parametrize("name", ["flat_5_slide", "flat_0_5"])
+def test_object_state_from_name_raises_on_an_unknown_name(name: str) -> None:
+    """A name that ObjectState.name does not write, such as a flat state on two faces, raises
+    instead of giving a wrong state."""
+    with pytest.raises(ValueError, match="not the name of an object state"):
+        ObjectState.from_name(name)
+
+
+@pytest.mark.parametrize("state", [FingerState(3, True), FingerState(5, False, beyond_table_edge=True)])
+def test_finger_state_from_name_inverts_name(state: FingerState) -> None:
+    """from_name inverts name for a finger in contact and for a free finger beyond the table's edge."""
+    assert FingerState.from_name(state.name()) == state
+
+
+def test_finger_state_from_name_raises_on_an_unknown_name() -> None:
+    """A name that FingerState.name does not write raises instead of giving a wrong state."""
+    with pytest.raises(ValueError, match="not the name of a finger state"):
+        FingerState.from_name("touching_3")
+
+
 def test_corners_on_faces() -> None:
     """A face of a box holds 4 corners and the edge of two adjacent faces holds 2, all on those faces."""
     bottom = PROBLEM.corners_on_faces((5,))

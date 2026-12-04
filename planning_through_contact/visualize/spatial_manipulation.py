@@ -2,7 +2,10 @@
 
 A trajectory is a list of knot point values, each ordered as (p, R, x₀, …, f₀, …, λ₀, …, λ₇),
 with p and R the box's pose and R flattened row by row, x the finger positions and f the finger
-forces in the object frame, and λ the forces at the box's corners in the world frame.
+forces in the object frame, and λ the forces at the box's corners in the world frame. With a table
+edge, each knot point ends with, for each of an overhang's two crossing edges, the fraction along
+the edge of the point where it crosses the table's edge, and the force at that point. The
+animations do not draw these.
 """
 
 from pathlib import Path
@@ -141,7 +144,8 @@ def _draw_knot_point(
     num_fingers = problem.num_fingers
     positions = z[12 : 12 + 3 * num_fingers].reshape(num_fingers, 3)
     forces = z[12 + 3 * num_fingers : 12 + 6 * num_fingers].reshape(num_fingers, 3)
-    table_forces = z[12 + 6 * num_fingers :].reshape(-1, 3)
+    num_corners = len(problem.corners)
+    table_forces = z[12 + 6 * num_fingers : 12 + 6 * num_fingers + 3 * num_corners].reshape(num_corners, 3)
     for j, (x, f) in enumerate(zip(positions, forces)):
         trail = np.array([zz[:3] + zz[3:12].reshape(3, 3) @ zz[12 + 3 * j : 15 + 3 * j] for zz in knot_points[: i + 1]])
         ax.plot(*trail.T, color=FINGER_COLOR, alpha=0.4)

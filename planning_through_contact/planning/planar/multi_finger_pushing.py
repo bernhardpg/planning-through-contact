@@ -26,9 +26,10 @@ no finger in contact has one object pose for all knot points. The force at the l
 over no time step, so it is 0.
 """
 
+import re
 import time
 from dataclasses import dataclass
-from typing import Callable, NamedTuple, Protocol
+from typing import Callable, NamedTuple, Protocol, Self
 
 import numpy as np
 import numpy.typing as npt
@@ -120,6 +121,15 @@ class FingerState(NamedTuple):
     def name(self) -> str:
         name = f"{'contact' if self.is_contact else 'free'}_{self.face_idx}"
         return name + "_beyond_edge" if self.beyond_table_edge else name
+
+    @classmethod
+    def from_name(cls, name: str) -> Self:
+        """Returns the state whose name() is name, such as "contact_5_beyond_edge"."""
+        match = re.fullmatch(r"(contact|free)_(\d+)(_beyond_edge)?", name)
+        if match is None:
+            raise ValueError(f"{name} is not the name of a finger state, as FingerState.name writes it.")
+        kind, face_idx, beyond_table_edge = match.groups()
+        return cls(int(face_idx), kind == "contact", beyond_table_edge is not None)
 
 
 Mode = tuple[FingerState, ...]
