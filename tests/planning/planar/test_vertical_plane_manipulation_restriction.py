@@ -31,6 +31,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     corners_on_table_at_pose,
     jaw_tip_in_world,
     point_in_world,
+    pose_values,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
     solve_with_snopt_and_ipopt,
@@ -293,9 +294,12 @@ def _arm_angle_values(
     return [value for angle in angles for value in (np.cos(angle), np.sin(angle))]
 
 
-def _is_satisfied(prog: MathematicalProgram, values: dict) -> bool:
-    """Returns whether the point with the given values of every variable of prog meets every
-    constraint of prog, to 1e-9."""
+def _is_satisfied(
+    prog: MathematicalProgram, values: dict, constraints: list | None = None
+) -> bool:
+    """Returns whether the point with the given values of the variables of prog, and 0 for every
+    other variable, meets every constraint in constraints to 1e-9. constraints defaults to every
+    constraint of prog."""
     point = np.zeros(prog.num_vars())
     # Drake's stubs type these arrays as arrays whose shape is float64, which no array matches.
     for variable, value in values.items():
@@ -303,7 +307,9 @@ def _is_satisfied(prog: MathematicalProgram, values: dict) -> bool:
             variable, value, point  # pyright: ignore[reportArgumentType]
         )
     return prog.CheckSatisfied(  # pyright: ignore[reportCallIssue]
-        prog.GetAllConstraints(), point, tol=1e-9  # pyright: ignore[reportArgumentType]
+        prog.GetAllConstraints() if constraints is None else constraints,
+        point,  # pyright: ignore[reportArgumentType]
+        tol=1e-9,
     )
 
 
@@ -539,6 +545,51 @@ def test_hand_cost_is_the_weighted_displacement_and_distance_from_the_initial_po
     assert total == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    "is_pose_fixed, rise, is_satisfied",
+    [(False, 0.1, True), (True, 0.1, False), (True, 0.0, True)],
+)
+def test_hand_constraints_with_a_fixed_pose_hold_only_at_the_initial_pose(
+    is_pose_fixed: bool, rise: float, is_satisfied: bool
+) -> None:
+    """Checks the constraints whose variables are all hand poses, over a segment of 3 knot points
+    at which the hand stays level and its center is rise m higher than at HAND.initial_pose after
+    the first knot point. A hand whose is_pose_fixed is False meets them at a rise of 0.1 m. A hand
+    whose is_pose_fixed is True meets them at a rise of 0 and not at a rise of 0.1 m, since its
+    constraints keep the pose at HAND.initial_pose at every knot point."""
+    hand = dataclasses.replace(HAND, is_pose_fixed=is_pose_fixed)
+    problem = dataclasses.replace(_box(), arms=(ARM_ON_HAND,), hand=hand)
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    prog = MathematicalProgram()
+    variables = add_object_segment_variables(
+        prog, problem, flat, 3, corners_on_table_at_last_knot_point=None
+    )
+    add_object_segment_constraints(prog, problem, flat, variables)
+    h_x, h_z = HAND.initial_pose.x, HAND.initial_pose.y
+    hand_values = np.array([[h_x, h_z + dz, 1.0, 0.0] for dz in (0.0, rise, rise)])
+    values = dict(zip(variables.hand_poses.flatten(), hand_values.flatten()))
+    hand_variable_ids = {v.get_id() for v in variables.hand_poses.flatten()}
+    hand_constraints = [
+        constraint
+        for constraint in prog.GetAllConstraints()
+        if all(v.get_id() in hand_variable_ids for v in constraint.variables())
+    ]
+    assert _is_satisfied(prog, values, hand_constraints) == is_satisfied
+
+
+def test_restriction_of_pivot_with_fixed_hand_keeps_the_hand_at_its_initial_pose() -> None:
+    """Checks that the restriction that _solve_restriction_of_pivot_with_one_finger solves, with
+    an arm on a hand whose is_pose_fixed is True, is feasible, and that its first moments keep the
+    hand's pose (h, cos ψ, sin ψ) at HAND.initial_pose at every knot point, to 1e-6. Each knot
+    point ends with the hand's pose and then the arm's 8 entries."""
+    hand = dataclasses.replace(HAND, is_pose_fixed=True)
+    problem = dataclasses.replace(_box(), arms=(ARM_ON_HAND,), hand=hand)
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    assert restriction.success
+    for knot_point in restriction.knot_points:
+        np.testing.assert_allclose(knot_point[-12:-8], pose_values(HAND.initial_pose), atol=1e-6)
+
+
 def _tip_of_arm_values(
     arm: TwoLinkArm, a: npt.NDArray[np.float64], hand_pose: npt.NDArray[np.float64] | None
 ) -> npt.NDArray[np.float64]:
@@ -761,6 +812,24 @@ def test_rounding_program_without_redundant_equalities_has_independent_rows_and_
         # Both programs add their variables in the same order, so a value of the variables of the
         # program without redundant equalities is one of the full program's.
         assert full.CheckSatisfied(full.GetAllConstraints(), result.GetSolution(), 1e-6)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def test_rounding_program_with_fixed_hand_has_independent_equality_rows() -> None:
+    """Checks that the rounding program without redundant equalities of the one-finger pivot with
+    an arm on a hand whose is_pose_fixed is True has equality rows with linearly independent
+    gradients at the restriction's first moments. The linear equalities that fix the hand's pose
+    imply cos² ψ + sin² ψ = 1, so the program must leave the latter out."""
+    arguments, _ = _pivot_with_arm()
+    problem = dataclasses.replace(
+        _box(), arms=(ARM_ON_HAND,), hand=dataclasses.replace(HAND, is_pose_fixed=True)
+    )
+    restriction = _solve_restriction_of_pivot_with_one_finger(problem, num_mosek_threads=1)
+    reduced, _, entries = _build_state_sequence_program(
+        problem, *arguments[1:], omit_redundant_equalities=True
+    )
+    guess = guess_from_knot_points(reduced, entries, restriction.knot_points)
+    jacobian = equality_jacobian(reduced, guess)
+    assert np.linalg.matrix_rank(jacobian, tol=1e-9 * np.linalg.norm(jacobian, 2)) == len(jacobian)
 
 
 def test_rounding_with_options_off_is_snopt_on_the_full_program() -> None:

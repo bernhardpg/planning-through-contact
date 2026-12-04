@@ -84,12 +84,15 @@ def all_cases() -> list[Case]:
         _pivot_two_fingers(),
         _pivot_two_fingers_with_arms(),
         _pivot_two_fingers_with_hand(),
+        _pivot_two_fingers_with_fixed_hand(),
         _slide_box(),
         _grasp_and_lift_box(),
         _grasp_and_lift_box_with_arms(),
+        _grasp_and_lift_box_with_fixed_hand(),
         _pick_up_card(),
         _pick_up_card_with_arms(),
         _pick_up_card_with_hand(),
+        _pick_up_card_with_fixed_hand(),
         _reorient_box_90_degrees_with_hand(),
         _grasp_and_lift_box_with_parallel_jaw_gripper(),
         _pick_up_box_with_parallel_jaw_gripper(),
@@ -312,6 +315,7 @@ def _with_arms_on_hand(
     shoulder_angle_ranges_degrees: tuple[tuple[float, float], tuple[float, float]],
     hand_displacement_weight: float,
     hand_initial_pose_weight: float,
+    is_pose_fixed: bool,
 ) -> Case:
     """Returns case, renamed to name, with each of its two fingers at the tip of a two-link arm on
     a HAND_WIDTH x HAND_HEIGHT hand.
@@ -322,8 +326,8 @@ def _with_arms_on_hand(
       end, with its elbow right of that line (elbow_sign −1).
     - shoulder_angle_ranges_degrees holds the range of the shoulder angle q₁ of the left arm, then
       of the right arm, in degrees.
-    - The hand starts level with its center at hand_center. Its pose is fixed at the first knot
-      point only.
+    - The hand starts level with its center at hand_center. If is_pose_fixed, its pose is fixed at
+      every knot point, and otherwise at the first knot point only.
     - The hand's displacement_weight is hand_displacement_weight and its initial_pose_weight is
       hand_initial_pose_weight.
     """
@@ -334,13 +338,14 @@ def _with_arms_on_hand(
         )
     link_lengths = (link_length, link_length)
     left_range, right_range = shoulder_angle_ranges_degrees
+    fixed_knot_points = "every knot point" if is_pose_fixed else "the first knot point only"
     return case._replace(
         name=name,
         description=f"{case.description} Each finger is the tip of a two-link arm with links of "
         f"{link_length:.4g} m, on a {HAND_WIDTH} x {HAND_HEIGHT} m hand that starts level with its "
         f"center at {hand_center}. The left finger's arm is based at the hand's left end and the "
         "right finger's at its right end. The left arm's elbow bends to the left in W and the "
-        "right arm's to the right. The hand's pose is fixed at the first knot point only. The "
+        f"right arm's to the right. The hand's pose is fixed at {fixed_knot_points}. The "
         f"hand's displacement weight is {hand_displacement_weight:g} and its initial pose weight "
         f"{hand_initial_pose_weight:g}.",
         problem=dataclasses.replace(
@@ -365,6 +370,7 @@ def _with_arms_on_hand(
                 initial_pose=PlanarPose(hand_center[0], hand_center[1], 0.0),
                 displacement_weight=hand_displacement_weight,
                 initial_pose_weight=hand_initial_pose_weight,
+                is_pose_fixed=is_pose_fixed,
             ),
         ),
     )
@@ -379,6 +385,46 @@ def _pivot_two_fingers_with_hand() -> Case:
         shoulder_angle_ranges_degrees=((-150, -55), (-85, -15)),
         hand_displacement_weight=HAND_DISPLACEMENT_WEIGHT,
         hand_initial_pose_weight=HAND_INITIAL_POSE_WEIGHT,
+        is_pose_fixed=False,
+    )
+
+
+def _pivot_two_fingers_with_fixed_hand() -> Case:
+    return _with_arms_on_hand(
+        _pivot_two_fingers(),
+        "pivot_two_fingers_with_fixed_hand",
+        link_length=SHORT_HAND_ARM_LINK_LENGTH,
+        hand_center=(0.05, 0.26),
+        shoulder_angle_ranges_degrees=((-180, -20), (-145, 10)),
+        hand_displacement_weight=HAND_DISPLACEMENT_WEIGHT,
+        hand_initial_pose_weight=HAND_INITIAL_POSE_WEIGHT,
+        is_pose_fixed=True,
+    )
+
+
+def _grasp_and_lift_box_with_fixed_hand() -> Case:
+    return _with_arms_on_hand(
+        _grasp_and_lift_box(),
+        "grasp_and_lift_box_with_fixed_hand",
+        link_length=SHORT_HAND_ARM_LINK_LENGTH,
+        hand_center=(0.0, 0.26),
+        shoulder_angle_ranges_degrees=((-165, -90), (-90, -15)),
+        hand_displacement_weight=HAND_DISPLACEMENT_WEIGHT,
+        hand_initial_pose_weight=HAND_INITIAL_POSE_WEIGHT,
+        is_pose_fixed=True,
+    )
+
+
+def _pick_up_card_with_fixed_hand() -> Case:
+    return _with_arms_on_hand(
+        _pick_up_card(),
+        "pick_up_card_with_fixed_hand",
+        link_length=SHORT_HAND_ARM_LINK_LENGTH,
+        hand_center=(0.1, 0.19),
+        shoulder_angle_ranges_degrees=((-177, -36), (-116, -10)),
+        hand_displacement_weight=HAND_DISPLACEMENT_WEIGHT,
+        hand_initial_pose_weight=HAND_INITIAL_POSE_WEIGHT,
+        is_pose_fixed=True,
     )
 
 
@@ -391,6 +437,7 @@ def _pick_up_card_with_hand() -> Case:
         shoulder_angle_ranges_degrees=((-177, -36), (-116, -10)),
         hand_displacement_weight=FINGER_DISPLACEMENT_WEIGHT,
         hand_initial_pose_weight=0.0,
+        is_pose_fixed=False,
     )
 
 
@@ -429,6 +476,7 @@ def _reorient_box_90_degrees_with_hand() -> Case:
         shoulder_angle_ranges_degrees=((-180, -20), (-145, 10)),
         hand_displacement_weight=FINGER_DISPLACEMENT_WEIGHT,
         hand_initial_pose_weight=0.0,
+        is_pose_fixed=False,
     )
 
 

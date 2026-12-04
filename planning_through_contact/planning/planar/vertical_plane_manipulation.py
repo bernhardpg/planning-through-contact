@@ -60,7 +60,8 @@ with center h in W and angle ψ, is a decision variable at every knot point. Let
 linear in the hand's pose. Consecutive segments share the hand's pose at their shared instant. The
 hand's corners stay at or above the table top, and the hand's pose at the plan's first instant is
 Hand.initial_pose. The cost penalizes the change of the hand's pose between consecutive knot
-points and the hand's distance from its initial pose at every later knot point.
+points and the hand's distance from its initial pose at every later knot point. If
+Hand.is_pose_fixed, the hand's pose is Hand.initial_pose at every knot point.
 
 Parallel-jaw gripper. Optionally, the two fingers are the tips of the jaws of a parallel-jaw
 gripper, with the midpoint p_h of the jaw tips in W, opening w ∈ [0, w̄] for the palm width w̄, and jaw axis a.
@@ -192,7 +193,7 @@ class Hand:
     the first knot point, with PlanarPose.y as h_z. displacement_weight multiplies the squared
     change of the hand's pose between consecutive knot points. initial_pose_weight multiplies the
     squared distance of the hand's pose from initial_pose at every knot point of a segment but the
-    first.
+    first. If is_pose_fixed, the hand's pose is initial_pose at every knot point.
     """
 
     width: float
@@ -200,6 +201,7 @@ class Hand:
     initial_pose: PlanarPose
     displacement_weight: float
     initial_pose_weight: float
+    is_pose_fixed: bool = False
 
     def corners(self) -> npt.NDArray[np.float64]:
         """Returns the rectangle's corners in the hand's frame, one per row."""
@@ -867,13 +869,15 @@ def _add_hand_constraints_and_cost(
 ) -> None:
     """Adds the hand's constraints and costs for a segment with the hand's poses (h, cos ψ, sin ψ)
     at the knot points k = 0, …, n − 1. Here h is the hand's center in W, ψ its angle, R(ψ) the
-    rotation by ψ and b_W the workspace's half width.
+    rotation by ψ, b_W the workspace's half width and (h₀, cos ψ₀, sin ψ₀) the hand's
+    initial_pose.
 
     At every knot point it adds
 
-        cos² ψ + sin² ψ = 1                 if with_unit_circle_constraints
-        (h + R(ψ) c)_z ≥ 0                  for every corner c of the hand
+        cos² ψ + sin² ψ = 1                         if with_unit_circle_constraints
+        (h + R(ψ) c)_z ≥ 0                          for every corner c of the hand
         −b_W ≤ h ≤ b_W,  −1 ≤ cos ψ, sin ψ ≤ 1
+        (h, cos ψ, sin ψ) = (h₀, cos ψ₀, sin ψ₀)    if hand.is_pose_fixed
 
     The costs are:
 
@@ -881,9 +885,12 @@ def _add_hand_constraints_and_cost(
       points, where (h′, cos ψ′, sin ψ′) is the pose at the later knot point and ρ_h is the hand's
       displacement_weight.
     - σ_h (‖h − h₀‖² + ‖(cos ψ, sin ψ) − (cos ψ₀, sin ψ₀)‖²) for every knot point k = 1, …, n − 1,
-      where (h₀, cos ψ₀, sin ψ₀) is the hand's initial_pose and σ_h its initial_pose_weight.
+      where σ_h is the hand's initial_pose_weight.
+
+    With hand.is_pose_fixed, both costs are 0.
     """
     bound = problem.workspace_half_width
+    initial_pose = pose_values(hand.initial_pose)
     for hand_pose in hand_poses:
         if with_unit_circle_constraints:
             prog.AddConstraint(hand_pose[2] ** 2 + hand_pose[3] ** 2 == 1)
@@ -891,10 +898,12 @@ def _add_hand_constraints_and_cost(
         prog.AddBoundingBoxConstraint(-bound, bound, hand_pose[:2])
         for corner in hand.corners():
             prog.AddLinearConstraint(point_in_world(hand_pose, corner)[1] >= 0)
+        if hand.is_pose_fixed:
+            for entry, value in zip(hand_pose, initial_pose):
+                prog.AddLinearEqualityConstraint(entry == value)
     for hand_pose, next_hand_pose in zip(hand_poses[:-1], hand_poses[1:]):
         change = next_hand_pose - hand_pose
         prog.AddQuadraticCost(hand.displacement_weight * (change @ change), is_convex=True)
-    initial_pose = pose_values(hand.initial_pose)
     for hand_pose in hand_poses[1:]:
         offset = hand_pose - initial_pose
         prog.AddQuadraticCost(hand.initial_pose_weight * (offset @ offset), is_convex=True)
@@ -1683,7 +1692,8 @@ def _add_unit_circle_constraints_without_redundant_equalities(
     of segment s, of n knot points. A pose or a jaw axis gets no such constraint
 
     - when k = 0 and s ≥ 1, since the joint of the segments makes it the one at (s − 1, n − 1)
-    - for the hand, at (0, 0) when the hand's initial_pose is on the unit circle
+    - for the hand, at (0, 0) when the hand's initial_pose is on the unit circle, and at every
+      knot point when also the hand's is_pose_fixed, since the hand's pose is then initial_pose
     - for the object, when the joints and the states that keep the object's pose constant make it
       equal to initial_pose or target_pose, and that pose is on the unit circle
     - for the object, when k ≥ 1 and the state of segment s has a constant pose
@@ -1700,6 +1710,10 @@ def _add_unit_circle_constraints_without_redundant_equalities(
     if _is_on_unit_circle(target_pose):
         fixed |= knot_points_equal_to_first(knot_points[::-1], has_previous_pose)
     gripper = problem.parallel_jaw_gripper
+    hand = problem.hand
+    is_hand_initial_pose_on_unit_circle = hand is not None and _is_on_unit_circle(
+        pose_values(hand.initial_pose)
+    )
     for s, (segment, state) in enumerate(zip(segments, object_states)):
         obj = segment.object_variables
         for k, pose in enumerate(obj.poses):
@@ -1712,10 +1726,11 @@ def _add_unit_circle_constraints_without_redundant_equalities(
             if gripper is not None and gripper.rotates:
                 configuration = obj.gripper_configurations[k]
                 prog.AddConstraint(configuration[3] ** 2 + configuration[4] ** 2 == 1)
-            if problem.hand is None:
+            if hand is None:
                 continue
-            hand_pose = obj.hand_poses[k]
-            if not ((s, k) == (0, 0) and _is_on_unit_circle(pose_values(problem.hand.initial_pose))):
+            is_hand_pose_initial_pose = hand.is_pose_fixed or (s, k) == (0, 0)
+            if not (is_hand_pose_initial_pose and is_hand_initial_pose_on_unit_circle):
+                hand_pose = obj.hand_poses[k]
                 prog.AddConstraint(hand_pose[2] ** 2 + hand_pose[3] ** 2 == 1)
 
 

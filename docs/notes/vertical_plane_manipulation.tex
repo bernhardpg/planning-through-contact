@@ -1500,6 +1500,49 @@ segments 2 to 4, and the right finger is on the top face in segments 5 and 6. We
 hand-picked sequence through rounding. Its restriction alone, with 1 Mosek thread, has cost 62.57,
 so the graph finds a cheaper sequence.
 
+\section{A hand with a fixed pose}
+\label{sec:fixed_hand}
+
+\paragraph{Model.} Optionally, the hand of Section~\ref{sec:hand} has a fixed pose. Let
+$(h_0, \psi_0)$ be the hand's initial pose. If the pose is fixed, we add at every knot point
+\[
+  (h, \cos\psi, \sin\psi) = (h_0, \cos\psi_0, \sin\psi_0).
+\]
+These are linear equalities, and with them the hand's costs are 0. They imply
+$\cos^2\psi + \sin^2\psi = 1$, so the rounding program without redundant equalities leaves that
+constraint out for the hand.
+
+\paragraph{Tasks.} Two arms with links of $0.125$\,m on a hand of $0.3 \times 0.04$\,m with a fixed
+pose carry out the two-finger pivot, the grasp and the card pick-up. The arms sit on the hand as in
+Section~\ref{sec:shorter_arms}. The hand is level, and its center and the shoulder ranges are:
+\begin{center}
+\begin{tabular}{lll}
+  case & hand's center & shoulder ranges \\
+  \hline
+  pivot, two fingers & $(0.05, 0.26)$ & $[-180, -20]$, $[-145, 10]$ \\
+  grasp & $(0, 0.26)$ & $[-165, -90]$, $[-90, -15]$ \\
+  card & $(0.1, 0.19)$ & $[-177, -36]$, $[-116, -10]$ \\
+\end{tabular}
+\end{center}
+For the card, the hand is above the middle of the card's motion. From there the arms reach both
+the card's top face and the card's bottom face past the table's edge.
+
+\paragraph{Results.} With the settings of Section~\ref{sec:shorter_arms}, that is 2 Mosek threads,
+the finger's displacement cost in W and the rounding options of Section~\ref{sec:arm_rounding}:
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  case & $L$ & $U$ & gap & Mosek time & build time & rounded \\
+  \hline
+  pivot, two fingers & 33.69 & 33.75 & 0.18\,\% & 21\,s & 91\,s & 1/1 \\
+  grasp & 7.680 & 7.686 & 0.08\,\% & 6\,s & 43\,s & 4/4 \\
+  card & 0.835 & 0.908 & 8.0\,\% & 69\,s & 236\,s & 31/101 \\
+\end{tabular}
+\end{center}
+Mosek reports the graph's relaxation optimal in every case. In the card, the fixed hand has
+$L = 0.835$ and $U = 0.908$, and the moving hand of Section~\ref{sec:shorter_arms} has $L = 0.795$
+and $U = 1.018$. The two cases start the hand at different centers, so neither problem is a
+restriction of the other.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions
