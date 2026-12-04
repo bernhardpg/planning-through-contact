@@ -3,7 +3,10 @@ picks the sequence of states, and compares it with the restriction to a hand-pic
 
 The problem is that of cases.py with one finger, or with two if the first argument is --two-fingers.
 With two fingers, the graph also has the sets of couple_contact_faces, and the finger positions and
-hand-picked sequences are those of cases.py. Per case this prints the graph's bound L, MOSEK's
+hand-picked sequences are those of cases.py. The problem has none of allow_table_sliding,
+allow_table_sliding_while_turning and table_edge_x, so the graph has no states that slide, overhang
+or are lifted, and a case with a finger beyond the table's edge raises ValueError. Per case this
+prints the graph's bound L, MOSEK's
 status and reported solve time, the build wall time, the number of pairs per segment, and per
 candidate sequence the states, the restriction's cost and SNOPT's verdict and cost U. It also
 solves the restriction to the case's hand-picked sequence and SNOPT from it. It writes run.json in
@@ -63,7 +66,8 @@ class GraphCase(NamedTuple):
 
 def graph_cases(num_fingers: int) -> list[GraphCase]:
     """Returns the cases with one finger, which starts above the cube, or with the two fingers of
-    cases.py."""
+    cases.py. With two fingers, it also returns the cases of cases.py named in two_finger_only, with
+    one segment per state and with the corner states when a state rests on a corner."""
     one_finger = _one_finger_cases()
     if num_fingers == 1:
         return one_finger
@@ -73,7 +77,7 @@ def graph_cases(num_fingers: int) -> list[GraphCase]:
         "flip_onto_top_face": "flip_about_y",
         "rotate_about_corner_onto_face_0": "rotate_about_corner_onto_face_0",
     }
-    return [
+    mapped = [
         case._replace(
             num_segments=len(cases[source[case.name]].object_states),
             initial_finger_positions=cases[source[case.name]].initial_finger_positions,
@@ -81,6 +85,30 @@ def graph_cases(num_fingers: int) -> list[GraphCase]:
             hand_picked_finger_states=cases[source[case.name]].finger_states,
         )
         for case in one_finger
+    ]
+    two_finger_only = [
+        "pivot_onto_x_then_y",
+        "pivot_three_times_toward_x",
+        "pivot_by_45_degrees_onto_edge",
+        "pivot_onto_x_then_y_then_x",
+        "pivot_onto_x_then_rotate_about_corner",
+        "slide_along_y_then_pivot_onto_x",
+        "push_and_turn_by_90_degrees",
+        "push_over_table_edge_then_lift",
+        "rotate_about_corner_onto_face_2",
+    ]
+    return mapped + [
+        GraphCase(
+            case.name,
+            case.description,
+            len(case.object_states),
+            any(len(state.faces) == 3 for state in case.object_states),
+            case.initial_finger_positions,
+            case.target_pose,
+            case.object_states,
+            case.finger_states,
+        )
+        for case in (cases[name] for name in two_finger_only)
     ]
 
 
