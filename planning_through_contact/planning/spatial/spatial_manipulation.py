@@ -227,12 +227,13 @@ class SpatialManipulationProblem:
         return normal, float(self.half_extents[axis]), tangents
 
     def corners_on_faces(self, faces: tuple[int, ...]) -> list[int]:
-        """Returns the indices of the corners that lie on every face in faces."""
-        return [
-            c
-            for c, corner in enumerate(self.corners)
-            if all(np.isclose(self.face(i)[0] @ corner, self.face(i)[1]) for i in faces)
-        ]
+        """Returns the indices of the corners that lie on every face in faces.
+
+        Corner c is the entrywise product of s = CORNER_SIGNS[c] and the half extents h > 0. Let j
+        be the axis of face i, so that face i has the normal nᵢ = ±𝐞ⱼ and the plane nᵢᵀy = hⱼ. Then
+        the corner lies on face i exactly when nᵢᵀs = 1.
+        """
+        return [c for c, signs in enumerate(CORNER_SIGNS) if all(self.face(i)[0] @ signs == 1.0 for i in faces)]
 
 
 class ObjectState(NamedTuple):
@@ -541,6 +542,25 @@ def add_object_pose_constraints(
         prog.AddLinearConstraint((p + R @ problem.corners[c])[0] >= problem.table_edge_x)
 
 
+def add_object_knot_point_pose_constraints(
+    prog: MathematicalProgram,
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    pose: npt.NDArray[np.object_],
+    omit_redundant_equalities: bool,
+) -> None:
+    """Adds the constraints of add_object_segment_constraints on the pose (p, R) of one knot point:
+    −w ≤ p ≤ w, with w the workspace half width, those of add_object_pose_constraints, and those of
+    add_rotation_constraints on R, or only −1 ≤ R ≤ 1 entrywise if omit_redundant_equalities."""
+    R = pose[3:].reshape(3, 3)
+    if omit_redundant_equalities:
+        prog.AddBoundingBoxConstraint(-1, 1, R.flatten())
+    else:
+        add_rotation_constraints(prog, R)
+    prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, pose[:3])
+    add_object_pose_constraints(prog, problem, state, pose)
+
+
 def add_object_segment_constraints(
     prog: MathematicalProgram,
     problem: SpatialManipulationProblem,
@@ -583,12 +603,7 @@ def add_object_segment_constraints(
     weight = np.array([0.0, 0.0, -problem.mass * problem.gravity])
     for k, pose in enumerate(variables.poses):
         R = pose[3:].reshape(3, 3)
-        if omit_redundant_equalities:
-            prog.AddBoundingBoxConstraint(-1, 1, R.flatten())
-        else:
-            add_rotation_constraints(prog, R)
-        prog.AddBoundingBoxConstraint(-problem.workspace_half_width, problem.workspace_half_width, pose[:3])
-        add_object_pose_constraints(prog, problem, state, pose)
+        add_object_knot_point_pose_constraints(prog, problem, state, pose, omit_redundant_equalities)
         if k not in variables.knot_points_with_forces:
             continue
         with_table_force = variables.corners_with_table_forces(k)

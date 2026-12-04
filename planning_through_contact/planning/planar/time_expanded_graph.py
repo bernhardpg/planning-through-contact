@@ -41,6 +41,10 @@ from pydrake.solvers import (
 )
 from pydrake.symbolic import Variable
 
+# is_infeasible counts a linear row with no stored coefficient as infeasible when its bounds
+# exclude 0 by more than EMPTY_ROW_BOUND_TOL.
+EMPTY_ROW_BOUND_TOL = 1e-9
+
 
 class StateProgram(NamedTuple):
     """A state's variables in one segment, and a convex program over them.
@@ -107,19 +111,22 @@ def add_time_expanded_graph_relaxation(
 ) -> list[GraphEdge]:
     """Adds the relaxation of the module docstring to prog and returns the edges.
 
-    is_vertex(s, σ) says whether the vertex (s, σ) is allowed.
+    is_vertex(s, σ) says whether the vertex (s, σ) is allowed. state_programs needs an entry only
+    for each state σ with is_vertex(s, σ) true for some segment s.
     shared_entries maps a state's variables to (first, last), the entries at the segment's first
     and last instant that must agree across an edge. If given, initial_values fixes the first
     entries on source edges and final_values the last entries on target edges. Each fixes only as
     many leading entries as it has values.
     """
-    vertex_sets = {state: Spectrahedron(state_programs[state].convex_program) for state in states}
+    vertex_sets: dict[Hashable, Spectrahedron] = {}
 
     def new_copy(segment: int, state: Hashable, phi: object) -> VertexCopy:
         state_program = state_programs[state]
         scaled_variables = prog.NewContinuousVariables(
             state_program.convex_program.num_vars(), "z"
         )
+        if state not in vertex_sets:
+            vertex_sets[state] = Spectrahedron(state_program.convex_program)
         vertex_sets[state].AddPointInNonnegativeScalingConstraints(prog, scaled_variables, phi)
         return VertexCopy(segment, state, state_program, scaled_variables, phi)
 
@@ -382,7 +389,21 @@ def value_fixed_by_linear_equalities(
 
 
 def is_infeasible(prog: MathematicalProgram, options: SolverOptions) -> bool:
-    """Returns whether MOSEK reports prog infeasible."""
+    """Returns whether prog is infeasible:
+
+    - true, without calling MOSEK, when a constraint of prog.linear_constraints() has a row with no
+      stored coefficient and bounds that exclude 0 by more than EMPTY_ROW_BOUND_TOL, since no point
+      satisfies that row
+    - otherwise, whether MOSEK reports prog infeasible, or infeasible or unbounded
+    """
+    for binding in prog.linear_constraints():
+        evaluator = binding.evaluator()
+        A = evaluator.get_sparse_A().tocsr()
+        is_zero_row = np.diff(A.indptr) == 0
+        lower_bound, upper_bound = np.asarray(evaluator.lower_bound()), np.asarray(evaluator.upper_bound())
+        excludes_zero = (lower_bound > EMPTY_ROW_BOUND_TOL) | (upper_bound < -EMPTY_ROW_BOUND_TOL)
+        if np.any(is_zero_row & excludes_zero):
+            return True
     solution_result = MosekSolver().Solve(prog, solver_options=options).get_solution_result()
     return solution_result in (
         SolutionResult.kInfeasibleConstraints,

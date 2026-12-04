@@ -93,6 +93,14 @@ RIDGE = 1e-10
 # status unknown on programs with such entries. With D_i ≤ 1, the coordinate is at least the
 # variable's value.
 D_MAX = 1.0
+# The number of (row, pair of rows) entries computed at once in the search for implied rows.
+IMPLIED_ROWS_BLOCK_ENTRIES = 2_000_000
+# The relative tolerance on the squared residual of a row on a pair of rows, below which the row
+# and pair are tested for an implied row.
+CANDIDATE_TOL = 1e-8
+# Two rows count as parallel when g_bb g_cc − g_bc² ≤ PARALLEL_TOL g_bb g_cc, with g_xy the inner
+# product of rows x and y.
+PARALLEL_TOL = 1e-10
 
 
 class QuadraticCostPart(NamedTuple):
@@ -102,6 +110,14 @@ class QuadraticCostPart(NamedTuple):
     Q: npt.NDArray[np.float64]
     b: npt.NDArray[np.float64]
     c: float
+
+
+class Quadratic(NamedTuple):
+    """The function ½ x_colsᵀ Q x_cols + bᵀ x_cols."""
+
+    cols: npt.NDArray[np.int_]
+    Q: npt.NDArray[np.float64]
+    b: npt.NDArray[np.float64]
 
 
 class SecondMoments(NamedTuple):
@@ -222,12 +238,15 @@ def make_relaxation_and_second_moments(
     cost = np.zeros(num_z)
     constant = 0.0
     convex_parts = []
+    lifted_parts = []
     for part in cost_parts:
         constant += part.c
         if needed[part.cols].any():
-            cost += _lift_quadratic(part.cols, part.Q, part.b, groups, owner, num_z)
+            lifted_parts.append(Quadratic(part.cols, part.Q, part.b))
         else:
             convex_parts.append(part)
+    if lifted_parts:
+        cost += _lift_quadratics(lifted_parts, groups, owner, num_z).sum(axis=0)
     for binding in prog.linear_costs():
         e = binding.evaluator()
         np.add.at(cost, _columns(binding, index), e.a())
@@ -274,7 +293,10 @@ class _Rows:
 
     def __init__(self, num_z: int):
         self.num_z = num_z
-        self.blocks: dict[bool, list[scipy.sparse.csr_matrix]] = {True: [], False: []}
+        # For equality and inequality rows: the row, column and value of every nonzero
+        # coefficient, in blocks, and the number of rows so far.
+        self.nonzeros: dict[bool, tuple[list, list, list]] = {True: ([], [], []), False: ([], [], [])}
+        self.num_rows = {True: 0, False: 0}
         self.rhs: dict[bool, list[npt.NDArray[np.float64]]] = {True: [], False: []}
 
     def add(
@@ -285,12 +307,21 @@ class _Rows:
         equality: bool,
     ) -> None:
         """Adds the rows coefficients z[cols] = rhs, or ≥ rhs if equality is false."""
-        mat = scipy.sparse.csr_matrix(np.atleast_2d(coefficients))
-        mat = scipy.sparse.csr_matrix(
-            (mat.data, cols[mat.indices], mat.indptr), shape=(mat.shape[0], self.num_z)
-        )
-        self.blocks[equality].append(mat)
+        coefficients = np.atleast_2d(coefficients)
+        nonzero_rows, nonzero_columns = np.nonzero(coefficients)
+        rows, columns, values = self.nonzeros[equality]
+        rows.append(nonzero_rows + self.num_rows[equality])
+        columns.append(cols[nonzero_columns])
+        values.append(coefficients[nonzero_rows, nonzero_columns])
+        self.num_rows[equality] += coefficients.shape[0]
         self.rhs[equality].append(np.atleast_1d(rhs))
+
+    def matrix(self, equality: bool) -> scipy.sparse.csr_matrix:
+        """Returns the coefficients of the equality rows, or of the inequality rows, over z."""
+        rows, columns, values = (np.concatenate(parts) for parts in self.nonzeros[equality])
+        return scipy.sparse.csr_matrix(
+            (values, (rows, columns)), shape=(self.num_rows[equality], self.num_z)
+        )
 
     def add_to(self, relaxation: MathematicalProgram, z: npt.NDArray[np.object_]) -> None:
         """Adds the rows to relaxation, after these steps:
@@ -302,9 +333,9 @@ class _Rows:
         - Each other row is scaled to a largest absolute coefficient of 1.
         """
         for equality in (True, False):
-            if not self.blocks[equality]:
+            if not self.rhs[equality]:
                 continue
-            M = scipy.sparse.vstack(self.blocks[equality]).tocsr()
+            M = self.matrix(equality)
             b = np.concatenate(self.rhs[equality])
             M.data[np.abs(M.data) < ZERO_COEFFICIENT] = 0.0
             M.eliminate_zeros()
@@ -312,7 +343,7 @@ class _Rows:
             # A zero row is 0 = b or 0 ≥ b, which holds when |b| ≤ RANK_TOL or b ≤ RANK_TOL.
             holds_at_zero = (np.abs(b) <= RANK_TOL) if equality else (b <= RANK_TOL)
             kept = (scale > 0) | ~holds_at_zero
-            if not equality and self.blocks[True]:
+            if not equality and self.rhs[True]:
                 kept &= ~self._find_constant_rows_that_hold(M, b)
             scale[scale == 0] = 1.0
             M = (scipy.sparse.diags(1.0 / scale[kept]) @ M[kept]).tocsr()
@@ -334,22 +365,81 @@ class _Rows:
         M[r] z*. The row counts as constant when every entry of M[r] − M[r] V Vᵀ is at most
         RANK_TOL · max(1, maxⱼ |M[r, j]|), and as holding when M[r] z* ≥ b[r] − RANK_TOL ·
         max(1, |b[r]|).
+
+        The rank counts the singular values of E greater than RANK_TOL · max(1, σ₀), with σ₀ the
+        largest. U, Σ and V are assembled from the singular value decompositions of the blocks of
+        E, the connected components of the graph that links row i and column j when E[i, j] ≠ 0.
         """
-        E = scipy.sparse.vstack(self.blocks[True]).toarray()
+        E = self.matrix(True)
         e = np.concatenate(self.rhs[True])
-        # NOTE: The divide-and-conquer SVD that np.linalg.svd uses fails to converge on some of
-        # these matrices, and the QR-iteration one does not.
-        U, singular_values, Vt = scipy.linalg.svd(E, full_matrices=False, lapack_driver="gesvd")
-        rank = _rank(singular_values)
-        V = Vt[:rank].T
+        num_columns = self.num_z
+        blocks = _svd_by_blocks(E)
+        largest = max((block.singular_values[0] for block in blocks if len(block.singular_values)), default=0.0)
+        V_parts = []
+        z_star = np.zeros(num_columns)
+        for block in blocks:
+            rank = _rank(block.singular_values, largest)
+            V_block = block.Vt[:rank].T
+            V_part = np.zeros((num_columns, rank))
+            V_part[block.columns] = V_block
+            V_parts.append(V_part)
+            # z* = V Σ⁻¹ Uᵀ e
+            z_star[block.columns] += V_block @ ((block.U[:, :rank].T @ e[block.rows]) / block.singular_values[:rank])
+        V = np.hstack(V_parts) if V_parts else np.zeros((num_columns, 0))
         M_dense = M.toarray()
         residual = M_dense - (M_dense @ V) @ V.T
         largest_coefficient = np.maximum(np.abs(M_dense).max(axis=1), 1.0)
         is_constant = np.abs(residual).max(axis=1) <= RANK_TOL * largest_coefficient
         values = np.full(len(b), -np.inf)
-        z_star = V @ ((U[:, :rank].T @ e) / singular_values[:rank])  # z* = V Σ⁻¹ Uᵀ e
         values[is_constant] = M_dense[is_constant] @ z_star
         return is_constant & (values >= b - RANK_TOL * np.maximum(1.0, np.abs(b)))
+
+
+class _BlockSvd(NamedTuple):
+    """The singular value decomposition E[rows][:, columns] = U diag(singular_values) Vt of one
+    block of a matrix E."""
+
+    rows: npt.NDArray[np.int_]
+    columns: npt.NDArray[np.int_]
+    U: npt.NDArray[np.float64]
+    singular_values: npt.NDArray[np.float64]
+    Vt: npt.NDArray[np.float64]
+
+
+def _svd_by_blocks(E: scipy.sparse.csr_matrix) -> list[_BlockSvd]:
+    """Returns the singular value decompositions of the blocks of E.
+
+    Let the graph of E have the rows and the columns of E as nodes, and an edge between row i and
+    column j when E[i, j] ≠ 0. Each connected component of this graph with at least one row and
+    one column gives one block, E restricted to the component's rows and columns. E is block
+    diagonal after permuting its rows and columns, so:
+
+    - the singular values of E are those of the blocks, plus zeros
+    - the right singular vectors of E with nonzero singular values are those of the blocks, with
+      each block's vectors placed in the block's columns and zero elsewhere
+
+    Each block is decomposed with the divide-and-conquer SVD (gesdd), or with the QR-iteration SVD
+    (gesvd) when gesdd fails to converge.
+    """
+    num_rows, _ = E.get_shape()
+    graph = scipy.sparse.bmat([[None, E], [E.T, None]], format="csr")
+    num_components, component = scipy.sparse.csgraph.connected_components(graph, directed=False)
+
+    def nodes_by_component(components: npt.NDArray[np.int_]) -> list[npt.NDArray[np.int_]]:
+        order = np.argsort(components, kind="stable")
+        return np.split(order, np.cumsum(np.bincount(components, minlength=num_components))[:-1])
+
+    blocks = []
+    for rows, columns in zip(nodes_by_component(component[:num_rows]), nodes_by_component(component[num_rows:])):
+        if len(rows) == 0 or len(columns) == 0:
+            continue
+        E_block = E[rows][:, columns].toarray()
+        try:
+            U, singular_values, Vt = scipy.linalg.svd(E_block, full_matrices=False, lapack_driver="gesdd")
+        except np.linalg.LinAlgError:
+            U, singular_values, Vt = scipy.linalg.svd(E_block, full_matrices=False, lapack_driver="gesvd")
+        blocks.append(_BlockSvd(rows, columns, U, singular_values, Vt))
+    return blocks
 
 
 class Group:
@@ -662,12 +752,14 @@ def _columns(binding: Binding, index: dict[int, int]) -> npt.NDArray[np.int_]:
     return np.array([index[v.get_id()] for v in binding.variables()], dtype=int)
 
 
-def _rank(s: npt.NDArray[np.float64]) -> int:
-    """Returns the number of singular values or pivots in s, sorted by decreasing magnitude, that
-    are greater than RANK_TOL · max(1, |s₀|)."""
+def _rank(s: npt.NDArray[np.float64], largest: float | None = None) -> int:
+    """Returns the number of singular values or pivots in s that are greater than
+    RANK_TOL · max(1, |largest|). If largest is None, it is s₀, for s sorted by decreasing
+    magnitude."""
     if len(s) == 0:
         return 0
-    return int(np.sum(np.abs(s) > RANK_TOL * max(1.0, abs(s[0]))))
+    top = s[0] if largest is None else largest
+    return int(np.sum(np.abs(s) > RANK_TOL * max(1.0, abs(top))))
 
 
 def _upper_triangle_coefficients(
@@ -804,45 +896,47 @@ def _find_bounds_implied_by_second_moments(
     A = G[:, 1:]
     is_nonzero = A != 0
     implied = np.zeros(len(G), dtype=bool)
-    for r in np.flatnonzero(is_nonzero.sum(axis=1) == 1):
-        i = int(np.flatnonzero(is_nonzero[r])[0])
-        if not has_bound_row[i]:
-            continue
-        # With a = A[r, i] and c = G[r, 0], the row is a x_i ≥ −c, so x_i ≥ −c / a if a > 0 and
-        # x_i ≤ −c / a if a < 0.
-        bound = -G[r, 0] / A[r, i]
-        tolerance = RANK_TOL * max(1.0, abs(bound))
-        if A[r, i] > 0:
-            implied[r] = bound <= lower[i] + tolerance
-        else:
-            implied[r] = bound >= upper[i] - tolerance
+    rows = np.flatnonzero(is_nonzero.sum(axis=1) == 1)
+    variables = is_nonzero[rows].argmax(axis=1)
+    rows, variables = rows[has_bound_row[variables]], variables[has_bound_row[variables]]
+    # With a = A[r, i] and c = G[r, 0], the row is a x_i ≥ −c, so x_i ≥ −c / a if a > 0 and
+    # x_i ≤ −c / a if a < 0.
+    a = A[rows, variables]
+    bound = -G[rows, 0] / a
+    tolerance = RANK_TOL * np.maximum(1.0, np.abs(bound))
+    implied[rows] = np.where(a > 0, bound <= lower[variables] + tolerance, bound >= upper[variables] - tolerance)
     return implied
 
 
-def _lift_quadratic(
-    cols: npt.NDArray[np.int_],
-    Q: npt.NDArray[np.float64],
-    b: npt.NDArray[np.float64],
+def _lift_quadratics(
+    quadratics: list[Quadratic],
     groups: list[Group],
     owner: dict[tuple[int, int], int],
     num_z: int,
 ) -> npt.NDArray[np.float64]:
-    """Returns the row over z of ½ x_colsᵀ Q x_cols + bᵀ x_cols, with each monomial x_i x_j read
-    from the moment matrix of the group owner[(i, j)], i ≤ j."""
-    row = np.zeros(num_z)
-    np.add.at(row, cols, b)
-    per_group: dict[int, npt.NDArray[np.float64]] = {}
-    for a, i in enumerate(cols):
-        for c, j in enumerate(cols):
-            if Q[a, c] == 0:
-                continue
+    """Returns, for each quadratic of quadratics, its row over z, with each monomial x_i x_j read
+    from the moment matrix of the group owner[(i, j)], i ≤ j. The rows are stacked in the order of
+    quadratics."""
+    out = np.zeros((len(quadratics), num_z))
+    per_group: dict[int, tuple[list[int], list[npt.NDArray[np.float64]]]] = {}
+    for k, (cols, Q, b) in enumerate(quadratics):
+        np.add.at(out[k], cols, b)
+        local: dict[int, npt.NDArray[np.float64]] = {}
+        for a, c in zip(*np.nonzero(Q)):
+            i, j = int(cols[a]), int(cols[c])
             o = owner[(i, j) if i <= j else (j, i)]
             group = groups[o]
-            C = per_group.setdefault(o, np.zeros((1 + group.m, 1 + group.m)))
+            C = local.get(o)
+            if C is None:
+                C = local[o] = np.zeros((1 + group.m, 1 + group.m))
             C[1 + group.pos[i], 1 + group.pos[j]] += 0.5 * Q[a, c]
-    for o, C in per_group.items():
-        row[groups[o].s_cols()] += groups[o].reduce(0.5 * (C + C.T))
-    return row
+        for o, C in local.items():
+            rows, matrices = per_group.setdefault(o, ([], []))
+            rows.append(k)
+            matrices.append(0.5 * (C + C.T))
+    for o, (rows, matrices) in per_group.items():
+        out[np.array(rows)[:, None], groups[o].s_cols()[None, :]] += groups[o].reduce_many(np.stack(matrices))
+    return out
 
 
 def _add_quadratic_constraints(
@@ -853,19 +947,40 @@ def _add_quadratic_constraints(
     owner: dict[tuple[int, int], int],
 ) -> None:
     """Adds every quadratic constraint lb ≤ ½ xᵀQx + bᵀx ≤ ub of prog as rows over z."""
+    bindings = prog.quadratic_constraints()
+    if not bindings:
+        return
+    evaluators: list[QuadraticConstraint] = [binding.evaluator() for binding in bindings]
+    lifted = _lift_quadratics(
+        [
+            Quadratic(_columns(binding, index), np.asarray(e.Q()), np.asarray(e.b()))
+            for binding, e in zip(bindings, evaluators)
+        ],
+        groups,
+        owner,
+        rows.num_z,
+    )
+    lo = np.array([e.lower_bound()[0] for e in evaluators])
+    hi = np.array([e.upper_bound()[0] for e in evaluators])
     all_z = np.arange(rows.num_z)
-    for binding in prog.quadratic_constraints():
-        e: QuadraticConstraint = binding.evaluator()
-        cols = _columns(binding, index)
-        row = _lift_quadratic(cols, np.asarray(e.Q()), e.b(), groups, owner, rows.num_z)
-        lo, hi = e.lower_bound()[0], e.upper_bound()[0]
-        if lo == hi:
-            rows.add(row, np.array([lo]), all_z, equality=True)
-            continue
-        if np.isfinite(lo):
-            rows.add(row, np.array([lo]), all_z, equality=False)
-        if np.isfinite(hi):
-            rows.add(-row, np.array([-hi]), all_z, equality=False)
+    is_equality = lo == hi
+    if is_equality.any():
+        rows.add(lifted[is_equality], lo[is_equality], all_z, equality=True)
+    # The rows (row, rhs) of row ≥ rhs, in the order of the constraints, with the row of a finite
+    # lower bound before the row of a finite upper bound.
+    inequalities = [
+        (sign * lifted[k], sign * bound)
+        for k in np.flatnonzero(~is_equality)
+        for sign, bound in ((1.0, lo[k]), (-1.0, hi[k]))
+        if np.isfinite(bound)
+    ]
+    if inequalities:
+        rows.add(
+            np.array([row for row, _ in inequalities]),
+            np.array([rhs for _, rhs in inequalities]),
+            all_z,
+            equality=False,
+        )
 
 
 def _add_convex_quadratic_cost(
@@ -905,25 +1020,156 @@ def _find_implied_rows(R: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
     b, c ≠ a. Then R[a] (1, u) ≥ 0 holds whenever R[b] (1, u) ≥ 0 and R[c] (1, u) ≥ 0, since
     𝐞₀ (1, u) = 1. Rows are checked in order, and a row found implied does not imply later rows, so
     of two equal rows one stays.
+
+    The test of a row a and a pair (b, c) takes the least squares λ of R[a] on [R[b] R[c] 𝐞₀] and
+    checks λ > −RANK_TOL and |λ₁ R[b] + λ₂ R[c] + λ₀ 𝐞₀ − R[a]| < RANK_TOL entrywise. The test runs
+    only on the rows and pairs that _find_implied_row_candidates returns.
     """
-    m, k = R.shape
+    m, _ = R.shape
     if m < 3:
         return np.zeros(m, dtype=bool)
-    b_idx, c_idx = np.triu_indices(m, k=1)
-    e0 = np.zeros((len(b_idx), k))
-    e0[:, 0] = 1.0
-    basis = np.stack([R[b_idx], R[c_idx], e0], axis=2)  # pairs × k × 3
-    # lam[a, p] = (λ₁, λ₂, λ₀) for row a and pair p, rows × pairs × 3
-    lam = (np.linalg.pinv(basis) @ R.T).transpose(2, 0, 1)
-    # combinations[a, p] = λ₁ R[b] + λ₂ R[c] + λ₀ 𝐞₀, rows × pairs × k
-    combinations = (basis @ lam.transpose(1, 2, 0)).transpose(2, 0, 1)
-    residual = np.abs(combinations - R[:, None, :]).max(axis=2)
-    is_combination = np.all(lam > -RANK_TOL, axis=2) & (residual < RANK_TOL)
+    pairs = _row_pairs(R)
+    a, p = _find_implied_row_candidates(pairs)
+    is_combination = _is_nonnegative_combination(R, pairs, a, p)
+    a, p = a[is_combination], p[is_combination]
+    order = np.argsort(a, kind="stable")
+    a, p = a[order], p[order]
+    starts = np.searchsorted(a, np.arange(m + 1))
     implied = np.zeros(m, dtype=bool)
-    for a in range(m):
-        usable = ~implied[b_idx] & ~implied[c_idx] & (b_idx != a) & (c_idx != a)
-        implied[a] = bool(np.any(is_combination[a] & usable))
+    for row in range(m):
+        pairs_of_row = p[starts[row] : starts[row + 1]]
+        implied[row] = bool(np.any(~implied[pairs.b[pairs_of_row]] & ~implied[pairs.c[pairs_of_row]]))
     return implied
+
+
+class _RowPairs(NamedTuple):
+    """The pairs (b, c), b < c, of the rows of a matrix R, and the Gram matrix of R without its first
+    column.
+
+    Let U be R without its first column and g_xy = U[x]·U[y]. Per pair:
+
+    - g_bb, g_cc and g_bc are the inner products of U[b] and U[c]
+    - det = g_bb g_cc − g_bc²
+    - is_parallel is true when det ≤ PARALLEL_TOL g_bb g_cc
+    """
+
+    b: npt.NDArray[np.int_]
+    c: npt.NDArray[np.int_]
+    gram: npt.NDArray[np.float64]
+
+    @property
+    def g_bb(self) -> npt.NDArray[np.float64]:
+        return self.gram[self.b, self.b]
+
+    @property
+    def g_cc(self) -> npt.NDArray[np.float64]:
+        return self.gram[self.c, self.c]
+
+    @property
+    def g_bc(self) -> npt.NDArray[np.float64]:
+        return self.gram[self.b, self.c]
+
+    @property
+    def det(self) -> npt.NDArray[np.float64]:
+        return self.g_bb * self.g_cc - self.g_bc**2
+
+    @property
+    def is_parallel(self) -> npt.NDArray[np.bool_]:
+        return self.det <= PARALLEL_TOL * self.g_bb * self.g_cc
+
+
+def _row_pairs(R: npt.NDArray[np.float64]) -> _RowPairs:
+    """Returns the pairs of the rows of R, with the Gram matrix of R without its first column."""
+    b, c = np.triu_indices(len(R), k=1)
+    U = R[:, 1:]
+    return _RowPairs(b, c, U @ U.T)
+
+
+def _find_implied_row_candidates(
+    pairs: _RowPairs,
+) -> tuple[npt.NDArray[np.int_], npt.NDArray[np.int_]]:
+    """Returns the rows a and indices p into pairs, with a not in the pair p = (b, c), for which
+    U[a] is close to the span of U[b] and U[c].
+
+    Let U be R without its first column and g_xy = U[x]·U[y]. Let λ₁, λ₂, λ₀ be the least squares
+    coefficients of R[a] on R[b], R[c], 𝐞₀. λ₀ matches the first column exactly, so λ₁, λ₂ are
+    those of U[a] on U[b], U[c]. The rows and pairs returned are:
+
+    - for a pair whose U[b], U[c] are not parallel, each row a whose squared residual on U[b],
+      U[c], (g_aa det − g_cc g_ba² + 2 g_bc g_ba g_ca − g_bb g_ca²) / det, is below
+      CANDIDATE_TOL · max(1, g_aa)
+    - for a pair whose U[b], U[c] are parallel, each row a with g_ba² ≥ (1 − CANDIDATE_TOL) g_bb g_aa,
+      that is with U[a] parallel to U[b] up to CANDIDATE_TOL, or with g_aa < CANDIDATE_TOL
+
+    A row a and pair with |λ₁ R[b] + λ₂ R[c] + λ₀ 𝐞₀ − R[a]| < RANK_TOL entrywise have a squared
+    residual of at most k RANK_TOL², with k the number of columns, far below CANDIDATE_TOL. They
+    are returned unless rounding errors in the residual above exceed this gap.
+    """
+    gram_diagonal = np.diag(pairs.gram)
+    rows, indices = [], []
+    independent = np.flatnonzero(~pairs.is_parallel)
+    b, c = pairs.b[independent], pairs.c[independent]
+    g_bb, g_cc = pairs.g_bb[independent, None], pairs.g_cc[independent, None]
+    g_bc, det = pairs.g_bc[independent, None], pairs.det[independent, None]
+    num_rows = len(gram_diagonal)
+    rows_per_block = max(1, IMPLIED_ROWS_BLOCK_ENTRIES // max(1, len(independent)))
+    for start in range(0, num_rows, rows_per_block):
+        block = slice(start, min(num_rows, start + rows_per_block))
+        g_ba, g_ca = pairs.gram[b, block], pairs.gram[c, block]
+        explained = g_cc * g_ba**2 - 2 * g_bc * g_ba * g_ca + g_bb * g_ca**2
+        g_aa = gram_diagonal[None, block]
+        p, a = np.nonzero(g_aa * det - explained < CANDIDATE_TOL * np.maximum(1.0, g_aa) * det)
+        rows.append(start + a)
+        indices.append(independent[p])
+    parallel = np.flatnonzero(pairs.is_parallel)
+    g_ba = pairs.gram[pairs.b[parallel]]
+    p, a = np.nonzero(
+        (g_ba**2 >= (1 - CANDIDATE_TOL) * pairs.g_bb[parallel, None] * gram_diagonal[None, :])
+        | (gram_diagonal[None, :] < CANDIDATE_TOL)
+    )
+    rows.append(a)
+    indices.append(parallel[p])
+    a, p = np.concatenate(rows), np.concatenate(indices)
+    not_in_pair = (pairs.b[p] != a) & (pairs.c[p] != a)
+    return a[not_in_pair], p[not_in_pair]
+
+
+def _is_nonnegative_combination(
+    R: npt.NDArray[np.float64], pairs: _RowPairs, a: npt.NDArray[np.int_], p: npt.NDArray[np.int_]
+) -> npt.NDArray[np.bool_]:
+    """Returns, for each row a[i] and the pair (b, c) = p[i], whether the least squares λ of R[a[i]]
+    on [R[b] R[c] 𝐞₀] has λ > −RANK_TOL and |λ₁ R[b] + λ₂ R[c] + λ₀ 𝐞₀ − R[a[i]]| < RANK_TOL
+    entrywise.
+
+    - For a pair whose U[b], U[c] are not parallel, λ₁, λ₂ (lam_b, lam_c) are the least squares
+      solution in closed form from the Gram matrix, and λ₀ = R[a, 0] − λ₁ R[b, 0] − λ₂ R[c, 0].
+    - For a pair whose U[b], U[c] are parallel, λ comes from the pseudo-inverse of [R[b] R[c] 𝐞₀].
+    """
+    k = R.shape[1]
+    is_combination = np.zeros(len(a), dtype=bool)
+    b, c = pairs.b[p], pairs.c[p]
+    parallel = pairs.is_parallel[p]
+    if (~parallel).any():
+        ai, bi, ci, pi = a[~parallel], b[~parallel], c[~parallel], p[~parallel]
+        det = pairs.det[pi]
+        lam_b = (pairs.g_cc[pi] * pairs.gram[bi, ai] - pairs.g_bc[pi] * pairs.gram[ci, ai]) / det
+        lam_c = (pairs.g_bb[pi] * pairs.gram[ci, ai] - pairs.g_bc[pi] * pairs.gram[bi, ai]) / det
+        combination = lam_b[:, None] * R[bi] + lam_c[:, None] * R[ci]
+        lam_0 = R[ai, 0] - combination[:, 0]
+        combination[:, 0] += lam_0
+        residual = np.abs(combination - R[ai]).max(axis=1)
+        is_combination[~parallel] = (
+            (lam_b > -RANK_TOL) & (lam_c > -RANK_TOL) & (lam_0 > -RANK_TOL) & (residual < RANK_TOL)
+        )
+    if parallel.any():
+        ai, bi, ci = a[parallel], b[parallel], c[parallel]
+        e0 = np.zeros((len(ai), k))
+        e0[:, 0] = 1.0
+        basis = np.stack([R[bi], R[ci], e0], axis=2)  # candidates × k × 3
+        lam = (np.linalg.pinv(basis) @ R[ai][:, :, None])[:, :, 0]
+        residual = np.abs((basis @ lam[:, :, None])[:, :, 0] - R[ai]).max(axis=1)
+        is_combination[parallel] = np.all(lam > -RANK_TOL, axis=1) & (residual < RANK_TOL)
+    return is_combination
 
 
 def _pairs_in_one_constraint(

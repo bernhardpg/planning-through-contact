@@ -50,12 +50,13 @@ The graphs also leave out pairs and add constraints, and each holds in every pla
 # _finger_segment_bounds_program, _value_fixed_in_all, _contact_face, _finger_states_per_segment)
 # into one module that both use.
 
+import contextlib
 import itertools
 import logging
 import time
 from concurrent.futures import Executor, ProcessPoolExecutor
 from functools import partial
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Hashable, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -111,6 +112,7 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
     add_distance_to_object_cost,
     add_finger_table_constraint,
     add_free_constraints,
+    add_object_knot_point_pose_constraints,
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
@@ -124,6 +126,13 @@ from planning_through_contact.planning.spatial.spatial_manipulation import (
 )
 
 NUM_FACES = 6
+# MOSEK's value of MSK_IPAR_INTPNT_ORDER_METHOD that tries graph partitioning to order the
+# interior point factorization.
+MOSEK_ORDER_METHOD_TRY_GRAPHPAR = 3
+# The number of entries of a pose (p, R): 3 for p and 9 for R.
+POSE_SIZE = 12
+# The largest violation of a linear equality on a fixed pose that counts as satisfied.
+POSE_EQUALITY_TOL = 1e-6
 
 _logger = logging.getLogger(__name__)
 
@@ -411,6 +420,7 @@ def plan(
     # MOSEK's presolve eliminator can return a solution of prog that MOSEK reports optimal but
     # that violates linear equality constraints.
     options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_INTPNT_ORDER_METHOD", MOSEK_ORDER_METHOD_TRY_GRAPHPAR)
     result = MosekSolver().Solve(prog, solver_options=options)
     rounding_start = time.time()
     paths = paths_from_pair_weights(
@@ -595,7 +605,8 @@ def plan_object_states_then_fingers(
     contact face sets when there are several fingers, and num_sampled_paths sampled sequences. The
     sequences tried share one program cache, so a program that several of them need is built once,
     and round in a pool of num_rounding_processes processes, each solving its restrictions with
-    num_mosek_threads MOSEK threads. The best rounded plan sets the upper bound.
+    num_mosek_threads MOSEK threads. If num_rounding_processes is 1, the sequences round in the
+    calling process. The best rounded plan sets the upper bound.
 
     After each sequence, the box graph gets the constraint Σₑ φₑ ≤ T, over the T + 1 edges e of the
     sequence's path from the source to the target. It holds for every plan with other box states,
@@ -634,7 +645,10 @@ def plan_object_states_then_fingers(
     first_plan_time: float | None = None
     root: ObjectGraphResult | None = None
     program_cache: dict = {}
-    with ProcessPoolExecutor(num_rounding_processes) as rounding_executor:
+    pool = (
+        contextlib.nullcontext(None) if num_rounding_processes == 1 else ProcessPoolExecutor(num_rounding_processes)
+    )
+    with pool as rounding_executor:
         while True:
             coarse_start = time.time()
             result = MosekSolver().Solve(relaxation.prog, solver_options=relaxation.options)
@@ -809,8 +823,9 @@ def _object_graph_relaxation(
     graph_start = time.time()
     prog = MathematicalProgram()
     object_states = all_object_states(problem, include_corner_states)
-    object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
-    object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
+    object_initial_states, object_final_states = _object_initial_and_final_states(
+        problem, object_states, initial_pose, target_pose, object_state_sequence
+    )
 
     def object_vertices_on_paths(is_vertex: Callable[[int, ObjectState], bool]) -> list[list]:
         return vertices_on_paths(
@@ -823,9 +838,9 @@ def _object_graph_relaxation(
             and (object_state_sequence is None or state == object_state_sequence[segment]),
         )
 
-    set_programs = _object_set_programs_by_segment(
+    set_programs, object_vertices = _object_set_programs_by_segment(
         problem,
-        object_vertices_on_paths(lambda segment, state: True),
+        object_vertices_on_paths,
         object_states,
         num_segments,
         n,
@@ -834,7 +849,6 @@ def _object_graph_relaxation(
         target_pose,
         num_mosek_threads,
     )
-    object_vertices = object_vertices_on_paths(lambda segment, state: (None, state) in set_programs[segment])
     if not all(object_vertices):
         raise NoPathThroughGraphsError(
             "No path from an initial state to a final state of the box's graph has, in every "
@@ -844,7 +858,7 @@ def _object_graph_relaxation(
         prog,
         object_states,
         num_segments,
-        {state: _object_segment_bounds_program(problem, state, n) for state in object_states},
+        _object_bounds_programs(problem, object_vertices, n),
         lambda state: object_next_states(state, object_states),
         object_initial_states,
         object_final_states,
@@ -860,6 +874,7 @@ def _object_graph_relaxation(
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
     # As in plan, MOSEK's presolve eliminator can break linear equalities.
     options.SetOption(MosekSolver.id(), "MSK_IPAR_PRESOLVE_ELIMINATOR_MAX_NUM_TRIES", 0)
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_INTPNT_ORDER_METHOD", MOSEK_ORDER_METHOD_TRY_GRAPHPAR)
     return _ObjectGraphRelaxation(prog, options, object_edges, num_sets, time.time() - graph_start)
 
 
@@ -980,7 +995,7 @@ def _friction_pyramid_vertices(problem: SpatialManipulationProblem, face_idx: in
 
 def _object_set_programs_by_segment(
     problem: SpatialManipulationProblem,
-    object_vertices: list[list[ObjectState]],
+    object_vertices_on_paths: Callable[[Callable[[int, ObjectState], bool]], list[list[ObjectState]]],
     object_states: list[ObjectState],
     num_segments: int,
     n: int,
@@ -988,24 +1003,48 @@ def _object_set_programs_by_segment(
     initial_pose: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
     num_mosek_threads: int,
-) -> list[dict[tuple[ObjectState | None, ObjectState], StateProgram]]:
+) -> tuple[list[dict[tuple[ObjectState | None, ObjectState], StateProgram]], list[list[ObjectState]]]:
     """Returns, per segment s, the relaxed programs of _object_set_nonconvex_program whose set MOSEK
-    does not report infeasible.
+    does not report infeasible, and the box graph's vertices per segment.
 
-    The candidate states of segment 0 are object_vertices[0]. The candidate states of segment
-    s > 0 are the states of object_vertices[s] that are next states of a state o whose program
-    (None, o) was returned for segment s − 1. Segment s has:
+    Let object_vertices be object_vertices_on_paths with every state allowed in every segment.
+    The candidate states are:
 
-    - the program of each candidate state o′, keyed (None, o′)
-    - the program of each edge o → o′ from such a state o to a candidate state o′ ≠ o, keyed (o, o′)
+    - in segment 0, the states of object_vertices[0]
+    - in segment s > 0, the states of object_vertices[s] that are next states of a state o whose
+      program (None, o) segment s − 1 has
 
-    For every plan whose box state oₛ in segment s is in object_vertices[s] for every s, the program
-    (None, oₛ) is returned, and so is (oₛ₋₁, oₛ) when oₛ ≠ oₛ₋₁. The plan's values meet the
-    constraints of (None, oₛ) and (oₛ₋₁, oₛ), so the relaxations of these programs are feasible.
-    So (None, oₛ) is returned once oₛ is a candidate state, and (oₛ₋₁, oₛ) once, in addition,
-    (None, oₛ₋₁) was returned for segment s − 1. The state o₀ is a candidate state. If (None, oₛ₋₁)
-    is returned, then oₛ, a next state of oₛ₋₁, is a candidate state. By induction over s, oₛ is a
-    candidate state in every segment.
+    Segment s has the program of each candidate state o′, keyed (None, o′). Let Vₛ be the states of
+    segment s that object_vertices_on_paths returns when it allows only the states with a program
+    (None, o′). Segment s + 1 has the program of each edge o → o′ from a state o of Vₛ to a next
+    state o′ ≠ o that can reach the target in segment s + 1, keyed (o, o′). Going from the last
+    segment back to the first, a state o of Vₛ can reach the target when:
+
+    - s is the last segment, or
+    - o is in Vₛ₊₁ and can reach the target in segment s + 1, or
+    - segment s + 1 has the program (o, o′) for a next state o′ ≠ o that can reach the target in
+      segment s + 1
+
+    Going forward, a state o′ of Vₛ that can reach the target is reachable from the source when:
+
+    - s = 0, or
+    - o′ is reachable from the source in segment s − 1, or
+    - segment s has the program (o, o′) for a state o reachable from the source in segment s − 1
+
+    The vertices are the states of Vₛ that can reach the target and are reachable from the source.
+    Each other state of Vₛ is on no path of the box graph from the source to the target whose edges
+    all have a program.
+
+    For every plan whose box state oₛ in segment s is in object_vertices[s] for every s, the
+    program (None, oₛ) is returned, so is (oₛ₋₁, oₛ) when oₛ ≠ oₛ₋₁, and oₛ is a vertex:
+
+    - The plan's values meet the constraints of these programs, so their relaxations are feasible.
+    - o₀ is a candidate state. If (None, oₛ₋₁) is returned, then oₛ, a next state of oₛ₋₁, is a
+      candidate state, so (None, oₛ) is returned. By induction over s, (None, oₛ) is returned for
+      every s, so the plan's path has only allowed states and oₛ is in Vₛ in every segment.
+    - Going back from the last segment, oₛ₋₁ can reach the target when oₛ can, since oₛ₋₁ = oₛ or
+      the program (oₛ₋₁, oₛ) is built and returned. Going forward from segment 0, oₛ is reachable
+      from the source when oₛ₋₁ is, for the same reason.
 
     The wrench set of a program is the segment's set for face i when o′ is flat on face i and does
     not overhang, and the set for no face otherwise.
@@ -1016,51 +1055,133 @@ def _object_set_programs_by_segment(
       knot point to one value, the next segment's programs fix it at their first knot point to that
       value. A program (o, o′) has the equalities of (None, o′) and more.
 
-    Programs with the same fixed values, states and wrench set are built once.
+    Programs with the same fixed values, states and wrench set are built once. A program for which
+    _fixed_poses_violate_equalities is true is not built, and counts as infeasible. The program
+    fixes the pose x at its first knot point to first_pose and at its last to last_pose, and holds
+    the linear equalities aᵀx = β of add_object_pose_constraints at these poses. If one of these
+    equalities is violated by δ > POSE_EQUALITY_TOL at a fixed pose, every x violates the fixing or
+    aᵀx = β by at least δ / (1 + ‖a‖₁), so the program has no feasible point.
     """
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", num_mosek_threads)
     cache: dict[tuple, tuple[MathematicalProgram, ObjectSegmentVariables, StateProgram] | None] = {}
+
+    def program(
+        segment: int,
+        previous_state: ObjectState | None,
+        state: ObjectState,
+        first_pose: npt.NDArray[np.float64] | None,
+        last_pose: npt.NDArray[np.float64] | None,
+    ) -> tuple[MathematicalProgram, ObjectSegmentVariables, StateProgram] | None:
+        is_flat_on_table = len(state.faces) == 1 and state.overhang_face is None
+        wrench_set = wrench_sets_by_segment[segment][state.faces if is_flat_on_table else ()]
+        values_key = tuple(None if v is None else tuple(np.round(v, 9)) for v in (first_pose, last_pose))
+        wrench_key = tuple(tuple(np.round(points, 9).ravel()) for points in wrench_set)
+        key = (previous_state, state, wrench_key) + values_key
+        if key not in cache and _fixed_poses_violate_equalities(problem, state, previous_state, first_pose, last_pose):
+            cache[key] = None
+        if key not in cache:
+            prog, variables = _object_set_nonconvex_program(
+                problem, state, n, wrench_set, first_pose, last_pose, previous_state
+            )
+            relaxed = _relaxed_object_program(prog, variables, n)
+            cache[key] = None if is_infeasible(relaxed.convex_program, options) else (prog, variables, relaxed)
+        return cache[key]
+
+    object_vertices = object_vertices_on_paths(lambda segment, state: True)
     first_pose: npt.NDArray[np.float64] | None = initial_pose
-    by_segment = []
+    fixed_poses = []
+    by_segment: list[dict[tuple[ObjectState | None, ObjectState], StateProgram]] = []
     states_with_programs: list[ObjectState] = []
     for segment in range(num_segments):
         last_pose = target_pose if segment == num_segments - 1 else None
+        fixed_poses.append((first_pose, last_pose))
         states = (
             object_vertices[0]
             if segment == 0
             else _states_following(states_with_programs, object_vertices[segment], object_states)
         )
-        keys = [(None, state) for state in states]
-        keys += [
-            (o, next_o)
-            for o in states_with_programs
-            for next_o in object_next_states(o, object_states)
-            if next_o != o and next_o in states
-        ]
         programs = {}
         nonconvex = []
-        for previous_state, state in keys:
-            is_flat_on_table = len(state.faces) == 1 and state.overhang_face is None
-            wrench_set = wrench_sets_by_segment[segment][state.faces if is_flat_on_table else ()]
-            values_key = tuple(None if v is None else tuple(np.round(v, 9)) for v in (first_pose, last_pose))
-            wrench_key = tuple(tuple(np.round(points, 9).ravel()) for points in wrench_set)
-            key = (previous_state, state, wrench_key) + values_key
-            if key not in cache:
-                prog, variables = _object_set_nonconvex_program(
-                    problem, state, n, wrench_set, first_pose, last_pose, previous_state
-                )
-                relaxed = _relaxed_object_program(prog, variables, n)
-                cache[key] = None if is_infeasible(relaxed.convex_program, options) else (prog, variables, relaxed)
-            if cache[key] is not None:
-                prog, variables, relaxed = cache[key]
-                programs[(previous_state, state)] = relaxed
-                if previous_state is None:
-                    nonconvex.append((prog, variables.poses[-1]))
+        for state in states:
+            built = program(segment, None, state, first_pose, last_pose)
+            if built is not None:
+                prog, variables, relaxed = built
+                programs[(None, state)] = relaxed
+                nonconvex.append((prog, variables.poses[-1]))
         by_segment.append(programs)
-        states_with_programs = [state for previous_state, state in programs if previous_state is None]
+        states_with_programs = [state for _, state in programs]
         first_pose = _value_fixed_in_all(nonconvex)
-    return by_segment
+    candidates = object_vertices_on_paths(lambda segment, state: (None, state) in by_segment[segment])
+    can_reach_target = [set(states) for states in candidates]
+    for segment in reversed(range(1, num_segments)):
+        for o in candidates[segment - 1]:
+            for next_o in object_next_states(o, object_states):
+                if next_o == o or next_o not in can_reach_target[segment]:
+                    continue
+                built = program(segment, o, next_o, *fixed_poses[segment])
+                if built is not None:
+                    by_segment[segment][(o, next_o)] = built[2]
+        can_reach_target[segment - 1] = {
+            o
+            for o in candidates[segment - 1]
+            if o in can_reach_target[segment]
+            or any((o, next_o) in by_segment[segment] for next_o in can_reach_target[segment])
+        }
+    reachable = _states_reachable_from_source(can_reach_target, by_segment)
+    vertices = [[state for state in states if state in reachable[segment]] for segment, states in enumerate(candidates)]
+    return by_segment, vertices
+
+
+def _states_reachable_from_source(
+    states: list[set[ObjectState]], programs: list[dict[tuple[ObjectState | None, ObjectState], StateProgram]]
+) -> list[set[ObjectState]]:
+    """Returns, per segment s, the states of states[s] reachable from the source:
+
+    - for s = 0, every state of states[0]
+    - for s > 0, each state o′ of states[s] that is reachable in segment s − 1, or that has a
+      program (o, o′) in programs[s] for a state o reachable in segment s − 1
+    """
+    reachable = [states[0]]
+    for segment in range(1, len(states)):
+        reachable.append(
+            {
+                next_o
+                for next_o in states[segment]
+                if next_o in reachable[-1] or any((o, next_o) in programs[segment] for o in reachable[-1])
+            }
+        )
+    return reachable
+
+
+def _fixed_poses_violate_equalities(
+    problem: SpatialManipulationProblem,
+    state: ObjectState,
+    previous_state: ObjectState | None,
+    first_pose: npt.NDArray[np.float64] | None,
+    last_pose: npt.NDArray[np.float64] | None,
+) -> bool:
+    """Returns whether a linear equality aᵀx = β of add_object_pose_constraints on the pose x is
+    violated by more than POSE_EQUALITY_TOL at one of:
+
+    - first_pose, for state and for previous_state
+    - last_pose, for state
+    """
+    checks = []
+    if first_pose is not None:
+        checks += [(state, first_pose)] + ([] if previous_state is None else [(previous_state, first_pose)])
+    if last_pose is not None:
+        checks.append((state, last_pose))
+    for checked_state, pose in checks:
+        prog = MathematicalProgram()
+        pose_variables = np.asarray(prog.NewContinuousVariables(POSE_SIZE, "pose"), dtype=np.object_)
+        add_object_pose_constraints(prog, problem, checked_state, pose_variables)
+        for binding in prog.linear_equality_constraints():
+            evaluator = binding.evaluator()
+            values = pose[prog.FindDecisionVariableIndices(binding.variables())]
+            if np.abs(evaluator.GetDenseA() @ values - evaluator.lower_bound()).max() > POSE_EQUALITY_TOL:
+                return True
+    return False
 
 
 def _states_following(
@@ -1188,8 +1309,9 @@ def _add_graphs(
     given, the box's graph has only the vertex of that state in each segment. program_cache holds
     the programs, as plan states."""
     object_states = all_object_states(problem, include_corner_states)
-    object_initial_states = _object_states_holding_pose(problem, object_states, n, 0, initial_pose)
-    object_final_states = _object_states_holding_pose(problem, object_states, n, n - 1, target_pose)
+    object_initial_states, object_final_states = _object_initial_and_final_states(
+        problem, object_states, initial_pose, target_pose, object_state_sequence
+    )
     states_of_finger = finger_states(problem)
     finger_initial_states = [
         _free_states_holding_position(problem, states_of_finger, n, initial_finger_positions[j])
@@ -1255,7 +1377,7 @@ def _add_graphs(
         prog,
         object_states,
         num_segments,
-        {state: _object_segment_bounds_program(problem, state, n) for state in object_states},
+        _object_bounds_programs(problem, object_vertices, n),
         lambda state: object_next_states(state, object_states),
         object_initial_states,
         object_final_states,
@@ -1451,6 +1573,36 @@ def _add_finger_force_and_torque_bounds(
         prog.AddBoundingBoxConstraint(-torque_bound, torque_bound, variables.finger_torques[k])
 
 
+def _object_initial_and_final_states(
+    problem: SpatialManipulationProblem,
+    object_states: list[ObjectState],
+    initial_pose: npt.NDArray[np.float64],
+    target_pose: npt.NDArray[np.float64],
+    object_state_sequence: list[ObjectState] | None,
+) -> tuple[list[ObjectState], list[ObjectState]]:
+    """Returns the states of object_states whose constraints on one knot point's pose hold at
+    initial_pose, and those whose constraints hold at target_pose. If object_state_sequence is
+    given, returns instead its first state if it holds initial_pose, and its last state if it holds
+    target_pose."""
+    if object_state_sequence is None:
+        initial_candidates = final_candidates = object_states
+    else:
+        initial_candidates, final_candidates = [object_state_sequence[0]], [object_state_sequence[-1]]
+    return (
+        _object_states_holding_pose(problem, initial_candidates, initial_pose),
+        _object_states_holding_pose(problem, final_candidates, target_pose),
+    )
+
+
+def _object_bounds_programs(
+    problem: SpatialManipulationProblem, object_vertices: list[list], n: int
+) -> dict[Hashable, StateProgram]:
+    """Returns the program of _object_segment_bounds_program of each state that is a vertex in some
+    segment."""
+    states = {state for segment in object_vertices for state in segment}
+    return {state: _object_segment_bounds_program(problem, state, n) for state in states}
+
+
 def _object_segment_bounds_program(problem: SpatialManipulationProblem, state: ObjectState, n: int) -> StateProgram:
     return with_only_bounding_boxes(
         *_object_segment_program(problem, state, n, corners_on_table_at_last_knot_point=None)
@@ -1460,15 +1612,16 @@ def _object_segment_bounds_program(problem: SpatialManipulationProblem, state: O
 def _object_states_holding_pose(
     problem: SpatialManipulationProblem,
     states: list[ObjectState],
-    n: int,
-    k: int,
     pose: npt.NDArray[np.float64],
 ) -> list[ObjectState]:
-    """Returns the states whose constraints on the pose at knot point k hold at pose."""
+    """Returns the states of states whose constraints of add_object_knot_point_pose_constraints, with
+    the redundant equalities, hold at pose."""
 
     def holds_pose(state: ObjectState) -> bool:
-        prog, variables = _object_segment_program(problem, state, n, corners_on_table_at_last_knot_point=None)
-        return holds_values(prog, variables.poses[k], pose)
+        prog = MathematicalProgram()
+        variables = np.asarray(prog.NewContinuousVariables(POSE_SIZE, "pose"), dtype=np.object_)
+        add_object_knot_point_pose_constraints(prog, problem, state, variables, omit_redundant_equalities=False)
+        return holds_values(prog, variables, pose)
 
     return [state for state in states if holds_pose(state)]
 
