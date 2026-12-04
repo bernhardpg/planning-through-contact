@@ -1,0 +1,243 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage[margin=1in]{geometry}
+
+\newcommand{\R}{\mathbb{R}}
+
+\title{Planar Pushing with a Separating Hyperplane Between the Finger and the Object}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+In the published planner (RSS 2024), each face of the object gives its own contact mode, and
+the free space around the object is split into polyhedra, one per face. The number of vertices
+in the graph of convex sets (GCS) therefore grows with the number of faces, and with several
+fingers it grows as the product over the fingers.
+
+This note writes the problem so that the faces are not enumerated. A separating hyperplane
+between the finger and the object, normalized at an interior point of the object as in
+\texttt{point\_outside\_polygon\_certificate.tex} of the motion planning work, keeps the
+finger out of the object. Complementarity constraints decide when the finger touches the
+object, and the hyperplane's coefficients give the direction of the contact force. The
+nonconvex terms are all bilinear, so the problem is a quadratically constrained quadratic
+program (QCQP) and has a semidefinite relaxation.
+
+The GCS keeps one role. Its vertices are a few convex regions of finger positions in the
+object frame, such as left, right, above and below the object. Their number is chosen and does
+not depend on the faces. A region may overlap the object, since the hyperplane keeps the finger
+out.
+
+The aim is a relaxation whose solution rounds easily, not one that is tight. Section
+\ref{sec:test} gives the first test and the numbers that decide it.
+
+\section{Setup}
+
+All positions of the finger are in the frame of the object, B, whose origin is the object's
+center of mass. In this frame the object does not move, so its geometry is constant.
+
+\paragraph{Object and finger.} Let the object be a convex polygon with vertices
+$v_1, \dots, v_J \in \R^2$, and let the finger be a disk of radius $r > 0$ with center
+$x \in \R^2$. The finger does not penetrate the object exactly when $x$ lies outside the
+interior of the Minkowski sum of the object and the disk of radius $r$. This set has rounded
+corners and is not a polygon. We replace it by the polygon $P$ whose edges are the object's
+edges moved outward by $r$, with sharp corners. Let $w_1, \dots, w_M \in \R^2$ be the vertices
+of $P$. For a box of width $W$ and height $H$, $P$ is the box of width $W + 2r$ and height
+$H + 2r$. The polygon $P$ contains the Minkowski sum, so keeping $x$ outside $P$ is
+conservative. At a corner with angle $\pi / 2$ it keeps the finger up to
+$(\sqrt{2} - 1) r$ further away than needed.
+
+Let $c$ be the mean of $w_1, \dots, w_M$, which lies in the interior of $P$, and let
+$\rho > 0$ be the distance from $c$ to the nearest edge line of $P$.
+
+\paragraph{Knot points.} The trajectory has knot points $k = 0, \dots, N - 1$ with time step
+$h > 0$. At each knot point we have
+\begin{itemize}
+  \item the object's position $p_k \in \R^2$ and orientation $(\cos\theta_k, \sin\theta_k)$
+    in the world frame, written $R_k \in SO(2)$,
+  \item the finger position $x_k \in \R^2$ in frame B,
+  \item the hyperplane coefficients $a_k \in \R^2$,
+  \item the force on the object $f_k \in \R^2$ in frame B, and the scalars $\mu_k \ge 0$ and
+    $\beta_k \in \R$ that give its normal and tangential parts.
+\end{itemize}
+
+\section{Constraints within one knot point}
+
+\paragraph{Rotation.} $\cos^2\theta_k + \sin^2\theta_k = 1$.
+
+\paragraph{Separating hyperplane.} As in the point note, we normalize at $c$:
+\begin{align}
+  a_k^T (c - w_m) &\le 1 \quad \text{for } m = 1, \dots, M, \label{eq:polar} \\
+  a_k^T (c - x_k) &\ge 1. \label{eq:separation}
+\end{align}
+Constraint \eqref{eq:polar} is linear in $a_k$ and says that $-a_k$ lies in the polar set of
+$P - c$. It implies $\|a_k\| \le 1 / \rho$. Constraint \eqref{eq:separation} is bilinear.
+Together they hold for some $a_k$ exactly when $x_k$ is outside the interior of $P$. The
+hyperplane is $\{z : a_k^T (c - z) = 1\}$, and $-a_k$ is the outward normal of its side that
+faces the finger.
+
+\paragraph{Contact.} Let $P = \{z : G z \le g\}$ with $G \in \R^{E \times 2}$ and
+$g \in \R^E$, one row per edge. The finger touches the object exactly when $x_k \in P$, since
+\eqref{eq:polar} and \eqref{eq:separation} already keep $x_k$ out of the interior. We require
+\begin{equation}
+  \mu_k (g - G x_k) \ge 0, \label{eq:contact}
+\end{equation}
+row by row. If $\mu_k > 0$ this gives $x_k \in P$, so $x_k$ lies on the boundary of $P$. If
+$\mu_k = 0$ it says nothing.
+
+When $x_k$ lies on the boundary of $P$, \eqref{eq:polar} at the points of $P$ and
+\eqref{eq:separation} give $a_k^T (c - x_k) = 1$ and $a_k^T (c - z) \le 1$ for all $z \in P$.
+So the hyperplane supports $P$ at $x_k$, and $-a_k$ lies in the cone of outward normals of $P$
+at $x_k$. On an edge this is the edge's normal. At a corner it is any direction between the two
+edge normals.
+
+\paragraph{Contact force.} The finger pushes along the inward normal $a_k$, with friction along
+$S a_k$, where $S = \begin{bmatrix} 0 & -1 \\ 1 & 0 \end{bmatrix}$:
+\begin{align}
+  f_k &= \mu_k a_k + \beta_k S a_k, \label{eq:force} \\
+  -\nu \mu_k \le \beta_k &\le \nu \mu_k, \label{eq:friction}
+\end{align}
+where $\nu$ is the friction coefficient between the finger and the object. Constraint
+\eqref{eq:force} is bilinear. The normal force has magnitude $\mu_k \|a_k\|$, which is
+unknown but positive when $\mu_k > 0$, and that is enough since $\mu_k$ is free.
+
+\paragraph{Region of the GCS vertex.} The finger stays in a convex polygon
+$Q = \{z : D z \le e\}$:
+\begin{equation}
+  D x_k \le e. \label{eq:region}
+\end{equation}
+
+\section{Constraints between knot points}
+
+\paragraph{Sticking.} While in contact the finger does not move relative to the object, as in
+the published model:
+\begin{equation}
+  \mu_k (x_{k+1} - x_k) = 0. \label{eq:sticking}
+\end{equation}
+Contact can end at $k + 1$, since \eqref{eq:sticking} involves $\mu_k$ only. Sliding is left
+out, as in the published model.
+
+\paragraph{Quasi-static dynamics.} As in \texttt{face\_contact.py}, with the constants $c_f$
+and $c_\tau$ of the limit surface,
+\begin{align}
+  \frac{p_{k+1} - p_k}{h} &= c_f R_k f_k, \label{eq:translation} \\
+  \frac{\cos\theta_k \sin\theta_{k+1} - \sin\theta_k \cos\theta_{k+1}}{h}
+    &= c_\tau \, x_k \times f_k. \label{eq:rotation}
+\end{align}
+The left side of \eqref{eq:rotation} is the published first-order approximation of the angular
+velocity. The torque uses $x_k$, a point on $P$, as the contact point. For a force along the
+normal of an edge this gives the same torque as the contact point on the object, which lies a
+distance $r$ inward along the normal. The friction part gives an error of at most
+$r |\beta_k| \|a_k\|$ in the torque.
+
+\paragraph{Cost.} The published costs where they stay quadratic: the object's displacement
+$\|p_{k+1} - p_k\|^2$, the change in orientation, the finger's displacement in the object
+frame $\|x_{k+1} - x_k\|^2$, and the force $\|f_k\|^2$. The finger's velocity in the world
+frame, $p_k + R_k x_k$, would make the cost quartic, so it is left out.
+
+\section{The semidefinite relaxation}
+
+Let $z_k = (p_k, \cos\theta_k, \sin\theta_k, x_k, a_k, f_k, \mu_k, \beta_k) \in \R^{12}$. Every
+constraint above is at most bilinear and involves one knot point or two consecutive ones. As
+in the published code, we take one moment matrix per pair of consecutive knot points, for
+$(1, z_k, z_{k+1})$, of size $25 \times 25$, and require the overlapping blocks of
+neighbouring matrices to agree.
+
+The point note shows that the moment matrix alone does not bound the block that stands for
+$a_k a_k^T$, so the relaxation can satisfy \eqref{eq:separation} with arbitrarily large
+moments. We therefore add the products of every pair of linear constraints within a pair of
+consecutive knot points. These include the products of the polar constraints
+\eqref{eq:polar} with each other, which carry the bound $\|a_k\| \le 1 / \rho$ into the lifted
+variables, and their products with the region \eqref{eq:region}, the friction cone
+\eqref{eq:friction} and the bounds. The product of a polar constraint with the separation
+constraint \eqref{eq:separation} is cubic, so it needs moments of order three and is left out.
+
+\section{First test}
+\label{sec:test}
+
+\paragraph{Problem.} A box and one finger, a single region with no GCS, and $N = 20$ knot
+points. The region is the left side of the box, $Q = \{z : z_1 \le -|z_2|\}$, which overlaps
+the box. It touches the left edge of $P$ and its two left corners, and, for a box that is
+wider than it is tall, the left ends of the top and bottom edges. The 8 cases start with the finger
+in $Q$ and ask for object poses that need pushes near the corners as well as on the edge.
+
+\paragraph{Rounding.} SNOPT on the QCQP, started from the first moments of the relaxation.
+
+\paragraph{Numbers per case.}
+\begin{itemize}
+  \item whether SNOPT converges from the relaxed solution, and its time
+  \item the gap $(U - L) / L$, with $L$ the relaxed cost and $U$ the rounded cost, divided by
+    $L$ as in the published results
+  \item how far the relaxed finger positions lie inside $P$
+\end{itemize}
+A figure per case shows the relaxed and the rounded trajectories.
+
+\paragraph{Reference.} On the published Push-T planner with 8 start and goal poses (seed 0),
+every plan rounded, 55 to 89 of the 100 rounded paths per plan succeeded, and the gap was 3 to
+22 \%, with the relaxed GCS taking 43 to 89 s in Mosek. The test above is a single region, so
+only its rounding and gap compare directly.
+
+\section{Results}
+
+\paragraph{One region, contact by complementarity.} The box of the published planner (side
+$0.2$ m), the left region, $N = 20$, one Mosek thread, and the products of all pairs of linear
+constraints. The cost uses the published weights and the force scale $s = 0.01$. Without the
+force scale, Mosek failed on 6 of the 8 cases. The gap is $(U - L)/L$.
+
+\begin{center}
+\begin{tabular}{llrlr}
+  case & target $(x, y, \theta)$ & gap & SNOPT converges & Mosek time \\
+  \hline
+  0 & $0.10, 0, 0$ & 0.2 \% & yes & 7.7 s \\
+  1 & $0.15, 0, 0$ & 0.1 \% & yes & 7.8 s \\
+  2 & $0.10, 0.05, 0$ & 125 \% & yes & 12.3 s \\
+  3 & $0.10, -0.05, 0$ & -- & no & 10.5 s \\
+  4 & $0.10, 0, 0.4$ & 58 \% & yes & 10.2 s \\
+  5 & $0.10, 0, -0.4$ & 58 \% & yes & 10.0 s \\
+  6 & $0.15, 0.05, 0.6$ & 1.9 \% & yes & 9.9 s \\
+  7 & $0.05, 0, 0.8$ & 522 \% & yes & 10.7 s
+\end{tabular}
+\end{center}
+
+The relaxed finger never entered $P$. But the relaxed solution pushes from a distance: $\mu_k > 0$
+while the finger is 5 cm from the box, since the lifted form of \eqref{eq:contact} does not tie
+$\mu_k$ to $x_k$. Straight pushes still round to a gap below 2 \%. Pushes that rotate the box do
+not, since the relaxation does not say where on the edge to push.
+
+\paragraph{A GCS with a contact and a no-contact vertex per region.} A regular hexagon with
+circumradius 0.1 m, four regions (cones of half angle $60^\circ$ to the left, right, above and
+below), 3 knot points per vertex and one contact phase. The products of linear constraints made
+each vertex 375 times slower (3.7 s against 0.01 s for one contact vertex) and left its relaxed
+cost unchanged, so they were left out. On a straight push to $(0.1, 0, 0)$, the relaxed GCS cost
+was $L = 116$ in 9 s. Its flow split over the left, upper and lower regions, and the path with
+the most flow pushed from below. The convex restriction to that path also cost 116, and SNOPT
+rounded it to 461. SNOPT alone on the complementarity program with the same number of time steps,
+started from a straight line, reached 47 in 0.01 s.
+
+The restriction costing the same as the relaxation shows that the gap lies in the vertex
+relaxations, not in the GCS relaxation. In the contact vertex the contact points form the part of
+the boundary of $P$ inside the region. That set is not convex, and any convex relaxation contains
+its convex hull, which reaches into the object. The relaxed contact point lay at $x_1 = -0.068$,
+inside the hexagon, whose left vertex is at $-0.117$. With one face per contact vertex, as in the
+published planner, the set is a segment and this does not happen.
+
+\paragraph{Conclusion.} Merging the faces of a region into one vertex makes the relaxation too
+weak to choose where to push, and a local solver from a straight line did better on the one case
+tried. The work moved to scaling the published formulation, one face per contact vertex, to two
+fingers.
+
+\section{Open points}
+
+\begin{itemize}
+  \item The hyperplane is not unique when the finger is away from the object. Rounding then
+    starts from a relaxed hyperplane that may average several, as in the motion planning work.
+  \item The friction part of the torque uses the contact point on $P$, not on the object.
+  \item Sliding contact is left out.
+  \item The T is not convex. It needs one hyperplane per box of the T, and a contact force per
+    box.
+\end{itemize}
+
+\end{document}

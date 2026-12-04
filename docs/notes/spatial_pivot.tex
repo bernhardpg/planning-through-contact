@@ -1,0 +1,661 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{url}
+
+\title{Pivoting a Cube on a Table in 3D with One Finger}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+We extend the model of \texttt{vertical\_plane\_manipulation.tex} to 3D and test whether the
+semidefinite relaxation of a fixed sequence of states stays tight. One point finger pivots a cube
+by $90^\circ$ about a bottom edge. The relaxation of
+\texttt{equality\_coordinate\_moment\_relaxation} gives $L = 63.78$ against SNOPT's $U = 65.30$, a
+gap of 2.3\,\%, in 0.1\,s of Mosek time. The
+relaxed rotations lie within $3 \times 10^{-10}$ of SO(3), so the gap does not come from the
+rotation. As in 2D, the relaxation spreads the finger's position on the top face in the pivot
+segments. The method does not close this gap. Drake's relaxation
+with all products of linear constraints gives the same bound to three digits, in about 1{,}000\,s
+of Mosek time, roughly $10^4$ times longer. With two fingers, the relaxation is tight on four
+$90^\circ$ pivots (gap 0.00\,\%) and has gaps of 2.3\,\% on two cases with two pivots in a row
+(Section~\ref{sec:two_fingers}). A sequence that rests the cube on one corner and turns it
+about that corner has a gap of 0.44\,\% (Section~\ref{sec:corner}).
+
+\section{Model}
+
+\paragraph{Frames and object.} The world frame W has $x$ and $y$ horizontal and $z$ up, and the
+table top is the plane $z = 0$. The object frame B has its origin at the cube's center of mass.
+The cube has half extent $h = 0.05$\,m, mass $m = 0.1$\,kg and corners $c \in \{\pm h\}^3$ in B.
+Its pose is $(p, R)$ with $p \in \mathbb{R}^3$ and $R \in \mathbb{R}^{3 \times 3}$ as 9 variables,
+so corner $c$ is at $p + R c$, which is linear in $(p, R)$.
+
+\paragraph{Rotations.} We constrain $R$ to SO(3) with the quadratic equalities
+\begin{equation}
+  R^T R = I, \quad R R^T = I, \quad r_i \times r_j = r_k
+  \text{ for } (i, j, k) \in \{(0,1,2), (1,2,0), (2,0,1)\}, \label{eq:so3}
+\end{equation}
+where $r_0, r_1, r_2$ are the rows of $R$. The row cross products imply $\det R = 1$, so
+\eqref{eq:so3} excludes reflections. The equalities $R R^T = I$ follow from $R^T R = I$. Every
+entry of $R$ is also bounded by $[-1, 1]$.
+
+\paragraph{Table contacts.} The corners on the table are at height 0 and stick: they keep their
+$x$ and $y$. They are the four corners of the bottom face when the cube is flat, and the two
+corners of the pivot edge when it pivots. Every other corner stays at or above height 0. Each corner
+on the table gets a force $\lambda \in \mathbb{R}^3$ in W in the friction pyramid
+$\lambda_z \ge 0$, $|\lambda_x| \le \mu_T \lambda_z$, $|\lambda_y| \le \mu_T \lambda_z$, with
+$\mu_T = 0.5$. Each component of $\lambda$ is bounded by 20\,N in absolute value, and each
+coordinate of $p$ and of a free finger's position by 0.5\,m.
+
+\paragraph{Force balance.} Let $F$ and $\tau$ be the summed force and torque of the fingers on the
+cube, in B, and $m g = (0, 0, -9.81\,m)$ the weight. At every knot point that carries forces,
+\begin{align}
+  F + R^T \Big( \sum_c \lambda_c + m g \Big) &= 0, \label{eq:force} \\
+  \tau + \sum_c c \times (R^T \lambda_c) &= 0, \label{eq:torque}
+\end{align}
+which are bilinear in $R$ and $\lambda$, as in 2D.
+
+\paragraph{Finger.} The finger is a sphere of radius $r = 0.015$\,m with center $x$ in B. Free
+beyond a face with outward normal $n$ and plane $n^T y = h$, it satisfies $n^T x \ge h + r$. In
+contact, it sticks: $x$ is fixed over a segment, with $n^T x = h + r$ and $|x_t| \le h$ along both
+tangents of the face. Its force $f$ in B lies in the face's friction pyramid,
+$-n^T f \ge 0$ and $|t^T f| \le \mu_F (-n^T f)$ for both tangents $t$, with $\mu_F = 0.5$, and it
+adds $(x - r n) \times f$ to $\tau$. The finger stays above the table, $(p + R x)_z \ge r$, which is
+bilinear in $R$ and $x$.
+
+\paragraph{Cost.} As in 2D, summed over consecutive knot points: $100 \|\Delta p\|^2 + 50 \|\Delta
+R\|_F^2$, $10 \|\Delta x\|^2$, $\|f\|^2$ per finger force and $0.1 \|\lambda\|^2$ per table force.
+For a rotation about one axis,
+$\frac{1}{2} \|\Delta R\|_F^2 = \|\Delta(\cos\theta, \sin\theta)\|^2$, so the rotation term equals
+the 2D one.
+
+\paragraph{Relaxation.} For a fixed sequence of states the program is a QCQP. Its relaxation has
+one moment matrix per segment and pair of consecutive knot points, as in 2D. We compare Drake's
+\texttt{MakeSemidefiniteRelaxation} with its default options, which add the products of every pair
+of linear constraints in a moment matrix, and the relaxation of
+\texttt{equality\_coordinate\_moment\_relaxation} with products chosen by \texttt{name\_free}.
+SNOPT solves the nonconvex program from the relaxation's first moments as initial guess, which
+gives the upper bound $U$.
+
+\section{The pivot}
+
+The cube starts flat at $p = (0, 0, 0.05)$ with $R = I$. The target is $p = (0.1, 0, 0.05)$ with
+$R$ the rotation by $90^\circ$ about $y$, which takes the top face to $+x$: the cube pivots about
+its bottom edge at $x = 0.05$ and ends on its $+x$ face. There are 5 segments of 3 knot points:
+flat, flat, pivoting on the edge, pivoting on the edge, flat on the $+x$ face. The finger starts at
+$x = (0, 0, 0.15)$ in B, is free above the top face in the first two segments and presses the top
+face in the last three, as in the 2D one-finger pivot.
+
+The finger presses the top face. To tip the cube, the finger's friction pushes the top toward $+x$
+while the finger presses down. Pressing down at a point behind the pivot edge resists the tip, so
+the finger sits as close to the edge as it can: SNOPT puts it at $x = (0.035, 0, 0.065)$, where the
+finger-table constraint at the target pose, $0.05 - x_0 \ge r$, is active. At the first pivot knot
+point it pushes with $f = (0.70, 0, -1.40)$\,N, on the edge of its friction pyramid. Unlike the
+2D box, which is twice as wide as it is tall, the cube can also be pivoted by pushing its $-x$
+face: that sequence is feasible with $\mu_T = 0.5$ too. We did not study it further, but its gap is
+larger: $L = 62.57$ and SNOPT rounds to $U = 79.99$, a gap of 22\,\%.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+  relaxation & $L$ & $U$ & gap & Mosek time \\
+  \hline
+  equality coordinates & 63.775 & 65.302 & 2.34\,\% & 0.09\,s \\
+  all products (Drake) & 63.776 & 65.302 & 2.34\,\% & 1034\,s \\
+\end{tabular}
+\end{center}
+
+Mosek ran on 4 threads, on a machine shared with other runs, so the times are rough. The rounded
+cost is $U = 65.3019$ in both rows.
+
+\paragraph{The rotation stays tight.} The largest distance of a relaxed rotation to SO(3),
+$\|\bar R - Q\|_F$ with $Q$ the rotation nearest to the first moment $\bar R$, is at most
+$3 \times 10^{-10}$ in both rows. So the relaxed rotations are rotations.
+
+\paragraph{Where the gap comes from: the finger position.} The gap of 2.3\,\% has the same cause
+as the gap of the 2D one-finger pivot. The finger-table constraint at the target pose bounds the
+finger's position along the top face, $x_0 \le 0.035$. Each contact segment has its own copy of
+$x$, tied to the next by a linear equality, and the bound reaches only the copy of the last
+segment. In the pivot segments the relaxation spreads $x_0$ over the face, so the torque
+$(x - r n) \times f$ balances the table forces with a smaller finger force. At the first pivot
+knot point the relaxed finger force is $(0.49, 0, -0.98)$\,N against $(0.70, 0, -1.40)$\,N after
+rounding.
+In the moment matrices of Drake's relaxation, the standard deviation
+$\sqrt{E[y^2] - E[y]^2}$ is at most $7 \times 10^{-5}$ for every entry of $R$ and
+$8 \times 10^{-5}$ for every table force, but up to 0.040 for the finger position in contact, on a
+face of half width 0.05, and up to 0.41\,N for the finger force. The position $p$ and the free
+finger's position also spread, by up to 0.32, but each spreads equally at both knot points of a
+moment matrix, which the constraints and the cost do not see.
+
+\paragraph{Diagnosis with sequence-specific changes (not part of the method).} The two changes
+below use the known state sequence, so they do not carry over to a graph over states, where the
+sequence is unknown. They serve only to confirm where the gap comes from, and neither the model nor
+the script uses them. Adding $x_0 \le 0.035$ to the contact copies of $x$ in the pivot segments,
+which carries the target pose's bound back through the sticking finger contact, gives
+$L = 65.3019$, a gap of 0.0\,\%. The fixed variable substitution of the 2D note, which substitutes
+the variables that the linear equalities of the whole sequence fix, such as the target pose, into
+the quadratic constraints of every segment, also gives a gap of 0.0\,\%, in 0.04\,s of Mosek
+time.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{figures/spatial_pivot.png}
+  \caption{Knot points of the pivot with equality coordinates: the relaxed first moments (top)
+  and SNOPT's rounding (bottom). Black arrows are forces, at 0.05\,m per N.}
+  \label{fig:pivot}
+\end{figure}
+
+\paragraph{Conclusions.} The rotation part of the relaxation stays tight in 3D on this pivot: the
+relaxed rotations are rotations. The gap of 2.3\,\% comes from the spread of the finger position
+across contact segments, as in 2D. The method leaves this gap open. Only changes specific to the
+known sequence close it. The case has one finger, one pivot edge and a fixed sequence. The pivot
+by a push on the side face has a gap of 22\,\% that we have not explained.
+
+\section{Two fingers and several targets}
+\label{sec:two_fingers}
+
+The cases are in \texttt{scripts/spatial\_manipulation/cases.py}, with the model and weights
+above, two fingers of radius 0.015\,m, and the cube starting flat with its center at
+$(0, 0, 0.05)$. The table contacts only stick, so the cube moves only by pivots about bottom edges
+and rotations about a bottom corner (Section~\ref{sec:corner}). In every pivot one finger presses
+the face that is on top.
+\begin{itemize}
+  \item Pivot by $90^\circ$ onto face $+x$, $-x$, $+y$ or $-y$: 5 segments (flat, flat, pivot,
+  pivot, flat). Finger 0 presses the top face and finger 1 the side face opposite the pivot edge,
+  both free in the first two segments.
+  \item Flip by $180^\circ$ about $y$: two pivots toward $+x$, 7 segments (flat, pivot, pivot,
+  flat, pivot, pivot, flat), ending at $p = (0.2, 0, 0.05)$ on the top face. Finger 0 presses the
+  top face in the first pivot. In the second pivot, finger 1 presses the $-x$ face, which the first
+  pivot turns to the top. Finger 0 moves beyond the $+y$ face, since the top face ends on the table.
+  \item Pivot toward $+x$, then toward $+y$: 7 segments, ending translated to
+  $p = (0.1, 0.1, 0.05)$ and rotated. Finger 0 presses the top face in the first pivot and stays
+  free above the top face after it. In the second pivot, finger 1 presses the $-x$ face, which the
+  first pivot turns to the top.
+\end{itemize}
+The relaxation is \texttt{EQUALITY\_COORDINATES}, with Mosek on 2 threads on a shared machine.
+
+\begin{center}
+\begin{tabular}{lrrrrc}
+  case & $L$ & $U$ & gap & Mosek time & SNOPT \\
+  \hline
+  pivot onto $+x$ & 61.790 & 61.790 & 0.00\,\% & 0.45\,s & success \\
+  pivot onto $-x$ & 61.790 & 61.790 & 0.00\,\% & 0.47\,s & success \\
+  pivot onto $+y$ & 61.790 & 61.790 & 0.00\,\% & 0.42\,s & success \\
+  pivot onto $-y$ & 61.790 & 61.790 & 0.00\,\% & 0.44\,s & success \\
+  flip by $180^\circ$ about $y$ & 127.438 & 130.496 & 2.34\,\% & 0.29\,s & success \\
+  pivot toward $+x$, then $+y$ & 127.421 & 130.474 & 2.34\,\% & 0.31\,s & success
+\end{tabular}
+\end{center}
+
+The four single pivots give the same numbers, as the cube is symmetric. With a second finger on
+the side face, the single pivot is tight (gap 0.00\,\%). In all six cases the relaxed rotations lie
+within $1.6 \times 10^{-6}$ of SO(3). We have not studied where the gaps of
+the two cases with two pivots come from. The run is
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/solve\_cases/2026-12-02\_01-05-08}, with a GIF and
+Meshcat animations per case, and the page \texttt{cases.html}, which shows the relaxed and the
+rounded animation of every case side by side.
+
+\subsection{Rotation about a corner}
+\label{sec:corner}
+
+A third object state lets the cube rest on the corner shared by three pairwise adjacent faces. In
+this state
+\begin{itemize}
+  \item the corner is at height 0 and keeps its $x$ and $y$,
+  \item every other corner stays at or above height 0,
+  \item the corner gets one table force in the friction pyramid.
+\end{itemize}
+The model needs no other change, since the corners on the table are the corners on every face of
+the state.
+
+The case \texttt{rotate\_about\_corner\_onto\_face\_0} has 6 segments of 3 knot points: flat on
+$-z$, pivoting on the bottom edge of the $+x$ face, resting on the $+x\,+y\,-z$ corner (two
+segments), pivoting on the edge shared by the $+x$ and $+y$ faces, and flat on the $+x$ face. The
+corner stays at $(0.05, 0.05, 0)$ throughout. The target rotation is
+$R = R_z(30^\circ) R_y(90^\circ)$, with $p = (0.118, 0.032, 0.05)$. $R$ puts the $+x$ face on the
+table. $R$ is not a rotation about a horizontal axis, so one pivot about a bottom edge does not
+reach it. Finger 0 presses the top face and finger 1 the $-y$ face, both free in the first segment
+and in contact from the pivot onward. In SNOPT's solution the cube tips by $29^\circ$ about the
+edge, then lifts the edge's other corner by up to 13\,mm and turns about the corner. Finger 1
+pushes the $-y$ face toward $+y$ with an upward friction force. This turns the cube about the
+corner. Finger 0 presses the top face down and toward $+x$. This tips the cube onto the $+x$ face.
+
+\begin{center}
+\begin{tabular}{lrrrrc}
+  case & $L$ & $U$ & gap & Mosek time & SNOPT \\
+  \hline
+  rotation about a corner onto $+x$ & 48.469 & 48.681 & 0.44\,\% & 0.81\,s & success
+\end{tabular}
+\end{center}
+
+In the relaxed rotations, the largest absolute entry of $R^T R - I$ is at most
+$4.7 \times 10^{-9}$ and $|\det R - 1|$ is at most $2.7 \times 10^{-9}$. The relaxed rotations lie
+within $3.6 \times 10^{-9}$ of SO(3). The case is in the same run as the table above.
+
+\paragraph{Code.} The model is \texttt{planning/spatial/spatial\_manipulation.py}, the figures
+are drawn by \texttt{visualize/spatial\_manipulation.py}, and the script is
+\texttt{scripts/spatial\_manipulation/pivot\_cube.py}, with outputs under
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/pivot\_cube/}. Figure~\ref{fig:pivot} comes from
+run \texttt{2026-12-01\_15-40-08}. The cases of Sections~\ref{sec:two_fingers}
+and~\ref{sec:corner} are solved by \texttt{scripts/spatial\_manipulation/solve\_cases.py} and
+animated by \texttt{scripts/spatial\_manipulation/show\_cases\_in\_meshcat.py}.
+
+\section{The graph in 3D}
+\label{sec:graph}
+
+The cases above fix the sequence of states. Here a time-expanded graph picks it, as the graph of
+\texttt{vertical\_plane\_manipulation.tex} does in 2D.
+
+\paragraph{States and transitions.} The cube has a graph over its states and each finger has its
+own, over the same $T$ segments. The cube's states are flat on each of the 6 faces, pivoting on
+each of the 12 edges, and, if corner states are included, resting on each of the 8 corners. A
+state is given by its set of faces, and the cube goes from one state to another when one set
+contains the other: flat on face $i$ goes to itself, to pivoting on an edge of face $i$ and to
+resting on a corner of face $i$. At the instant two segments share, the cube meets the
+constraints of both states. A finger's states are in contact with face $i$ and free beyond face
+$i$. A finger goes to itself, to the other state on the same face and, when free, to free beyond
+each adjacent face.
+
+\paragraph{Pairs.} For each finger, each segment has a set $P_{o\sigma}$ per pair of a cube state
+$o$ and a finger state $\sigma$: the relaxation of the joint program of $o$ and $\sigma$ over the
+segment, which includes the finger-table constraint, bilinear in the pose and the finger's
+position. A pair has a weight $y_{o\sigma} \ge 0$ and a point $z_{o\sigma} \in y_{o\sigma}
+P_{o\sigma}$. The weights summed over $\sigma$ equal the flows of the edges into the cube's vertex of $o$
+from $o$ itself or from the source, and
+summed over $o$ the flow into the finger's vertex of $\sigma$. The same holds for the points and
+the vertex copies. With two fingers, each segment also has a set per tuple of a cube state and the
+contact face of each finger, coupled in the same way.
+
+\paragraph{The orientation constraints.} Let $n_i$ be the outward normal of face $i$ in B and
+$r = R^T e_z$, so that $(R n_i)_z = n_i^T r$. In every state the pose meets
+\begin{equation}
+  \begin{aligned}
+    R n_i &= -e_z, \quad R^T e_z = -n_i && \text{flat on face } i, \\
+    \textstyle\sum_i (R n_i)_z &\le -1 && \text{pivoting or on a corner, summed over the state's faces.}
+  \end{aligned} \label{eq:orientation}
+\end{equation}
+Both hold for every pose of the state. Each face $i$ of the state has $n_i^T r \le 0$, since a
+corner on the table, moved by $2h$ along $-n_i$, is a corner of the cube at height
+$-2 h\, n_i^T r \ge 0$. The faces
+of the state are on distinct axes, and $r$ is orthogonal to every other axis, since such an axis
+runs along an edge on the table. So $\sum_i (n_i^T r)^2 = 1$ over the state's faces. With one
+face, $n_i^T r = -1$, so $r = -n_i$ and $R n_i = -e_z$. With several faces, numbers in $[-1, 0]$
+whose squares sum to 1 sum to at most $-1$. The relaxation does not imply
+\eqref{eq:orientation} from $R^T R = I$ and the corner heights, so we add it to every state's
+program, in the graph and in the restriction. With \eqref{eq:orientation}, the restrictions of
+the cases of Sections~\ref{sec:two_fingers} and~\ref{sec:corner} give the same $L$ to within 0.001
+(run \texttt{2026-12-02\_06-14-39} of \texttt{solve\_cases.py}), and the hand-picked pivot of
+Section~3 gives $L = 63.78$ as before.
+
+\paragraph{Pairs per edge.} Each edge of the cube's graph from $o$ to $o' \ne o$ into a segment
+has its own pairs $(o \to o', \sigma)$. The set $P_{oo'\sigma}$ of such a pair is $P_{o'\sigma}$
+with $o$'s pose constraints, including \eqref{eq:orientation}, added at the first knot point. The
+weights of these pairs summed over $\sigma$ equal the edge's flow. Without the pairs per edge, the
+first pose of a pair in the first pivot segment was a convex combination of a flat pose and a pose
+in the middle of the pivot. The pair of $o'$ also serves the edge $o' \to o'$, whose first pose is
+a pivot pose. The 2D graph instead checks for each transition
+whether the pair program of $o'$ with the first pose meeting $o$'s constraints is feasible. In 3D
+that check does not bind. Flat on face $i$ fixes $R$ only up to a turn about the vertical axis,
+and the relaxation averages over that turn.
+
+\paragraph{Results.} The relaxation is \texttt{EQUALITY\_COORDINATES} with 3 knot points per
+segment and Mosek on 4 threads, with Mosek's presolve eliminator off as in the 2D graph solve.
+Rounding takes the sequence of the pairs of largest weight and up to 4 sequences sampled from the
+weights, solves each sequence's restriction, and runs SNOPT from its first moments. $U$ is the
+lowest SNOPT cost among them. The hand-picked sequence of each case is that of the cases above,
+solved with its own $T$.
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+  case & $T$ & $L$ & best $U$ & Mosek time & build time \\
+  \hline
+  pivot onto $+x$, one finger & 3 & 63.70 & 65.23 & 0.7\,s & 49\,s \\
+  pivot onto $+x$, two fingers & 5 & 31.78 & 31.78 & 147\,s & 1544\,s \\
+  flip by $180^\circ$ about $y$, one finger & 8 & 95.85 & 113.28 & 147\,s & 1048\,s \\
+  rotation about a corner onto $+x$, one finger & 6 & 37.86 & 75.88 & 227\,s & 1888\,s
+\end{tabular}
+\end{center}
+
+{\sloppy The two pivots are runs \texttt{2026-12-02\_05-44-48} and \texttt{2026-12-02\_05-45-43} under
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/plan\_with\_graph/}. The flip and the rotation about
+a corner take 17 and 31 minutes to build, and we did not rerun them with this code. Their numbers
+come from a scratch copy of the same graph, with Mosek's presolve eliminator on, in run
+\texttt{2026-12-02\_01-55-20} of that copy.\par}
+
+On the pivot with one finger, the graph's sequence (flat, pivot, pivot) is cheaper than the
+hand-picked one. SNOPT reaches $U = 65.23$ on it, against 65.30 on the hand-picked sequence with 5
+segments. On the flip, the sequence of largest weight has restriction cost 107.01 and SNOPT
+reaches 137.16. A sampled sequence gives the best $U$ of 113.28, against 130.56 for the
+hand-picked sequence. With two fingers on the pivot, the hand-picked sequence costs 61.79. The
+graph's sequences differ from it in the segments where each finger is free, and the gap between
+$U$ and $L$ is below 0.1\,\%.
+
+\paragraph{Open problem.} On the rotation about a corner, the sequence of largest weight is
+infeasible: its restriction is infeasible, and SNOPT fails from it. Two sampled sequences round,
+the best to $U = 75.88$, a gap of 50\,\% to $L = 37.86$. The hand-picked sequence gives 114.12.
+We expect the cause to be the same averaging over the turn about the vertical axis. The
+flat states fix $R$ only up to that turn, and the corner states constrain it only through
+\eqref{eq:orientation} and the corner heights. So the relaxation can mix poses that no single
+sequence reaches. We have not tested this.
+
+{\sloppy\paragraph{Code.} The graph is
+\texttt{planning/spatial/spatial\_manipulation\_time\_expanded.py}, with the helpers it shares
+with the 2D graph in \texttt{planning/planar/time\_expanded\_graph.py}. The script is
+\texttt{scripts/spatial\_manipulation/plan\_with\_graph.py}, with outputs under
+\texttt{SCRIPT\_OUTPUTS/spatial\_manipulation/plan\_with\_graph/}.\par}
+
+\sloppy
+\section{Planning the cube first}
+\label{sec:object_first}
+
+\paragraph{Method.} As in \texttt{vertical\_plane\_manipulation.tex}, \texttt{plan\_object\_states}
+solves the relaxation of the cube's graph alone, without the fingers' graphs. Each edge into a
+segment has one set, as each edge has its pairs in Section~\ref{sec:graph}: the cube's program,
+with the previous state's pose constraints at the first knot point for an edge $o \to o'$,
+$o \ne o'$. The fingers enter only through the summed force $F$ and torque $\tau$, in B, at each
+knot point. \texttt{plan\_object\_states\_then\_fingers} then searches as the 2D version does.
+It solves the cube graph, takes the sequence of largest flow, or samples one if the flow is
+fractional, and runs \texttt{plan} with the cube's states fixed to it. \texttt{plan} with the cube's
+states fixed has a graph over the fingers' states only, and rounds with up to 10 sampled sequences
+in a pool of 4 processes. If a sequence rounds, the search stops. Otherwise the cube graph gets
+$\sum_e \phi_e \le T$ over the $T + 1$ edges $e$ of that sequence's path, where $\phi_e$ is the
+flow of edge $e$. This constraint removes only that sequence, and the cube graph is solved again.
+The runs of \texttt{plan} share one cache of their pair, transition and contact face programs.
+The lower bound $L$ is the optimal cost of the cube graph's first solve. Later solves give no
+bound, since a removed sequence may have plans that rounding missed. The first table below comes
+from a search that tried up to 5 sequences, the one of largest flow and those one segment away
+from it, ranked by the cube graph's bound with the cube's states fixed to them.
+
+\paragraph{The set of the fingers' wrenches.} In contact with face $i$, a finger's contact point
+$c = x - r n_i$ lies on the face, a square with corners $c_0, \dots, c_3$, its force $f$ lies in
+the friction pyramid of face $i$ with every entry of $f$ at most 20 in absolute value, a
+polytope $C_i$, and $\tau = c \times f$.
+For a fixed $f$, $\tau$ is linear in $c$, so the wrenches of face $i$ lie in the convex hull of the
+points $(g, c_m \times g)$ over the vertices $g$ of $C_i$ and the corners $c_m$. Let $W_{j,s}$ be
+the convex hull of $0$ and these points over the faces of the contact states in finger $j$'s graph
+in segment $s$, without the face the cube is flat on, if any. Then, for $J$ fingers,
+$(F_k, \tau_k) \in W_{0,s} + \dots + W_{J-1,s}$ at each knot point $k$. We write this membership
+with a weight per point and per
+finger, $(F_k, \tau_k) = \sum_j \sum_p \lambda_{jpk} p$ with $\lambda_{jpk} \ge 0$ and
+$\sum_p \lambda_{jpk} \le 1$. The facets of the hull are 1{,}460 per knot point with all 6 faces.
+With these facets, the cube graph of the rotation about a corner with two fingers did not finish its
+build and solve in 14 minutes on 1 thread. With the weights, 96 per finger, it took 98\,s.
+
+\paragraph{Why it is a relaxation of \texttt{plan}.} Take a plan of \texttt{plan}. Its cube states
+form a path of the cube's graph, each finger is in a state of its graph's segment, and no finger
+touches the face the cube is flat on, since \texttt{plan} has no pair of these states. So
+$(F_k, \tau_k)$ lies in the set above, and the plan's lift is feasible for the cube graph's
+relaxation. The fingers' displacement costs are nonnegative and are left out. Their force costs
+are replaced by $(w/J)\|F_k\|^2$, where $w$ is the force weight and $J$ the number of fingers,
+since $\sum_j w \|f_{jk}\|^2 \ge (w/J) \|\sum_j f_{jk}\|^2$. So the cube graph's bound $L$ is at
+most the cost of every plan. As a check, the cube graph restricted to the cube sequence of the plan
+of Section~\ref{sec:graph} for the pivot with one finger gives $L = 63.22 \le U = 65.23$, and the
+bound of each of the 8 sequences below is below its $U$.
+
+\paragraph{Results.} The runs use Mosek on 4 threads and 3 knot points per segment, with no
+other solve running
+(\path{SCRIPT_OUTPUTS/spatial_manipulation/plan_object_states_first/2026-12-02_13-38-09}
+and \path{2026-12-02_13-43-06}). $L$ is the cube graph's bound, ``graph'' its vertices and edges,
+``fingers'' the build and Mosek time of \texttt{plan} with the cube's states fixed, summed over
+the sequences, and $U$ the best rounded cost. The rows ``graph of Sec.~\ref{sec:graph}'' are the
+graph of Section~\ref{sec:graph}, in run \texttt{2026-12-02\_13-38-21} of
+\texttt{plan\_with\_graph.py} for the pivot.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+  case & $L$ & Mosek & graph & fingers & total & $U$ & rounded \\
+  \hline
+  pivot, 1 finger, $T = 3$ & 63.22 & 0.17\,s & 5 / 8 & 7\,s & 12\,s & 65.23 & 3 of 3 \\
+  \quad graph of Sec.~\ref{sec:graph} & 63.70 & 0.6\,s & & & 11\,s & 65.23 & \\
+  corner, 2 fingers, $T = 6$ & 28.09 & 34\,s & 77 / 347 & 677\,s & 1524\,s & 30.03 & 5 of 5 \\
+  \quad graph of Sec.~\ref{sec:graph} & \multicolumn{7}{l}{did not finish in over 6 hours}
+\end{tabular}
+\end{center}
+
+On the pivot with $T = 3$, the cube graph has 5 vertices, and both methods take about 11\,s and find
+the same plan. On the rotation about a corner with two fingers, the best plan costs $U = 30.03$, a
+gap of 6.5\,\% to $L = 28.09$, against $U = 48.68$ for the hand-picked sequence of
+Section~\ref{sec:corner}. Its cube sequence is flat, pivot, then 4 segments resting on a corner,
+and every one of the 5 sequences rounded. Of the 1{,}524\,s, the cube graph's build and solve
+took 98\,s, ranking the neighbours of the first sequence 649\,s, and the 5 runs of \texttt{plan}
+777\,s, of which their builds and Mosek solves took the 677\,s in the table. The run's peak
+memory was 9.5\,GB. With the cube's states fixed, \texttt{plan}'s bound was 1.3 above the cube
+graph's on each sequence, so the mixing of wrenches of opposite faces into a pure torque did not
+change the order of the sequences here. We did not measure how much of the 1.3 this mixing
+causes.
+
+\paragraph{The search that stops at the first plan.} The runs use Mosek on 4 threads, with no
+other solve running (\path{2026-12-02_15-58-09}, \path{2026-12-02_15-59-16} and
+\path{2026-12-02_16-00-05} under
+\path{SCRIPT_OUTPUTS/spatial_manipulation/plan_object_states_first/}). The gap is $(U - L)/U$
+with $L$ the cube graph's bound. ``Mosek coarse'' is Mosek's time summed over the solves of the
+cube graph, and ``Mosek fine'' over the relaxations of \texttt{plan} with the cube's states fixed
+and the restrictions of its rounding. The columns marked Sec.~\ref{sec:graph} are the graph of
+Section~\ref{sec:graph}, in run \texttt{2026-12-02\_06-56-06} for one finger. In each case the
+first sequence rounded.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrr}
+  case & $U$ & $L$ & gap & Mosek coarse & Mosek fine & total & $U$, Sec.~\ref{sec:graph}
+    & total, Sec.~\ref{sec:graph} \\
+  \hline
+  corner, 1 finger, $T = 6$ & 137.23 & 30.91 & 77.5\,\% & 20.7\,s & 1.6\,s & 64\,s & 82.63 & 1957\,s \\
+  flip, 1 finger, $T = 8$ & 125.46 & 84.89 & 32.3\,\% & 14.9\,s & 1.9\,s & 43\,s & 125.46 & 1224\,s \\
+  corner, 2 fingers, $T = 6$ & 31.03 & 28.09 & 9.5\,\% & 21.2\,s & 38.5\,s & 129\,s & -- & $> 6$\,h
+\end{tabular}
+\end{center}
+
+With one finger the search is about 30 times faster than the graph of
+Section~\ref{sec:graph}, and with two fingers 12 times faster than trying 5 sequences, at
+$U = 31.03$ against 30.03. On the flip it finds the same plan as the sequence of largest weight of
+the graph of Section~\ref{sec:graph}. On the corner with one finger, its plan costs $137.23$,
+against 82.63 for the graph of Section~\ref{sec:graph}: the first sequence, flat, pivot, then 4
+segments on a corner, rounds, but poorly. The cube graph's bound is weaker than that of the graph
+of Section~\ref{sec:graph}, 30.91 against 37.86 for the corner and 84.89 against 95.85 for the
+flip, since the set of wrenches does not see that one finger touches one face at a fixed point.
+Restricted to the sequences that the graph of Section~\ref{sec:graph} rounded, the cube graph gave
+$L \le U$ for all 6 of them.
+
+\paragraph{The finger rules.} As in the 2D graph, a finger's contact point stays at least
+\texttt{contact\_margin\_from\_face\_ends} from every edge of its face, set to the finger radius in
+the cases, and, unless \texttt{allow\_fingers\_on\_same\_face}, no two fingers touch the same face
+in one segment. The contact face sets leave out tuples with two fingers on one face, \texttt{plan}
+skips such sequences in rounding, and the restriction raises for them. The set of wrenches uses
+the faces shrunk by the margin. The table gives the runs with the rules, with no other solve
+running (\path{2026-12-02_17-01-45}, \path{2026-12-02_17-03-30} and \path{2026-12-02_17-04-27}).
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+  case & $U$ & $L$ & gap & Mosek coarse & Mosek fine & total & $U$, total without rules \\
+  \hline
+  corner, 1 finger, $T = 6$ & 97.41 & 33.18 & 65.9\,\% & 30.6\,s & 2.8\,s & 98\,s & 137.23, 64\,s \\
+  flip, 1 finger, $T = 8$ & 128.04 & 86.90 & 32.1\,\% & 15.6\,s & 2.8\,s & 57\,s & 125.46, 43\,s \\
+  corner, 2 fingers, $T = 6$ & 33.86 & 28.17 & 16.8\,\% & 34.3\,s & 27.5\,s & 166\,s & 31.03, 129\,s
+\end{tabular}
+\end{center}
+
+Each search stopped at its first sequence, the same cube sequence as without the rules. The
+margin raises $L$ (30.91 to 33.18, and 84.89 to 86.90). On the corner with one finger it lowers $U$
+from 137.23 to 97.41, since SNOPT starts from a different restriction. The two-finger corner costs
+more, as the fingers have to stay off each other's faces and away from the edges. The rounded
+sequences of the graph of Section~\ref{sec:graph} put no two fingers on one face, but the best
+plan of the flip with one finger has its contact point on the face's edge, 0.015 beyond the
+margin, as does the best plan of the pivot with two fingers. We rounded all 7 one-finger sequences of run
+\texttt{2026-12-02\_06-56-06} again with the rules, and the cube graph restricted to each gave
+$L \le U$.
+
+\paragraph{Limitations.} The set of wrenches is per knot point, so it does not see that a finger's
+contact point is fixed within a segment, or the finger-table constraint. Stopping at the first
+rounded plan leaves a large gap with one finger. Searching longer after the first plan is an
+option of the script that we have not run in 3D.
+
+\section{Sliding, a table edge and lifting}
+\label{sec:capabilities}
+
+This section adds these box states to the planner of Section~\ref{sec:object_first}: flat
+on a face and sliding in translation, flat on a face and sliding while turning about $z$, and,
+with a table that ends at a straight edge, flat on a face and overhanging the edge, and lifted.
+Each is an option of \texttt{SpatialManipulationProblem} that is off by default. With every option
+off, the states are those of the earlier sections. The programs hold the force balance at the
+last knot point of paragraph \emph{Force balance at the last knot point} below. On
+\texttt{pivot\_by\_45\_degrees\_onto\_edge} with two fingers and every option off, the planner
+gives $L = 10.757$ and $U = 11.147$, the values of Section~\ref{sec:object_first}.
+
+\paragraph{Sliding in translation.} Flat on a face, the corners on the table may slide in a
+direction $d \in \{\pm e_x, \pm e_y\}$ of W. Between consecutive knot points every corner $c$ on the
+table then moves by a nonnegative multiple of $d$,
+\begin{equation}
+  d^T (c_{k+1} - c_k) \ge 0, \qquad e^T (c_{k+1} - c_k) = 0, \label{eq:slide_motion}
+\end{equation}
+where $e$ is the horizontal unit vector orthogonal to $d$, and the corner's force $\lambda$ in W is on
+the boundary of the friction cone, opposite to $d$,
+\begin{equation}
+  \lambda_z \ge 0, \qquad (\lambda_x, \lambda_y) = -\mu_T \lambda_z (d_x, d_y). \label{eq:slide_force}
+\end{equation}
+Flat on a face, $R = R_z(\theta) R_0$ for a fixed $R_0$, and $e^T(c_{k+1} - c_k) = 0$ at the four
+corners fixes $\theta$, so the box translates without turning. For a box that translates along $d$
+every corner moves along $d$, and Coulomb friction is exactly \eqref{eq:slide_force}, so every such
+motion meets \eqref{eq:slide_motion} and \eqref{eq:slide_force}. Both are linear. A sliding state
+follows only itself, sticking flat on the same face and, with a table edge, an overhang on that
+face with the same sliding. Sticking flat on a face also goes to its sliding states.
+
+\paragraph{Sliding while turning.} When the box turns about $z$ while it slides, each corner moves
+in its own direction. We model the table's contact as point contacts at the four corners on the
+table, each with Coulomb friction opposite to its own motion $v = (c_{k+1} - c_k)_{xy}$:
+\begin{equation}
+  \lambda_x^2 + \lambda_y^2 = \mu_T^2 \lambda_z^2, \qquad
+  \lambda_x v_y - \lambda_y v_x = 0, \qquad
+  \lambda_x v_x + \lambda_y v_y \le 0. \label{eq:turn_force}
+\end{equation}
+With $v \neq 0$ these hold exactly when $(\lambda_x, \lambda_y) = -\mu_T \lambda_z v / \|v\|$. They
+are quadratic in $\lambda$ and bilinear in $\lambda$ and the poses at knot points $k$ and $k + 1$,
+which share a moment matrix. Point contacts at the corners approximate Coulomb friction over the
+pressure distribution of the face, and are exact for a box supported at its corners. The friction opposes the corner's
+displacement to the next knot point, not its velocity at knot point $k$. While the box turns, the
+two differ in direction by about half the angle it turns between the knot points, so a motion
+with Coulomb friction against the velocity at each knot point does not meet \eqref{eq:turn_force}.
+A corner at rest, $v = 0$, would by
+Coulomb friction allow $\|(\lambda_x, \lambda_y)\| < \mu_T \lambda_z$, which \eqref{eq:turn_force}
+excludes. A corner at rest gets a friction force on the boundary of the cone, in any direction.
+Plans in which a corner at rest carries friction strictly inside the cone are therefore not in
+these states.
+
+\paragraph{Table edge.} The table may end at $x = x_e$ and cover $x \le x_e$. A corner on the table
+then has $x \le x_e$. Flat on face $i$, the box may overhang the edge with an adjacent face $j$. Then the
+four corners of face $i$ are at height 0, the two corners on face $j$ are beyond the edge,
+$x \ge x_e$, and the other two are on the table and carry forces. The table touches the face where
+$x \le x_e$. That region is a quadrilateral with the two corners on the table and the two points
+where the line $x = x_e$ crosses the face's edges from a corner on the table $c_\mathrm{near}$ to a corner
+beyond the edge, $c_\mathrm{far}$. A crossing point is
+\begin{equation}
+  u(s) = c_\mathrm{near} + s (c_\mathrm{far} - c_\mathrm{near}), \quad s \in [0, 1], \qquad (p + R\, u(s))_x = x_e, \label{eq:crossing}
+\end{equation}
+bilinear in $R$ and $s$. Any pressure over the quadrilateral has the wrench of forces at its four
+corners, since a force $f$ at a convex combination $y = \sum_m w_m y_m$ of the corners has the
+wrench of the forces $w_m f$ at them, each in the same friction cone. Each crossing point gets a
+force $\lambda$ in W with the constraints of a corner, sticking or sliding, and the same force
+$\gamma = R^T \lambda$ in B, with its own variables. Then $\gamma$ enters the force balance
+\eqref{eq:force} linearly, and its torque $u(s) \times \gamma$ in \eqref{eq:torque} is bilinear in
+$s$ and $\gamma$. Overhanging states stick or slide along $\pm e_x$.
+
+Lifted, the box has no table contact and no orientation constraint, and every corner stays at or
+above height 0. A finger may be beyond the edge: its center $w = p + R x$ then has
+$w_x \ge x_e + r$ in place of $w_z \ge r$, so it can be below the table top and touch the overhanging
+part of the bottom face. The fingers' graphs get a copy of each state beyond the edge, which follows
+the state and is followed by it.
+
+\paragraph{Force balance at the last knot point.} In the last segment, forces act at all $n$ knot
+points, so the force balance holds also at the last knot point, where the box is at rest at the
+target pose. The table forces there are in the friction pyramid of a sticking contact, also when the
+last segment's state slides. They act at the corners of the target pose at height 0 that are on the
+table, and, in an overhang, at the crossing points. A lifted target has finger forces only. The
+balance holds at the last knot point only, so the box still moves within the last segment.
+
+\paragraph{What is left out.} Each of these leaves real plans out of the graph. The friction while
+turning and the last knot point without forces also change the model.
+\begin{itemize}
+  \item Only flat states slide. An overhang slides only along $\pm e_x$ and does not turn.
+  \item An overhang has exactly the two corners of one edge beyond the table's edge. A face with one
+    or three corners beyond it has no state, so the box goes from flat on the table to an overhang
+    only at a pose where those two corners are both on the edge.
+  \item The box's graph has no edge from an overhang or a sliding state to a pivot, and lifted
+    follows and is followed only by itself and sticking flat states, overhanging or not.
+  \item In sliding while turning, friction opposes the displacement to the next knot point, not the
+    velocity.
+  \item When the target pose has a corner at height 0 beyond the table's edge and the last state does
+    not overhang, no forces act at the last knot point, so the balance does not hold there.
+  \item Lifted, and beyond the edge in every state, the corners stay at or above the table top.
+  \item A finger near the table's edge is either above the table or a radius beyond the edge, which
+    leaves out positions where the sphere clears the edge diagonally.
+  \item A sliding state goes to and from sticking flat on its face only, apart from the overhang
+    transitions. Changing the sliding direction takes a sticking segment.
+  \item With \texttt{finger\_contact\_faces}, the fingers touch only the given faces.
+\end{itemize}
+
+\paragraph{Results.} Each case is planned object-first with two fingers,
+\texttt{distance\_to\_object} $= 0.1$ and 2 Mosek threads, and stops at the first rounded plan unless
+said otherwise. In every rounded plan below, no corner is below the table, no finger is inside the
+box or the table, and a free finger applies no force. The table gives each case without and with
+the force balance at the last knot point.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrrrrr}
+  case & balance & $T$ & $L$ & $U$ & gap & Mosek coarse & Mosek fine \\
+  \hline
+  slide along $y$, then pivot onto $+x$ & without & 6 & 32.00 & 44.68 & 28.4\,\% & 47.1\,s & 111.2\,s \\
+   & with & 6 & 32.02 & 44.71 & 28.4\,\% & 48.0\,s & 106.7\,s \\
+  push and turn by $90^\circ$ & without & 5 & 25.24 & 38.44 & 34.4\,\% & 28.7\,s & 283.7\,s \\
+   & with & 5 & 25.26 & 42.84 & 41.0\,\% & 25.0\,s & 180.7\,s \\
+  edge, squeeze $\pm x$ and lift (cube graph) & without & 6 & 1.56 & 6.11 & 74.5\,\% & 43.5\,s & 31.7\,s \\
+   & with & 6 & 2.04 & 8.52 & 76.0\,\% & 45.7\,s & 26.1\,s \\
+  edge, overhang, lift from below (sequence by hand) & without & 6 & 5.40 & 5.75 & 6.1\,\% & -- & 123.2\,s \\
+   & with & 6 & 6.27 & 6.63 & 5.4\,\% & -- & 85.9\,s \\
+\end{tabular}
+\end{center}
+
+The runs, in the order of the table, are
+\begin{itemize}
+  \item without: \path{2026-12-03_00-43-13}, \path{2026-12-03_00-55-12},
+    \path{2026-12-03_01-11-26} and \path{2026-12-03_01-40-32}
+  \item with: \path{2026-12-03_04-31-53}, \path{2026-12-03_02-06-25},
+    \path{2026-12-03_04-47-29} and \path{2026-12-03_02-06-20}.
+\end{itemize}
+In the first case the planner pivots
+onto $+x$ first and then slides the box 0.15\,m along $+y$ on that face, the reverse of the order in
+the case's name, at a lower cost. In the second, one finger pushes the $-x$ face and turns the box
+by $90^\circ$ over four segments of sliding while turning, after one sticking segment. In the
+rounded plan without the balance, the friction at every moving corner is within $0.03^\circ$ of $-v$
+and $\|(\lambda_x, \lambda_y)\| = \mu_T \lambda_z$ to $10^{-6}$. In both cases the box still slides
+in the last segment, also with the balance, since it holds at the last knot point only.
+
+The edge cases have $x_e = 0.08$, sliding allowed, box states on faces 0, 1 and 5 only, and the
+target $p = (0.07, 0, 0.1)$, lifted by 0.05\,m with 0.04\,m beyond the edge. The cube graph returned a
+plan in which the two fingers squeeze the $\pm x$ faces, lift the box off the table without an
+overhang and carry it to the target. Without the balance, searching for 20 minutes after its first
+plan (run \path{2026-12-03_01-19-41}), it tried 8 box sequences and none of them slid into an
+overhang. Its bound $L$ is weak, since the set of finger wrenches of the lifted state includes a
+finger on the bottom face wherever the box is. With finger contacts only on faces 1 and 5 the cube
+graph's first sequence went straight from flat to lifted and its search ended without a plan. We
+then ran the fine step of object-first, \texttt{plan} with the box sequence fixed by hand to flat,
+sliding along $+x$, overhanging face 0 while sliding, overhanging, lifted, lifted, and the fingers'
+states free. Its $L$ is a lower bound for that box sequence only.
+Finger 0 pushes the $-x$ face. Finger 1 starts below the table top beyond the edge, moves to
+$x = x_e + r$ under the overhanging part of the bottom face and presses it from below, and the
+fingers lift the box. It costs less than the cube graph's plan. In the rounded plan each crossing
+point is at $x = x_e$, its force is $-\mu_T \lambda_z e_x$ while the box slides, and finger 1 stays
+at $x \ge x_e + r$ while it is below the table top. So the box's states contain this plan, and the
+cube graph did not find it in this case.
+
+\end{document}

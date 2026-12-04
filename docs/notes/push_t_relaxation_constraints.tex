@@ -1,0 +1,81 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+
+\title{Which Constraints of the Push-T Relaxation Matter}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+The published planner relaxes each face-contact mode with one moment matrix per pair of
+consecutive knot points, in \texttt{band\_sparse\_semidefinite\_relaxation.py}. For each pair it
+adds the products of every pair of linear constraints. We counted these constraints, removed exact
+duplicates, and removed two groups of constraints one at a time, on Push-T with the 8 start and
+goal poses of \texttt{get\_default\_experiment\_plans(0, 8, config)}.
+
+Removing the duplicates leaves the relaxation unchanged and cuts the Mosek time of the relaxed GCS
+by about 10 \%. Removing either group makes the relaxation looser, so both groups stay.
+
+\section{Constraint counts}
+
+For one face-contact vertex of plan 0, with 3 knot points of 7, 7 and 5 variables and moment
+matrices of size 15 and 13:
+\begin{itemize}
+  \item 277 linear equalities and 537 linear inequalities.
+  \item 479 of the inequalities are products involving a bounding box, 28 are products within a
+    knot point and 12 are products across knot points. 18 are added without products.
+  \item 22 equalities and 156 inequalities are exact copies of other rows. The code adds both the
+    $(i, j)$ and the $(j, i)$ entry of each symmetric product matrix, and the block shared by two
+    neighbouring moment matrices twice.
+\end{itemize}
+Over the whole GCS, Mosek reports 206{,}700 constraints, and 164{,}012 without the copies. Each
+contact vertex has 16 edges, and its constraints appear once per edge. Mosek's presolve is off in
+the planner, so Mosek does not remove the copies itself.
+
+\section{Removing the duplicates}
+
+Without the copies the vertex sets are the same. Minimizing 30 random linear objectives over one
+vertex set gives the same values to $6 \times 10^{-8}$ relative. At Mosek tolerance $10^{-8}$ the
+relaxed GCS costs of plan 0 agree to $8 \times 10^{-5}$ relative.
+
+At the planner's tolerance of $10^{-4}$, the relaxed cost of plan 0 differs by 0.83 \%. This is
+solver error, not a change in the relaxation: at that tolerance even the original relaxation stops
+1.5 \% below its optimum. Gaps that differ by less than this should not be read as differences.
+
+The Mosek time of the relaxed GCS on plans 2 to 7 has a median of 43.1 s without the copies and
+46.5 s with them.
+
+\section{Removing groups of constraints}
+
+Both removals start from the relaxation without copies.
+
+\begin{center}
+\begin{tabular}{lrll}
+  variant & median Mosek time & relaxed cost at $10^{-8}$ & rounded cost \\
+  \hline
+  without copies & 43.1 s & reference & reference \\
+  no products with bounding boxes & 33.4 s & 3.0 to 9.4 \% lower & worse on 6 of 8 plans \\
+  no redundant dynamics & 43.4 s & up to $4.3 \times 10^{-4}$ lower & worse on plan 2
+\end{tabular}
+\end{center}
+
+Without the products involving bounding boxes, the gap on plan 0 rises from 20.3 \% to 40.9 \%
+and the rounded cost from 61.92 to 66.38. Without the redundant dynamics constraints
+($R^T v = c f$ next to $v = R c f$), the time does not change, and the gap of plan 2 rises from
+9.9 \% to 20.1 \%. No variant made a plan fail.
+
+\section{Limitations}
+
+Most timings were taken while other jobs ran on the same machine, at times with a load average of
+about 28. The times of the variants are rough, and only the reference times on plans 2 to 7 were
+taken without another logged job. The costs at tolerance $10^{-8}$ all reached an optimal status
+and are reliable.
+
+The runs are in \texttt{SCRIPT\_OUTPUTS/experiments/run\_tee\_relaxation\_variants/}, from
+\texttt{scripts/experiments/run\_tee\_relaxation\_variants.py}.
+
+\end{document}

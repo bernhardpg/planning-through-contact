@@ -1,7 +1,5 @@
 import time
-import tkinter as tk
 from dataclasses import dataclass
-from tkinter import Canvas
 from typing import List, Optional
 
 import numpy as np
@@ -209,6 +207,9 @@ class Visualizer2d:
         num_frames = curve_lengths[0]
         pause_between_frames = 1 / frames_per_sec
 
+        # Imported here so that importing this module does not need a Python built with Tk.
+        import tkinter as tk
+
         self.root = tk.Tk()
         self.root.title("Visualization")
 
@@ -225,7 +226,7 @@ class Visualizer2d:
             "%dx%d+%d+%d" % (self.WINDOW_WIDTH, self.WINDOW_HEIGHT, x, y)
         )
 
-        self.canvas = Canvas(
+        self.canvas = tk.Canvas(
             self.root, width=self.WINDOW_WIDTH, height=self.WINDOW_HEIGHT, bg="white"
         )
         self.canvas.pack()
@@ -306,7 +307,7 @@ class Visualizer2d:
             )
         else:
             self.canvas.create_line(
-                force_points, width=2, arrow=tk.LAST, fill=force.color.hex_format()
+                force_points, width=2, arrow="last", fill=force.color.hex_format()
             )
 
     def _draw_polygon(

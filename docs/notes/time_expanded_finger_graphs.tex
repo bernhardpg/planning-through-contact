@@ -1,0 +1,145 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[margin=1in]{geometry}
+
+\title{One Time-Expanded Graph per Finger}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Summary}
+
+With several fingers, a GCS with one vertex per mode has one vertex per tuple of finger states,
+so its size grows exponentially in the number of fingers. We instead fix the number of time
+segments and give each finger its own graph over the segments. The fingers and the object
+interact only through the summed contact force and torque, which enter the object's dynamics
+linearly once the dynamics are written in the object frame. On a box rotated by $90^\circ$ with
+two fingers, this relaxation had a gap of 0.2 \% and solved in 12.6 s, against a gap of about
+900 \% and 73 s for the GCS with one vertex per pair of finger states. With fewer segments it
+solved in 2.5 to 5.6 s, and on 8 targets every plan rounded, with gaps from 0 to 8 \% on 7 of them
+and 40 \% on one.
+
+\section{Formulation}
+
+The trajectory has $T$ segments of $n$ knot points, and consecutive segments share their boundary
+instant, so the instants are $i = 0, \dots, M$ with $M = T(n - 1)$. Each finger is in one state
+per segment: in contact with face $j$, or free beyond face $j$. The states are as in the
+published planner: in contact, the finger's position $x$ lies on the face and is fixed in the
+object frame B, and its force lies in the friction cone. Free, $x$ lies beyond the face and the
+force is zero.
+
+\paragraph{Object.} Let $(p_i, \cos\theta_i, \sin\theta_i)$ be the object's pose at instant $i$,
+with rotation $R_i$, and let $F_i \in \mathbb{R}^2$ and $\tau_i \in \mathbb{R}$ be the summed force
+and torque of the fingers in frame B, divided by the force scale $s$. The quasi-static dynamics of
+the published planner, written in the object frame, are
+\begin{align}
+  R_i^T (p_{i+1} - p_i) / h &= c_f s F_i, \label{eq:translation} \\
+  (\cos\theta_i \sin\theta_{i+1} - \sin\theta_i \cos\theta_{i+1}) / h &= c_\tau s \tau_i,
+  \label{eq:rotation}
+\end{align}
+with time step $h$ and limit surface constants $c_f$ and $c_\tau$. They are equivalent to the
+published form $p_{i+1} - p_i = h c_f s R_i F_i$, since $R_i^T R_i = I$. The left sides involve
+only the object's pose, so the object has its own semidefinite relaxation, with one moment
+matrix per pair of consecutive instants over $(1, q_i, q_{i+1}, F_i, \tau_i)$, where $q_i$ is
+the pose.
+
+\paragraph{Fingers.} Each finger has a graph with one vertex per segment and state. The vertex
+set is the semidefinite relaxation of the finger's own program over the segment: its positions,
+its forces $f_k$, and its torques $\tau_k = (x - r n_j) \times f_k$ about the contact point, where
+$r$ is the finger radius and $n_j$ the face's outward normal. An edge goes from a state in
+segment $s$ to the same state, the other state on the same face, or (when free) free beyond a
+neighbouring face, in segment $s + 1$. It requires the finger positions at the shared instant to
+agree. Each graph is relaxed as a GCS: a flow $\varphi_e \ge 0$ per edge, and per edge two copies
+$z_e^u \in \varphi_e X_u$ and $z_e^v \in \varphi_e X_v$ of the vertex sets, with flow and copies
+conserved at each vertex and unit flow out of the source.
+
+\paragraph{Coupling.} $F_i$ and $\tau_i$ equal the sums, over the fingers and the states of the
+segment containing instant $i$, of the force and torque entries of the copies on the vertices'
+incoming edges. This is linear. No product of a finger's variables and the object's variables
+appears, so splitting the problem into the object and the fingers loses nothing. What the
+relaxation loses is how the flows mix states, and the moment relaxations themselves.
+
+\paragraph{Rounding.} For each finger we follow the largest flow from the source, which gives one
+state per segment, and so one mode per segment. SNOPT then solves the nonconvex program of that
+sequence of modes, started from the relaxation's first moments.
+
+\section{Results}
+
+The box of the published planner (side 0.2 m), two fingers starting left and right of it, and a
+target rotated by $90^\circ$ in place. The time-expanded graphs use 12 segments of 3 knot
+points. Mosek ran on 8 threads.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+  relaxation & $L$ & $U$ & gap $(U - L)/L$ & Mosek time \\
+  \hline
+  GCS, one vertex per pair of finger states & 2.08 & 20.9 & 900 \% & 73 s \\
+  time-expanded graphs & 13.54 & 13.57 & 0.2 \% & 12.6 s \\
+  time-expanded graphs, no products of linear constraints & 11.21 & -- & -- & 2.2 s
+\end{tabular}
+\end{center}
+
+The GCS with one vertex per pair of finger states had 64 vertices, 336 edges and 3 knot points
+per vertex, and left out the products of linear constraints. In the time-expanded plan, both
+fingers move to opposite corners and rotate the box together for 11 segments. The relaxed and
+the rounded trajectories are nearly identical. Without the products of linear constraints, the
+time-expanded relaxation still had $L = 11.21$, but SNOPT failed to round it.
+
+\paragraph{Size and speed.} With 12 segments of 3 knot points, the program had 38{,}669 variables,
+1{,}104 positive semidefinite blocks of 7 to 12 rows, and 197{,}025 linear constraint rows. The
+object accounts for 3{,}711 of the rows. The rest come from the finger graphs: each has 276 edges,
+and each edge carries two copies of a vertex set, with the products of its linear constraints (214
+rows for a contact state and 120 for a free state). A free finger's program has only linear
+constraints and a convex quadratic cost, so its vertex set needs no relaxation. Using the program
+itself, with the perspective of the cost as a rotated second-order cone, left $L$ unchanged and
+took Mosek from 12.6 s to 10.2 s. The plan lasts 12 s in each row below, so the costs differ only
+through the time step $h$. They are not comparable between rows, since the cost sums squared
+changes per time step.
+
+\begin{center}
+\begin{tabular}{lrrrr}
+  segments $\times$ knot points, $h$ & Mosek time & $L$ & $U$ & gap \\
+  \hline
+  $12 \times 3$, 0.5 s & 10.2 s & 13.54 & 13.57 & 0.2 \% \\
+  $6 \times 5$, 0.5 s & 11.8 s & 14.83 & 14.83 & 0.0 \% \\
+  $6 \times 3$, 1 s & 2.5 s & 25.97 & 25.99 & 0.1 \%
+\end{tabular}
+\end{center}
+
+Fewer segments with more knot points each is not faster, since the contact sets then hold more
+forces, and the products of their linear constraints grow about quadratically in that number.
+
+\paragraph{Eight start and goal poses.} With 6 segments of 3 knot points and $h = 1$ s, from the
+origin to 8 target poses:
+
+\begin{center}
+\begin{tabular}{rlrrrr}
+  case & target $(x, y, \theta)$ & $L$ & $U$ & gap & Mosek time \\
+  \hline
+  0 & $0, 0, 90^\circ$ & 25.97 & 25.99 & 0.1 \% & 2.5 s \\
+  1 & $0, 0, -90^\circ$ & 25.97 & 25.99 & 0.1 \% & 2.8 s \\
+  2 & $0, 0, 45^\circ$ & 6.53 & 6.64 & 1.7 \% & 3.9 s \\
+  3 & $0.1, 0, 0$ & 4.06 & 4.19 & 3.2 \% & 5.6 s \\
+  4 & $0, 0.1, 0$ & 3.93 & 3.93 & 0.0 \% & 2.6 s \\
+  5 & $0.1, 0.1, 45^\circ$ & 14.69 & 20.57 & 40.1 \% & 4.5 s \\
+  6 & $-0.1, 0.05, 60^\circ$ & 17.02 & 18.20 & 6.9 \% & 2.6 s \\
+  7 & $0.05, -0.1, -60^\circ$ & 17.36 & 18.79 & 8.3 \% & 3.4 s
+\end{tabular}
+\end{center}
+
+Every case rounded, with SNOPT taking under 0.02 s. Pure rotations and pure translations have gaps
+of at most 3.2 \%. Combined motions have gaps of 7 to 8 \%, and 40 \% on case 5. In case 5 the
+relaxed and the rounded trajectories differ halfway: the relaxed object is already rotated, while
+the rounded plan pushes from the bottom corner. The likely cause is a flow split between several
+sequences of states, of which following the largest flow picks one that is not the best.
+
+\section{Limitations}
+
+The comparisons are on one box and 8 targets from one start. The two relaxations differ in more than the decomposition: the
+time-expanded graphs fix the number of segments and let a finger stay in a state over several
+segments, while a path in the GCS with one vertex per pair of finger states has a variable number
+of modes of fixed length. Finger-finger collisions are left out.
+
+\end{document}
