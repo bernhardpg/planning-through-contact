@@ -1437,6 +1437,69 @@ a jaw or the palm crosses the box in 14 of 256 frames with a fixed axis and in 1
 rotating one. In the card's video, with $\bar w = 0.12$\,m and $\ell = 0.1$\,m, a jaw or the palm
 crosses the card in 158 of 256 frames, and a tip goes up to 0.044\,m below the table top.
 
+\section{Shorter arms and a quarter turn of the box}
+\label{sec:shorter_arms}
+
+\paragraph{Tasks.} In this section, each arm link of the one-finger pivot, the two-finger pivot and
+the grasp is $3/4$ as long as in Sections~\ref{sec:arm} to \ref{sec:arm_rounding}, and the bases are
+closer to the box. Each link of the arms in the two-finger pivot with a hand is also $3/4$ as long,
+and the hand starts closer to the box. The card with fixed arms keeps its arms. Two cases are new.
+In the card pick-up with a hand, the fingers of the card pick-up are the tips of two arms on a hand
+of $0.3 \times 0.04$\,m. In the quarter turn, a $0.1 \times 0.1$\,m box starts flat on its bottom
+face and ends flat on its right face, turned by $-90^\circ$, with its center $0.1$\,m to the right
+of its start. Its hand-picked sequence has 6 segments: flat on the bottom face for two, a pivot
+about the bottom right corner for two and flat on the right face for two. One finger is beside the
+left face and then on it. The other is beside the right face, then beside the top face and then on
+it. The graph chooses its own sequence of 6 segments. The table has no edge, and the friction
+coefficients are $0.5$ between the box and the table and $0.5$ between the box and the fingers. Two
+arms on a hand of $0.3 \times 0.04$\,m turn the box. The second column of the table gives the arms'
+bases in W for a case without a hand, and the hand's initial center in W for a case with one. The
+third gives the length of both links of each arm, or of every link when all are equal. The shoulder
+ranges are those of $q_1$ of the left arm, then of the right arm, in degrees:
+\begin{center}
+\footnotesize
+\begin{tabular}{llll}
+  case & bases or hand's initial center & links (m) & shoulder ranges \\
+  \hline
+  pivot, one finger & $(0.04, 0.39)$ & $0.225$ & $[-105, -10]$ \\
+  pivot, two fingers & $(-0.25, 0.45)$, $(0.1, 0.45)$ & $0.225$, $0.1875$ &
+    $[-125, -30]$, $[-95, -40]$ \\
+  grasp & $(-0.3, 0.41)$, $(0.1, 0.41)$ & $0.225$, $0.225$ & $[-110, -55]$, $[-85, -45]$ \\
+  pivot, hand & $(0, 0.4)$ & $0.1875$ & $[-150, -55]$, $[-85, -15]$ \\
+  card, hand & $(-0.05, 0.25)$ & $0.125$ & $[-177, -36]$, $[-116, -10]$ \\
+  quarter turn, hand & $(0, 0.22)$ & $0.125$ & $[-180, -20]$, $[-145, 10]$ \\
+\end{tabular}
+\end{center}
+On a hand, the left arm is based at the hand's left end with its elbow bent to the left, and the
+right arm at its right end with its elbow bent to the right. The hand's weights are
+$(\rho_h, \sigma_h) = (10\rho, 10\rho)$ in the pivot and $(\rho, 0)$ in the card and the quarter
+turn.
+
+\paragraph{Results.} We solve the graph with pairs and contact face sets, with 2 Mosek threads,
+$n = 3$, 100 sampled sequences, the finger's displacement cost in W
+(Section~\ref{sec:world_frame_finger_cost}) and the rounding options of
+Section~\ref{sec:arm_rounding}. $U$ leaves out the cost of the rounding options. The gap is
+$(U - L)/U$. Rounded counts the tried sequences whose SNOPT solve succeeds, out of the sequence of
+largest flow and the distinct sampled ones.
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  case & $L$ & $U$ & gap & Mosek time & build time & rounded \\
+  \hline
+  pivot, one finger & 64.65 & 65.82 & 1.8\,\% & 3\,s & 15\,s & 6/10 \\
+  pivot, two fingers & 33.69 & 33.70 & 0.03\,\% & 14\,s & 65\,s & 1/1 \\
+  grasp & 7.681 & 7.685 & 0.05\,\% & 5\,s & 35\,s & 4/4 \\
+  pivot, hand & 33.69 & 33.77 & 0.24\,\% & 38\,s & 169\,s & 1/1 \\
+  card, hand & 0.795 & 1.018 & 21.9\,\% & 212\,s & 475\,s & 15/59 \\
+  quarter turn, hand & 26.51 & 26.54 & 0.11\,\% & 63\,s & 227\,s & 15/15 \\
+\end{tabular}
+\end{center}
+Mosek reports the graph's relaxation optimal in every case. In the best plan of the quarter turn,
+the box lies flat for the first segment and pivots about its bottom right corner for the other five,
+so the graph does not use the flat state on the right face. The left finger is on the left face in
+segments 2 to 4, and the right finger is on the top face in segments 5 and 6. We did not run the
+hand-picked sequence through rounding. Its restriction alone, with 1 Mosek thread, has cost 62.57,
+so the graph finds a cheaper sequence.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions
