@@ -21,8 +21,11 @@ also holds the arm's constraints. The pairs' weights and variables sum to those 
 vertices. The pairs then hold the constraints and the costs, and a vertex set of either graph is
 only the box of its variables' bounds. With a hand, the hand's pose is among the object's
 variables. So every finger's pairs and the object's vertices hold the hand's pose, and the edges
-make it equal at the shared instant of consecutive segments. The pairs add these
-constraints, and each holds in every plan the graphs allow:
+make it equal at the shared instant of consecutive segments. With a parallel-jaw gripper, the
+gripper's configuration is among the object's variables. So every finger's pairs and the object's
+vertices hold it, and the edges make it equal at the shared instant of consecutive segments.
+Finger j's pairs also hold the constraints of add_jaw_constraints for jaw j. The pairs also add
+the constraints below, and each holds in every plan the graphs allow:
 
 - A pair is left out when the object is flat on face i and the finger is on or beyond face i,
   where the table is, when face i is against the wall and the finger is on or beyond face i,
@@ -124,6 +127,7 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     add_finger_positions_in_world,
     add_finger_table_constraint,
     add_finger_wall_constraint,
+    add_jaw_constraints,
     add_object_pose_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
@@ -811,11 +815,11 @@ def _object_graph_relaxation(
     fingers, and Σⱼ σ²w ‖fⱼₖ‖² ≥ (σ²w / J) ‖Σⱼ fⱼₖ‖² by the Cauchy–Schwarz inequality. The fingers'
     displacement costs are nonnegative. So the relaxed cost is at most the plan's cost.
 
-    The object's graph leaves out the hand. The relaxed cost is still at most the cost of every plan
-    with a hand, since the hand's constraints only remove plans and the hand's cost is
-    nonnegative.
+    The object's graph leaves out the hand and the parallel-jaw gripper. The relaxed cost is at
+    most the cost of every plan with a hand or a gripper, since their constraints only remove plans
+    and their costs are nonnegative.
     """
-    problem = dataclasses.replace(problem, hand=None)
+    problem = dataclasses.replace(problem, hand=None, parallel_jaw_gripper=None)
     graph_start = time.time()
     prog = MathematicalProgram()
     initial_pose_values = pose_values(initial_pose)
@@ -1345,6 +1349,7 @@ def _add_graphs(
                 object_states,
                 finger_states[j][0],
                 _arm_of_finger(problem, j),
+                _jaw_of_finger(problem, j),
                 num_segments,
                 n,
                 with_object_cost=j == 0 and not contact_face_sets,
@@ -1413,8 +1418,20 @@ def _add_graphs(
         object_final_states,
         lambda segment, state: state in object_vertices[segment],
         lambda variables: (
-            np.concatenate([variables.poses[0], variables.hand_poses[0]]),
-            np.concatenate([variables.poses[-1], variables.hand_poses[-1]]),
+            np.concatenate(
+                [
+                    variables.poses[0],
+                    variables.hand_poses[0],
+                    variables.gripper_configurations[0],
+                ]
+            ),
+            np.concatenate(
+                [
+                    variables.poses[-1],
+                    variables.hand_poses[-1],
+                    variables.gripper_configurations[-1],
+                ]
+            ),
         ),
         initial_values=np.concatenate(
             [initial_pose_values]
@@ -1471,6 +1488,7 @@ def _add_graphs(
                         prog,
                         problem,
                         _arm_of_finger(problem, j),
+                        _jaw_of_finger(problem, j),
                         segment,
                         n,
                         object_edges,
@@ -1976,11 +1994,18 @@ def _arm_of_finger(problem: VerticalPlaneProblem, j: int) -> TwoLinkArm | None:
     return None if problem.arms is None else problem.arms[j]
 
 
+def _jaw_of_finger(problem: VerticalPlaneProblem, j: int) -> int | None:
+    """Returns the parallel-jaw gripper's jaw whose tip is finger j, which is jaw j, or None when
+    the problem has no parallel-jaw gripper."""
+    return None if problem.parallel_jaw_gripper is None else j
+
+
 def _pair_programs_by_segment(
     problem: VerticalPlaneProblem,
     object_states: list[ObjectState],
     finger_states: list[FingerState],
     arm: TwoLinkArm | None,
+    jaw: int | None,
     num_segments: int,
     n: int,
     with_object_cost: bool,
@@ -1996,9 +2021,10 @@ def _pair_programs_by_segment(
 ) -> list[dict[tuple[ObjectState, FingerState], StateProgram]]:
     """Returns, per segment, the program of each pair of an object state and a finger state that
     can occur together, as _pair_programs builds them with arm, which is None when the finger has
-    no arm. With with_first_and_last_second_moments, the programs hold the second moments of the
-    products of the entries of the pose, the finger's position and the hand's pose at the first
-    and the last knot point.
+    no arm, and jaw, the parallel-jaw gripper's jaw whose tip the finger is, or None without a
+    gripper. With with_first_and_last_second_moments, the programs hold the second moments of the
+    products of the entries of the pose, the finger's position, the hand's pose and the gripper's
+    configuration at the first and the last knot point.
     programs_by_arguments holds the programs built so far, and executor checks the sets, as in
     _pair_programs. With separate_kinematics_and_force_groups, the pair programs have two moment
     matrices per pair of consecutive knot points. One holds the object's pose, x, the cosines and
@@ -2031,6 +2057,7 @@ def _pair_programs_by_segment(
                 object_states,
                 finger_states,
                 arm,
+                jaw,
                 n,
                 with_object_cost,
                 all_fingers_free[segment],
@@ -2132,6 +2159,7 @@ def _pair_programs(
     object_states: list[ObjectState],
     finger_states: list[FingerState],
     arm: TwoLinkArm | None,
+    jaw: int | None,
     n: int,
     with_object_cost: bool,
     fingers_free: bool,
@@ -2146,7 +2174,7 @@ def _pair_programs(
 ) -> dict[tuple[ObjectState, FingerState], StateProgram]:
     """Returns the program of each pair of an object state and a finger state that can occur
     together in a segment, as _pair_program builds it with arm, which is None when the finger has
-    no arm.
+    no arm, and jaw, which is None without a parallel-jaw gripper.
 
     A pair cannot occur when the object is flat on face i and the finger is on or beyond face i,
     where the table is, when face i is against the wall and the finger is on or beyond face i,
@@ -2165,6 +2193,7 @@ def _pair_programs(
             o,
             f,
             arm,
+            jaw,
             n,
             with_object_cost,
             fingers_free,
@@ -2176,6 +2205,7 @@ def _pair_programs(
             o,
             f,
             arm,
+            jaw,
             n,
             with_object_cost,
             fingers_free,
@@ -2213,6 +2243,7 @@ def _pair_program(
     object_state: ObjectState,
     finger_state: FingerState,
     arm: TwoLinkArm | None,
+    jaw: int | None,
     n: int,
     with_object_cost: bool,
     fingers_free: bool,
@@ -2232,8 +2263,11 @@ def _pair_program(
     finger-wall constraint. If arm is given, it holds at every knot point the arm's constraints,
     which put the arm's tip at the finger's center, keep the elbow at or above the table, and keep
     the arm's joint angles in their ranges. With a hand, the arm's base is fixed to the
-    hand, whose pose is among the object's variables. Let f and τ_f be the finger's force and
-    torque.
+    hand, whose pose is among the object's variables. If jaw is given, it holds at every knot point
+    the constraints of add_jaw_constraints, which put the finger at the tip of that jaw of the
+    parallel-jaw gripper and, when the finger is in contact, the face on the jaw's inner side. The
+    gripper's configuration is among the object's variables. Let f and τ_f be the finger's force
+    and torque.
 
     - With one finger, F = f and τ = τ_f.
     - With several fingers, F and τ have the bounds of _add_finger_force_and_torque_bounds.
@@ -2250,14 +2284,16 @@ def _pair_program(
 
     Its costs are the finger's, and the object's if with_object_cost. With
     with_first_and_last_second_moments, its variables hold the second moments of the products of the
-    entries of the pose, x and the hand's pose at the first and the last knot point.
+    entries of the pose, x, the hand's pose and the gripper's configuration at the first and the
+    last knot point.
 
     The relaxation has, per pair of consecutive knot points k and k + 1, one moment matrix over the
     entries of both knot points. With separate_kinematics_and_force_groups, it has two instead, each
     over these entries of both knot points:
 
-    - the object's pose, x, the cosines and sines of the arm's angles, the hand's pose and, with
-      finger_displacement_in_world_frame, the finger's positions w in W
+    - the object's pose, x, the cosines and sines of the arm's angles, the hand's pose, the
+      gripper's configuration and, with finger_displacement_in_world_frame, the finger's
+      positions w in W
     - the object's pose, x, and the forces and torques of the object and the finger
 
     Every product of two variables in a constraint or a cost term is an entry of one of these two
@@ -2311,6 +2347,14 @@ def _pair_program(
         for k in range(n)
     ]
     positions_W = [[] if finger_positions_W is None else list(w) for w in finger_W]
+    if jaw is not None:
+        for k in range(n):
+            configuration = obj.gripper_configuration(k)
+            if configuration is None:
+                raise ValueError("A finger with a jaw needs a problem with a parallel-jaw gripper.")
+            add_jaw_constraints(
+                pair_prog, problem, jaw, finger_state, obj.poses[k], finger_W[k], configuration
+            )
     if problem.num_fingers == 1:
         for k in obj.knot_points_with_forces:
             for row in range(2):
@@ -2346,6 +2390,7 @@ def _pair_program(
                 *finger.xs[k],
                 *arm_cos_sin[k],
                 *obj.hand_poses[k],
+                *obj.gripper_configurations[k],
                 *positions_W[k],
             ],
             n,
@@ -2377,7 +2422,12 @@ def _pair_program(
         variable_groups,
         RelaxationMethod.EQUALITY_COORDINATES,
         (
-            [np.concatenate([obj.poses[k], finger.xs[k], obj.hand_poses[k]]) for k in (0, n - 1)]
+            [
+                np.concatenate(
+                    [obj.poses[k], finger.xs[k], obj.hand_poses[k], obj.gripper_configurations[k]]
+                )
+                for k in (0, n - 1)
+            ]
             if with_first_and_last_second_moments
             else None
         ),
@@ -2472,7 +2522,8 @@ def _contact_face_programs_by_segment(
       knot point to that value.
 
     With with_first_and_last_second_moments, the programs hold the second moments of the products
-    of the entries of the pose and the hand's pose at the first and the last knot point.
+    of the entries of the pose, the hand's pose and the gripper's configuration at the first and
+    the last knot point.
 
     Segments with the same fixed values and the same pair programs share one dict. If executor is
     given, its processes check the sets, as _feasible_programs states.
@@ -2563,7 +2614,8 @@ def _contact_face_program(
     It does not hold the finger-table constraints. The relaxation has one moment matrix per pair of
     consecutive knot points, over the object's entries and those of every finger in contact. With
     with_first_and_last_second_moments, its variables hold the second moments of the products of the
-    entries of the pose and the hand's pose at the first and the last knot point.
+    entries of the pose, the hand's pose and the gripper's configuration at the first and the last
+    knot point.
 
     Argument. Take a plan with object state o and finger states σⱼ in the segment, and let cⱼ be the
     contact face of σⱼ. The plan meets the object's constraints and each contact finger's
@@ -2620,7 +2672,10 @@ def _contact_face_program(
         ),
         RelaxationMethod.EQUALITY_COORDINATES,
         (
-            [np.concatenate([obj.poses[k], obj.hand_poses[k]]) for k in (0, n - 1)]
+            [
+                np.concatenate([obj.poses[k], obj.hand_poses[k], obj.gripper_configurations[k]])
+                for k in (0, n - 1)
+            ]
             if with_first_and_last_second_moments
             else None
         ),
@@ -2701,6 +2756,7 @@ def _add_transition_constraints(
     prog: MathematicalProgram,
     problem: VerticalPlaneProblem,
     arm: TwoLinkArm | None,
+    jaw: int | None,
     segment: int,
     n: int,
     object_edges: list[GraphEdge],
@@ -2715,9 +2771,9 @@ def _add_transition_constraints(
     at most the summed weights of the pairs (o′, σ), σ ∈ A(o, o′), of the segment.
 
     A(o, o′) is the set of finger states σ that allow the transition from o to o′. σ allows it when
-    MOSEK does not report the set of _pair_program for (o′, σ) with arm, without costs, infeasible,
-    with the pose at the first knot point also meeting o's pose constraints and the orientation of
-    add_orientation_of_faces_in_contact for o.
+    MOSEK does not report the set of _pair_program for (o′, σ) with arm and jaw, without costs,
+    infeasible, with the pose at the first knot point also meeting o's pose constraints and the
+    orientation of add_orientation_of_faces_in_contact for o.
     transition_verdicts holds MOSEK's earlier answers for this problem, and gets each new answer.
 
     Argument. Take a plan with object state o in segment − 1, o′ in the segment, and finger state σ
@@ -2746,6 +2802,7 @@ def _add_transition_constraints(
                 next_o,
                 f,
                 arm,
+                jaw,
                 n,
                 fingers_free,
                 last_pose,
@@ -2783,15 +2840,16 @@ def _allows_transition(
     next_o: ObjectState,
     finger_state: FingerState,
     arm: TwoLinkArm | None,
+    jaw: int | None,
     n: int,
     fingers_free: bool,
     last_pose: npt.NDArray[np.float64] | None,
     options: SolverOptions,
     verdicts: dict[tuple, bool],
 ) -> bool:
-    """Returns whether MOSEK does not report _pair_program for (next_o, finger_state) with arm,
-    without costs, infeasible, with the first pose meeting o's pose constraints and the orientation
-    of add_orientation_of_faces_in_contact for o.
+    """Returns whether MOSEK does not report _pair_program for (next_o, finger_state) with arm and
+    jaw, without costs, infeasible, with the first pose meeting o's pose constraints and the
+    orientation of add_orientation_of_faces_in_contact for o.
 
     verdicts holds the answers of earlier calls with the same problem, keyed by the other arguments,
     and gets this call's answer.
@@ -2801,6 +2859,7 @@ def _allows_transition(
         next_o,
         finger_state,
         arm,
+        jaw,
         n,
         fingers_free,
         None if last_pose is None else tuple(last_pose),
@@ -2811,6 +2870,7 @@ def _allows_transition(
             next_o,
             finger_state,
             arm,
+            jaw,
             n,
             False,
             fingers_free,
@@ -2935,7 +2995,8 @@ def _tie_second_moments_across_segments(
 
 def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> list[object]:
     """Returns the object's entries of knot point k, or of all knot points, in a fixed order, with
-    the hand's pose when the problem has a hand."""
+    the hand's pose when the problem has a hand and the gripper's configuration when it has a
+    parallel-jaw gripper."""
     knots = range(len(variables.poses)) if k is None else [k]
     return [
         entry
@@ -2948,6 +3009,7 @@ def _object_entries(variables: ObjectSegmentVariables, k: int | None = None) -> 
             *variables.finger_forces[i],
             variables.finger_torques[i],
             *variables.hand_poses[i],
+            *variables.gripper_configurations[i],
         ]
     ]
 
@@ -2995,6 +3057,9 @@ def _relaxed_knot_points(
                 for force in obj.wall_forces[k]
             ]
             hand_pose = [object_copy.unscaled_value(result, e) for e in obj.hand_poses[k]]
+            gripper_configuration = [
+                object_copy.unscaled_value(result, e) for e in obj.gripper_configurations[k]
+            ]
             xs = [[c.unscaled_value(result, e) for e in c.variables.xs[k]] for c in finger_copies]
             fs = [[c.unscaled_value(result, e) for e in c.variables.fs[k]] for c in finger_copies]
             knot_points.append(
@@ -3005,6 +3070,7 @@ def _relaxed_knot_points(
                     np.array(table_forces),
                     np.array(edge_force),
                     np.array(wall_forces).reshape(-1, 2),
+                    np.array(gripper_configuration),
                     np.array(hand_pose),
                     np.zeros(0),
                 )

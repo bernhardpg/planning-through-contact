@@ -62,6 +62,15 @@ hand's corners stay at or above the table top, and the hand's pose at the plan's
 Hand.initial_pose. The cost penalizes the change of the hand's pose between consecutive knot
 points and the hand's distance from its initial pose at every later knot point.
 
+Parallel-jaw gripper. Optionally, the two fingers are the tips of the jaws of a parallel-jaw
+gripper, with the midpoint p_h of the jaw tips in W, opening w ∈ [0, w̄] for the palm width w̄, and jaw axis a.
+Jaw j's tip is at p_h + sⱼ (w/2) a, with s₀ = −1 and s₁ = 1. With a fixed jaw axis, a = e_x, the
+configuration at every knot point is (p_h, w), and the tips are linear in it. With a rotating jaw
+axis, a = (cos θ_h, sin θ_h) for any θ_h, the configuration is (p_h, w, cos θ_h, sin θ_h), and
+the tips are quadratic in it. A jaw in contact with a face touches it with its inner side, the
+half of the tip that faces the other jaw. The cost penalizes the change of p_h, of w and, with
+a rotating jaw axis, of a between consecutive knot points.
+
 A trajectory has segments of n knot points, and consecutive segments share their boundary instant.
 In every segment but the last, forces act at the first n − 1 knot points, so the forces at a shared
 instant are those of the later segment. In the last segment, forces act at all n knot points, so
@@ -206,6 +215,49 @@ class Hand:
 
 
 @dataclass(frozen=True)
+class ParallelJawGripper:
+    """A parallel-jaw gripper whose two jaw tips are the problem's two fingers.
+
+    The gripper has the midpoint p_h of its jaw tips in W, opening w and jaw axis a, a unit vector
+    in W. Jaw j's tip is at p_h + sⱼ (w/2) a, with s₀ = −1 and s₁ = 1. The palm is a bar of width w̄ along a,
+    centered at p_h + ℓ a⊥, where a⊥ is a turned by +90°, and jaw j goes from p_h + sⱼ (w/2) a + ℓ a⊥
+    on the palm to its tip. The fields are:
+
+    - palm_width: w̄, so that 0 ≤ w ≤ w̄
+    - jaw_length: ℓ, used only to draw the jaws and the palm. No constraint keeps them out of the
+      object or the table.
+    - palm_displacement_weight: ρ_p, which multiplies ‖p_h′ − p_h‖² for every two consecutive
+      knot points, where p_h′ is the midpoint at the later one
+    - opening_change_weight: ρ_w, which multiplies (w′ − w)² for the same knot points
+    - rotates: whether the jaw axis is a decision variable. If not, a = e_x and the configuration
+      is (p_h, w). If so, a = (cos θ_h, sin θ_h) for any θ_h, and the configuration is
+      (p_h, w, cos θ_h, sin θ_h).
+    - rotation_change_weight: ρ_a, which multiplies ‖a′ − a‖² for the same knot points when
+      rotates, where a′ is the jaw axis at the later one
+
+    NOTE: The angle θ_h + π gives the same jaw tips as θ_h with the jaws swapped, and puts the palm
+    on the other side of the tips. Finger j is the tip of jaw j for the whole plan and has its own
+    states, so the two angles give different plans.
+    """
+
+    palm_width: float
+    jaw_length: float
+    palm_displacement_weight: float
+    opening_change_weight: float
+    rotates: bool
+    rotation_change_weight: float = 0.0
+
+    @property
+    def num_configuration_entries(self) -> int:
+        """Returns the number of entries of the configuration: 5 if rotates and 3 otherwise."""
+        return 5 if self.rotates else 3
+
+
+# The sign sⱼ of jaw j's tip p_h + sⱼ (w/2) a.
+JAW_SIGNS = (-1, 1)
+
+
+@dataclass(frozen=True)
 class VerticalPlaneProblem:
     """A convex polygon on a table in a vertical plane, with fingers and quasi-static balance.
 
@@ -222,7 +274,8 @@ class VerticalPlaneProblem:
 
     arms, if given, holds one arm per finger. Each arm's tip is its finger's center at every knot
     point. hand, if given, holds the arms' bases, which are then in the hand's frame, and needs
-    arms.
+    arms. parallel_jaw_gripper, if given, has finger j at the tip of jaw j, and needs two fingers
+    and no arms.
     """
 
     object_vertices: npt.NDArray[np.float64]
@@ -246,6 +299,7 @@ class VerticalPlaneProblem:
     arms: tuple[TwoLinkArm, ...] | None = None
     hand: Hand | None = None
     finger_displacement_in_world_frame: bool = False
+    parallel_jaw_gripper: ParallelJawGripper | None = None
 
     def __post_init__(self) -> None:
         if self.arms is not None and len(self.arms) != self.num_fingers:
@@ -255,6 +309,15 @@ class VerticalPlaneProblem:
             )
         if self.hand is not None and self.arms is None:
             raise ValueError("A problem with a hand needs arms. Give one arm per finger.")
+        if self.parallel_jaw_gripper is not None and (
+            self.num_fingers != len(JAW_SIGNS) or self.arms is not None
+        ):
+            raise ValueError(
+                f"A problem with a parallel-jaw gripper has {len(JAW_SIGNS)} fingers, which are "
+                f"its jaw tips, and no arms. This one has {self.num_fingers} fingers and "
+                f"{'arms' if self.arms is not None else 'no arms'}. Give {len(JAW_SIGNS)} fingers "
+                "and no arms."
+            )
 
     @property
     def num_faces(self) -> int:
@@ -337,8 +400,8 @@ class ObjectState(NamedTuple):
 
 
 class ObjectSegmentVariables(NamedTuple):
-    """The variables of the object, and of the hand when the problem has one, at the n knot points
-    of a segment.
+    """The variables of the object, and of the hand or the parallel-jaw gripper when the problem has
+    one, at the n knot points of a segment.
 
     - poses has rows (p, cos θ, sin θ).
     - table_forces[k, c] is the force of the table on corner c at knot point k. It is a decision
@@ -350,6 +413,10 @@ class ObjectSegmentVariables(NamedTuple):
     - finger_forces and finger_torques hold F and τ, or 0 when no forces act at k.
     - hand_poses[k] is the hand's pose (h, cos ψ, sin ψ), with center h in W and angle ψ.
       hand_poses has no columns without a hand.
+    - gripper_configurations[k] is the parallel-jaw gripper's configuration, (p_h, w) with a fixed
+      jaw axis and (p_h, w, cos θ_h, sin θ_h) with a rotating one, where p_h is the midpoint of the
+      jaw tips in W, w the opening and θ_h the angle of the jaw axis. gripper_configurations has no columns
+      without a gripper.
 
     A force that does not act is the number 0, and a force that acts holds decision variables. The
     methods below read which forces act from this.
@@ -362,10 +429,15 @@ class ObjectSegmentVariables(NamedTuple):
     finger_forces: npt.NDArray[np.object_]
     finger_torques: npt.NDArray[np.object_]
     hand_poses: npt.NDArray[np.object_]
+    gripper_configurations: npt.NDArray[np.object_]
 
     def hand_pose(self, k: int) -> npt.NDArray[np.object_] | None:
         """Returns the hand's pose at knot point k, or None without a hand."""
         return self.hand_poses[k] if self.hand_poses.shape[1] else None
+
+    def gripper_configuration(self, k: int) -> npt.NDArray[np.object_] | None:
+        """Returns the gripper's configuration at knot point k, or None without a gripper."""
+        return self.gripper_configurations[k] if self.gripper_configurations.shape[1] else None
 
     # TODO: share knot_points_with_forces and corners_with_table_forces with the
     # ObjectSegmentVariables of spatial_manipulation.
@@ -603,8 +675,9 @@ def add_object_segment_variables(
     n: int,
     corners_on_table_at_last_knot_point: list[int] | None,
 ) -> ObjectSegmentVariables:
-    """Returns new variables for the object over a segment of n knot points, with F and τ, and
-    the hand's poses when the problem has a hand.
+    """Returns new variables for the object over a segment of n knot points, with F and τ, the
+    hand's poses when the problem has a hand, and the parallel-jaw gripper's configurations when it
+    has a gripper.
 
     Forces act at the first n − 1 knot points, with table forces at the state's corners_on_table.
     If corners_on_table_at_last_knot_point is given, forces also act at the last knot point, with
@@ -650,6 +723,16 @@ def add_object_segment_variables(
             if problem.hand is None
             else np.asarray(prog.NewContinuousVariables(n, 4, "hand"), dtype=object)
         ),
+        gripper_configurations=(
+            np.zeros((n, 0), dtype=object)
+            if problem.parallel_jaw_gripper is None
+            else np.asarray(
+                prog.NewContinuousVariables(
+                    n, problem.parallel_jaw_gripper.num_configuration_entries, "gripper"
+                ),
+                dtype=object,
+            )
+        ),
     )
 
 
@@ -670,6 +753,8 @@ def add_object_segment_constraints(
       cone of a sticking contact.
     - With a hand, it also adds the hand's constraints and costs at every knot point, as
       _add_hand_constraints_and_cost states them.
+    - With a parallel-jaw gripper, it also adds the gripper's constraints and costs, as
+      _add_gripper_constraints_and_cost states them.
     """
     num_corners = problem.num_faces
     on_table = state.corners_on_table(num_corners)
@@ -763,6 +848,14 @@ def add_object_segment_constraints(
             prog, problem, problem.hand, variables.hand_poses,
             with_unit_circle_constraints=not omit_redundant_equalities,
         )
+    if problem.parallel_jaw_gripper is not None:
+        _add_gripper_constraints_and_cost(
+            prog,
+            problem,
+            problem.parallel_jaw_gripper,
+            variables.gripper_configurations,
+            with_unit_circle_constraints=not omit_redundant_equalities,
+        )
 
 
 def _add_hand_constraints_and_cost(
@@ -805,6 +898,115 @@ def _add_hand_constraints_and_cost(
     for hand_pose in hand_poses[1:]:
         offset = hand_pose - initial_pose
         prog.AddQuadraticCost(hand.initial_pose_weight * (offset @ offset), is_convex=True)
+
+
+def _add_gripper_constraints_and_cost(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    gripper: ParallelJawGripper,
+    configurations: npt.NDArray[np.object_],
+    with_unit_circle_constraints: bool,
+) -> None:
+    """Adds the parallel-jaw gripper's constraints and costs for a segment with the configurations
+    at the knot points k = 0, …, n − 1, (p_h, w) with a fixed jaw axis and (p_h, w, cos θ_h,
+    sin θ_h) with a rotating one. Here p_h is the midpoint of the jaw tips in W, w the opening and θ_h the
+    angle of the jaw axis a = (cos θ_h, sin θ_h). At every knot point it adds
+
+        0 ≤ w ≤ w̄
+        −b_W ≤ p_h ≤ b_W
+
+    and, with a rotating jaw axis,
+
+        cos² θ_h + sin² θ_h = 1             if with_unit_circle_constraints
+        −1 ≤ cos θ_h ≤ 1,  −1 ≤ sin θ_h ≤ 1
+
+    where w̄ is the gripper's palm_width and b_W the workspace's half width. The cost is
+    ρ_p ‖p_h′ − p_h‖² + ρ_w (w′ − w)² for every two consecutive knot points, plus ρ_a ‖a′ − a‖² with
+    a rotating jaw axis, where (p_h′, w′) and a′ are at the later knot point, ρ_p is the
+    palm_displacement_weight, ρ_w the opening_change_weight and ρ_a the rotation_change_weight.
+    """
+    bound = problem.workspace_half_width
+    for configuration in configurations:
+        prog.AddBoundingBoxConstraint(-bound, bound, configuration[:2])
+        prog.AddBoundingBoxConstraint(0.0, gripper.palm_width, configuration[2])
+        if gripper.rotates:
+            if with_unit_circle_constraints:
+                prog.AddConstraint(configuration[3] ** 2 + configuration[4] ** 2 == 1)
+            prog.AddBoundingBoxConstraint(-1.0, 1.0, configuration[3:5])
+    for configuration, next_configuration in zip(configurations[:-1], configurations[1:]):
+        palm_step = next_configuration[:2] - configuration[:2]
+        opening_step = next_configuration[2] - configuration[2]
+        cost = (
+            gripper.palm_displacement_weight * (palm_step @ palm_step)
+            + gripper.opening_change_weight * opening_step**2
+        )
+        if gripper.rotates:
+            axis_step = next_configuration[3:] - configuration[3:]
+            cost = cost + gripper.rotation_change_weight * (axis_step @ axis_step)
+        prog.AddQuadraticCost(cost, is_convex=True)
+
+
+def jaw_axis(configuration: npt.NDArray) -> npt.NDArray:
+    """Returns the jaw axis a of the parallel-jaw gripper's configuration: e_x for (p_h, w), with a
+    fixed jaw axis, and (cos θ_h, sin θ_h) for (p_h, w, cos θ_h, sin θ_h), with a rotating one."""
+    return np.array([1.0, 0.0]) if len(configuration) == 3 else configuration[3:5]
+
+
+def jaw_tip_in_world(configuration: npt.NDArray, j: int) -> npt.NDArray:
+    """Returns p_h + sⱼ (w/2) a, the tip of jaw j for the parallel-jaw gripper's configuration,
+    where p_h is the midpoint of the jaw tips, w the opening, a the jaw axis of jaw_axis and
+    sⱼ = JAW_SIGNS[j]."""
+    if len(configuration) == 3:
+        return configuration[:2] + np.array([JAW_SIGNS[j] * configuration[2] / 2, 0.0])
+    return configuration[:2] + (JAW_SIGNS[j] * configuration[2] / 2) * jaw_axis(configuration)
+
+
+def add_jaw_constraints(
+    prog: MathematicalProgram,
+    problem: VerticalPlaneProblem,
+    j: int,
+    finger_state: FingerState,
+    pose: npt.NDArray[np.object_],
+    finger_W: npt.NDArray[np.object_],
+    configuration: npt.NDArray[np.object_],
+) -> None:
+    """Adds the constraints that put finger j at the tip of jaw j of the parallel-jaw gripper at
+    one knot point, and, when the finger is in contact with face i, that the face touches the jaw's
+    inner side.
+
+    Let p_h be the midpoint of the gripper's jaw tips in W, w its opening and a its jaw axis, e_x for the
+    configuration (p_h, w) and (cos θ_h, sin θ_h) for (p_h, w, cos θ_h, sin θ_h). Let
+    (p, cos θ, sin θ) be the object's pose with rotation R, and let finger_W be the finger's
+    position in W, p + R x for its position x in the object's frame. The constraints are
+
+        finger_W = p_h + sⱼ (w/2) a
+        sⱼ aᵀ R nᵢ ≥ 0                      when the finger is in contact with face i
+
+    where sⱼ = JAW_SIGNS[j] and nᵢ is face i's outward normal in the object's frame. With a = e_x,
+    the first is linear in (p_h, w), and the second, sⱼ (R nᵢ)_x ≥ 0, is linear in (cos θ, sin θ).
+    With a rotating jaw axis, the first has the products w cos θ_h and w sin θ_h, and the second
+    is bilinear in (cos θ_h, sin θ_h) and (cos θ, sin θ). With finger_W = p + R x, the first is
+    also bilinear in the pose and x. The contact point is finger_W − r R nᵢ, for the finger's
+    radius r, so the second says that the contact point lies on the half of the tip that faces the
+    other jaw.
+    """
+    tip = jaw_tip_in_world(configuration, j)
+    for row in range(2):
+        prog.AddConstraint(finger_W[row] - tip[row] == 0)
+    if not finger_state.is_contact:
+        return
+    _, _, normal = problem.face(finger_state.face_idx)
+    if len(configuration) == 3:
+        normal_x_W = pose[2] * normal[0] - pose[3] * normal[1]
+        prog.AddLinearConstraint(JAW_SIGNS[j] * normal_x_W >= 0)
+        return
+    normal_W = np.array(
+        [
+            pose[2] * normal[0] - pose[3] * normal[1],
+            pose[3] * normal[0] + pose[2] * normal[1],
+        ]
+    )
+    prog.AddConstraint(JAW_SIGNS[j] * (jaw_axis(configuration) @ normal_W) >= 0)
 
 
 # Distance in metres within which corners_on_table_at_pose counts a corner as on the table.
@@ -1100,14 +1302,19 @@ def knot_point_values(
     table_forces: npt.NDArray[np.float64],
     edge_force: npt.NDArray[np.float64],
     wall_forces: npt.NDArray[np.float64],
+    gripper_configuration: npt.NDArray,
     hand_pose: npt.NDArray,
     arm_cos_sin: npt.NDArray,
 ) -> npt.NDArray[np.float64]:
-    """Returns (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …, h, cos ψ, sin ψ, a₀, …), where
+    """Returns (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …, g, h, cos ψ, sin ψ, a₀, …),
+    where
 
     - λ₀, … has one λ per corner, 0 when the corner is not in contact
     - λ_e is the force at the table's edge point
     - λ_w,0, … has one λ_w per corner with a wall, and no entries without one
+    - g is the parallel-jaw gripper's configuration, (p_h, w) with a fixed jaw axis and
+      (p_h, w, cos θ_h, sin θ_h) with a rotating one, where p_h is the midpoint of the jaw tips in
+      W, w the opening and θ_h the angle of the jaw axis. It has no entries without a gripper.
     - (h, cos ψ, sin ψ) is the hand's pose, with no entries without a hand
     - aⱼ = (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂) with arms, where (c₁, s₁) and (c₂, s₂)
       are the cosine and sine of the angles of link 1 and link 2 of finger j's arm from W's x axis,
@@ -1122,6 +1329,7 @@ def knot_point_values(
             table_forces.flatten(),
             edge_force,
             wall_forces.flatten(),
+            gripper_configuration,
             hand_pose,
             arm_cos_sin.flatten(),
         ]
@@ -1260,8 +1468,13 @@ def solve_state_sequence_with_snopt(
 ) -> RoundingSolution:
     """Solves the nonconvex program of one object state and one state per finger per segment.
 
-    Consecutive segments share the object pose, finger positions and, with a hand, the hand's pose
-    at their shared instant. At the first instant, the object has initial_pose, the fingers have
+    Consecutive segments share at their shared instant
+
+    - the object pose and the finger positions
+    - the hand's pose, with a hand
+    - the gripper's configuration, with a parallel-jaw gripper
+
+    At the first instant, the object has initial_pose, the fingers have
     initial_finger_positions and the hand has problem.hand.initial_pose. At the last instant, the
     object has target_pose.
     initial_guess has one entry per segment and knot point, ordered as knot_point_values. With
@@ -1380,10 +1593,18 @@ def _build_state_sequence_program(
 
     With omit_redundant_equalities, the program has the same feasible set without the equality
     constraints that its other constraints imply. The unit circle constraints of the object's and
-    the hand's poses are those of _add_unit_circle_constraints_without_redundant_equalities, and
+    the hand's poses and of a rotating jaw axis are those of
+    _add_unit_circle_constraints_without_redundant_equalities, and
     remove_dependent_linear_equalities removes the linear equality rows that the rows before them
     imply, taking first the rows that join consecutive segments and fix the first and last
-    instants, then those of the segments in the order they are added.
+    instants, then those of the segments in the order they are added. With a parallel-jaw gripper,
+    the program also leaves out x′ = x for the finger's positions x in the object's frame at the
+    last knot point of a segment and x′ at the first of the next. The joint of the segments makes
+    the object's pose (p, R) and the gripper's configuration the same at both knot points, and
+    add_jaw_constraints puts the finger at the same jaw tip t at both, so p + R x = t = p + R x′,
+    which gives x′ = x since R is a rotation. With finger_displacement_in_world_frame, the finger's
+    position in W is w = p + R x at both knot points, by add_finger_positions_in_world, and
+    add_jaw_constraints puts w at t, so the same holds.
 
     Raises ValueError if the problem does not allow the contact faces of the fingers in a segment,
     as VerticalPlaneProblem.allows_contact_faces says.
@@ -1423,8 +1644,13 @@ def _build_state_sequence_program(
         if problem.hand is not None:
             for entry, next_entry in zip(obj.hand_poses[-1], next_obj.hand_poses[0]):
                 prog.AddLinearEqualityConstraint(next_entry - entry == 0)
-        for x, next_x in zip(segment.xs, next_segment.xs):
-            prog.AddLinearEqualityConstraint(next_x[0] - x[-1], np.zeros(2))
+        for entry, next_entry in zip(
+            obj.gripper_configurations[-1], next_obj.gripper_configurations[0]
+        ):
+            prog.AddLinearEqualityConstraint(next_entry - entry == 0)
+        if not (omit_redundant_equalities and problem.parallel_jaw_gripper is not None):
+            for x, next_x in zip(segment.xs, next_segment.xs):
+                prog.AddLinearEqualityConstraint(next_x[0] - x[-1], np.zeros(2))
     first_obj = segments[0].object_variables
     prog.AddLinearEqualityConstraint(first_obj.poses[0], initial_pose)
     for x, initial_x in zip(segments[0].xs, initial_finger_positions):
@@ -1450,12 +1676,13 @@ def _add_unit_circle_constraints_without_redundant_equalities(
     initial_pose: npt.NDArray[np.float64],
     target_pose: npt.NDArray[np.float64],
 ) -> None:
-    """Adds cos² θ + sin² θ = 1 on the object's poses (p, cos θ, sin θ), and cos² ψ + sin² ψ = 1
-    on the hand's poses (h, cos ψ, sin ψ) with a hand, at the knot points where the program's other
-    constraints do not imply them. Let (s, k) be knot point k of segment s, of n knot points. A
-    pose gets no such constraint
+    """Adds cos² θ + sin² θ = 1 on the object's poses (p, cos θ, sin θ), cos² ψ + sin² ψ = 1 on the
+    hand's poses (h, cos ψ, sin ψ) with a hand, and cos² θ_h + sin² θ_h = 1 on the jaw axis
+    (cos θ_h, sin θ_h) of the parallel-jaw gripper's configurations with a rotating jaw axis, at the
+    knot points where the program's other constraints do not imply them. Let (s, k) be knot point k
+    of segment s, of n knot points. A pose or a jaw axis gets no such constraint
 
-    - when k = 0 and s ≥ 1, since the joint of the segments makes it the pose at (s − 1, n − 1)
+    - when k = 0 and s ≥ 1, since the joint of the segments makes it the one at (s − 1, n − 1)
     - for the hand, at (0, 0) when the hand's initial_pose is on the unit circle
     - for the object, when the joints and the states that keep the object's pose constant make it
       equal to initial_pose or target_pose, and that pose is on the unit circle
@@ -1472,6 +1699,7 @@ def _add_unit_circle_constraints_without_redundant_equalities(
         fixed |= knot_points_equal_to_first(knot_points, has_previous_pose)
     if _is_on_unit_circle(target_pose):
         fixed |= knot_points_equal_to_first(knot_points[::-1], has_previous_pose)
+    gripper = problem.parallel_jaw_gripper
     for s, (segment, state) in enumerate(zip(segments, object_states)):
         obj = segment.object_variables
         for k, pose in enumerate(obj.poses):
@@ -1481,6 +1709,9 @@ def _add_unit_circle_constraints_without_redundant_equalities(
             has_fixed_orientation = any(_has_fixed_orientation(state_at_pose) for state_at_pose in states_at_pose)
             if not ((s, k) in fixed or has_previous_pose[s][k] or has_fixed_orientation):
                 prog.AddConstraint(pose[2] ** 2 + pose[3] ** 2 == 1)
+            if gripper is not None and gripper.rotates:
+                configuration = obj.gripper_configurations[k]
+                prog.AddConstraint(configuration[3] ** 2 + configuration[4] ** 2 == 1)
             if problem.hand is None:
                 continue
             hand_pose = obj.hand_poses[k]
@@ -1525,6 +1756,7 @@ def _knot_point_entries(segment: _SegmentVariables, k: int) -> npt.NDArray[np.ob
         obj.table_forces[k],
         obj.edge_forces[k],
         obj.wall_forces[k],
+        obj.gripper_configurations[k],
         obj.hand_poses[k],
         segment.arm_cos_sin[:, k],
     )
@@ -1547,8 +1779,10 @@ def _add_segment(
     first n − 1 knot points, and also at the last if corners_on_table_at_last_knot_point is
     given, with table forces at those corners.
 
-    With arms, every finger's arm meets add_arm_constraints at every knot point. A finger's
-    displacement cost is on its positions w in W of add_finger_positions_in_world with
+    - With arms, every finger's arm meets add_arm_constraints at every knot point.
+    - With a parallel-jaw gripper, finger j meets add_jaw_constraints for jaw j at every knot point.
+
+    A finger's displacement cost is on its positions w in W of add_finger_positions_in_world with
     finger_displacement_in_world_frame, and on its positions x in the object's frame without it.
 
     Every pose also meets the constraints of add_orientation_of_faces_in_contact. Every pose that
@@ -1610,6 +1844,21 @@ def _add_segment(
                     finger_W,
                     obj.hand_pose(k),
                     omit_redundant_equalities=omit_redundant_equalities,
+                )
+            configuration = obj.gripper_configuration(k)
+            if configuration is not None:
+                add_jaw_constraints(
+                    prog,
+                    problem,
+                    j,
+                    state,
+                    obj.poses[k],
+                    (
+                        finger_positions_W[j, k]
+                        if in_world_frame
+                        else point_in_world(obj.poses[k], xs[j, k])
+                    ),
+                    configuration,
                 )
         add_displacement_cost(
             prog,

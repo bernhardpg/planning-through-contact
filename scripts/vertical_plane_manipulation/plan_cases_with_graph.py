@@ -13,7 +13,8 @@ Run from the repo root:
     PYTHONPATH=.:scripts/vertical_plane_manipulation .venv/bin/python \
         scripts/vertical_plane_manipulation/plan_cases_with_graph.py [--no-tie-second-moments] \
         [--no-cut-paths-without-sliding-or-lifting] [--separate-kinematics-and-force-groups] \
-        [--finger-displacement-in-world-frame] [--arm-rounding-options] [case ...]
+        [--finger-displacement-in-world-frame] [--arm-rounding-options] \
+        [--rotating-jaw-axis] [--num-mosek-threads N] [case ...]
 
 Pairs tie the second moments across segments, as plan's tie_second_moments_across_segments, unless
 --no-tie-second-moments is given. The relaxation has plan's cut on paths that never slide or lift
@@ -21,7 +22,10 @@ the object, as cut_paths_without_sliding_or_lifting, unless
 --no-cut-paths-without-sliding-or-lifting is given. With --separate-kinematics-and-force-groups, the
 cases are planned with plan's separate_kinematics_and_force_groups. With
 --finger-displacement-in-world-frame, the cases' problems have finger_displacement_in_world_frame.
-With --arm-rounding-options, SNOPT runs with ARM_ROUNDING_OPTIONS of cases.py.
+With --arm-rounding-options, SNOPT runs with ARM_ROUNDING_OPTIONS of cases.py. With
+--rotating-jaw-axis, the cases' parallel-jaw grippers have a rotating jaw axis, as
+with_rotating_jaw_axis of cases.py gives them, and every case named must have a gripper. MOSEK runs with
+NUM_MOSEK_THREADS threads, or with N given by --num-mosek-threads.
 """
 
 import argparse
@@ -32,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from cases import ARM_ROUNDING_OPTIONS, Case, all_cases
+from cases import ARM_ROUNDING_OPTIONS, Case, all_cases, with_rotating_jaw_axis
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import (
     FingerState,
@@ -95,6 +99,18 @@ def main() -> None:
         "inverse kinematics, a cost on the change of each joint angle and a cap on each joint's turn "
         "between knot points.",
     )
+    parser.add_argument(
+        "--rotating-jaw-axis",
+        action="store_true",
+        help="Plan with the cases' parallel-jaw grippers given a rotating jaw axis by "
+        "with_rotating_jaw_axis of cases.py.",
+    )
+    parser.add_argument(
+        "--num-mosek-threads",
+        type=int,
+        default=NUM_MOSEK_THREADS,
+        help=f"The number of MOSEK threads. Default: {NUM_MOSEK_THREADS}.",
+    )
     arguments = parser.parse_args()
     tie_second_moments = not arguments.no_tie_second_moments
     cut_paths = not arguments.no_cut_paths_without_sliding_or_lifting
@@ -109,6 +125,14 @@ def main() -> None:
         ]
     if len(cases) != len(names):
         raise ValueError(f"Unknown case in {names}. Cases in the graph: {CASES_IN_GRAPH}.")
+    if arguments.rotating_jaw_axis:
+        without_gripper = [case.name for case in cases if case.problem.parallel_jaw_gripper is None]
+        if without_gripper:
+            raise ValueError(
+                f"--rotating-jaw-axis needs cases with a parallel-jaw gripper, and {without_gripper} "
+                "have none. Name only cases with a gripper."
+            )
+        cases = [with_rotating_jaw_axis(case) for case in cases]
     output_dir = OUTPUT_ROOT / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     output_dir.mkdir(parents=True)
     print(f"Output folder: {output_dir}")
@@ -124,6 +148,7 @@ def main() -> None:
             cut_paths,
             separate_groups,
             rounding_options,
+            arguments.num_mosek_threads,
             output_dir,
         )
         for case in cases
@@ -131,12 +156,13 @@ def main() -> None:
     ]
     run = {
         "num_knot_points_per_segment": NUM_KNOT_POINTS_PER_SEGMENT,
-        "num_mosek_threads": NUM_MOSEK_THREADS,
+        "num_mosek_threads": arguments.num_mosek_threads,
         "tie_second_moments_across_segments": tie_second_moments,
         "cut_paths_without_sliding_or_lifting": cut_paths,
         "separate_kinematics_and_force_groups": separate_groups,
         "finger_displacement_in_world_frame": arguments.finger_displacement_in_world_frame,
         "rounding_options": dataclasses.asdict(rounding_options),
+        "rotating_jaw_axis": arguments.rotating_jaw_axis,
         "settings": [SETTING],
         "cases": entries,
     }
@@ -151,6 +177,7 @@ def _plan_and_save(
     cut_paths: bool,
     separate_groups: bool,
     rounding_options: RoundingOptions,
+    num_mosek_threads: int,
     output_dir: Path,
 ) -> dict:
     """Plans the case, prints and saves the outcome, and returns its run.json entry."""
@@ -168,7 +195,7 @@ def _plan_and_save(
         pairwise_coupling=pairwise_coupling,
         contact_face_sets=contact_face_sets,
         num_sampled_paths=NUM_SAMPLED_PATHS,
-        num_mosek_threads=NUM_MOSEK_THREADS,
+        num_mosek_threads=num_mosek_threads,
         tie_second_moments_across_segments=tie_second_moments and pairwise_coupling,
         cut_paths_without_sliding_or_lifting=cut_paths,
         separate_kinematics_and_force_groups=separate_groups,
@@ -291,6 +318,11 @@ def _problem_data(case: Case) -> dict:
         "wall": None if problem.wall is None else problem.wall._asdict(),
         "arms": None if problem.arms is None else [dataclasses.asdict(arm) for arm in problem.arms],
         "hand": None if problem.hand is None else dataclasses.asdict(problem.hand),
+        "parallel_jaw_gripper": (
+            None
+            if problem.parallel_jaw_gripper is None
+            else dataclasses.asdict(problem.parallel_jaw_gripper)
+        ),
     }
 
 

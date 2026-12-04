@@ -12,6 +12,7 @@ from planning_through_contact.planning.planar.time_expanded_graph import is_infe
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     Hand,
     ObjectState,
+    ParallelJawGripper,
     RelaxationMethod,
     TableContact,
     TwoLinkArm,
@@ -90,7 +91,7 @@ def test_transition_from_flat_to_pivot_needs_a_finger_in_contact() -> None:
 
     def allows(finger_state: FingerState) -> bool:
         return _allows_transition(
-            _box(), FLAT, PIVOT, finger_state, None, 3, False, None, options, {}
+            _box(), FLAT, PIVOT, finger_state, None, None, 3, False, None, options, {}
         )
 
     assert not allows(FingerState(1, False))
@@ -573,6 +574,7 @@ def test_separate_kinematics_and_force_groups_shrink_the_moment_matrices() -> No
             PIVOT,
             FingerState(1, True),
             arm,
+            jaw=None,
             n=3,
             with_object_cost=True,
             fingers_free=False,
@@ -590,3 +592,35 @@ def test_separate_kinematics_and_force_groups_shrink_the_moment_matrices() -> No
     options = SolverOptions()
     options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
     assert not is_infeasible(separate, options)
+
+
+@pytest.mark.parametrize("face, is_feasible", [(2, True), (0, False)])
+def test_pair_set_of_jaw_0_holds_only_faces_on_its_inner_side(face: int, is_feasible: bool) -> None:
+    """Builds the pair set of the box flat on face 3 with finger 0, the tip of jaw 0 of a
+    parallel-jaw gripper, in contact with a face. Jaw 0's inner side faces +x, so it can touch the
+    left face, whose outward normal is −e_x, and not the right face, whose outward normal is e_x.
+    Checks that MOSEK reports the set infeasible only for the right face."""
+    gripper = ParallelJawGripper(
+        palm_width=0.35,
+        jaw_length=0.1,
+        palm_displacement_weight=10.0,
+        opening_change_weight=10.0,
+        rotates=False,
+    )
+    problem = dataclasses.replace(_box(num_fingers=2), parallel_jaw_gripper=gripper)
+    program = _pair_program(
+        problem,
+        FLAT,
+        FingerState(face, True),
+        None,
+        jaw=0,
+        n=3,
+        with_object_cost=True,
+        fingers_free=False,
+        first_pose=None,
+        first_finger_position=None,
+        last_pose=None,
+    )
+    options = SolverOptions()
+    options.SetOption(MosekSolver.id(), "MSK_IPAR_NUM_THREADS", 1)
+    assert is_infeasible(program.convex_program, options) != is_feasible

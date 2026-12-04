@@ -17,6 +17,7 @@ from planning_through_contact.planning.planar.multi_finger_pushing import Finger
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
     Hand,
     ObjectState,
+    ParallelJawGripper,
     RoundingOptions,
     TableContact,
     TwoLinkArm,
@@ -33,6 +34,16 @@ ROTATION_CHANGE_WEIGHT = 100.0
 FINGER_DISPLACEMENT_WEIGHT = 10.0
 HAND_DISPLACEMENT_WEIGHT = 10 * FINGER_DISPLACEMENT_WEIGHT
 HAND_INITIAL_POSE_WEIGHT = 10 * FINGER_DISPLACEMENT_WEIGHT
+PARALLEL_JAW_GRIPPER = ParallelJawGripper(
+    palm_width=0.35,
+    jaw_length=0.1,
+    palm_displacement_weight=FINGER_DISPLACEMENT_WEIGHT,
+    opening_change_weight=FINGER_DISPLACEMENT_WEIGHT,
+    rotates=False,
+)
+# The weight ρ_a of the change of a rotating jaw axis a. A turn of a by a small angle Δ then costs
+# as much as a move of the palm by about Δ / √10 m.
+GRIPPER_ROTATION_CHANGE_WEIGHT = 1.0
 FORCE_WEIGHT = 1.0
 TABLE_FORCE_WEIGHT = 0.1
 # The arms' elbow angle margin ε, so that every elbow angle q₂ has |q₂| ∈ [ε, π − ε].
@@ -71,6 +82,9 @@ def all_cases() -> list[Case]:
         _grasp_and_lift_box_with_arms(),
         _pick_up_card(),
         _pick_up_card_with_arms(),
+        _grasp_and_lift_box_with_parallel_jaw_gripper(),
+        _pick_up_box_with_parallel_jaw_gripper(),
+        _pick_up_card_with_parallel_jaw_gripper(),
         _pivot_against_wall_one_finger(),
         _pivot_against_wall_two_fingers(),
     ]
@@ -324,6 +338,125 @@ def _grasp_and_lift_box() -> Case:
         initial_pose=PlanarPose(0.0, 0.05, 0.0),
         initial_finger_positions=np.array([[-0.15, 0.0], [0.15, 0.0]]),
         target_pose=PlanarPose(0.0, 0.1, 0.0),
+    )
+
+
+def _with_parallel_jaw_gripper(case: Case, jaw_length: float) -> Case:
+    """Returns case with PARALLEL_JAW_GRIPPER with the given jaw_length, named
+    <case name>_with_parallel_jaw_gripper, with a sentence on the gripper added to its description.
+    The jaw length changes only the drawing of the jaws and the palm."""
+    return case._replace(
+        name=f"{case.name}_with_parallel_jaw_gripper",
+        description=f"{case.description} The fingers are the jaw tips of a parallel-jaw gripper "
+        f"with a palm {PARALLEL_JAW_GRIPPER.palm_width} m wide, so an opening of at most "
+        f"{PARALLEL_JAW_GRIPPER.palm_width} m.",
+        problem=dataclasses.replace(
+            case.problem,
+            parallel_jaw_gripper=dataclasses.replace(PARALLEL_JAW_GRIPPER, jaw_length=jaw_length),
+        ),
+    )
+
+
+def _grasp_and_lift_box_with_parallel_jaw_gripper() -> Case:
+    # The shortest jaw length, in steps of 5 mm from 0.05 m to 0.1 m, at which no drawn jaw or palm
+    # comes within 5 mm of the box in the videos of the fixed and the rotating jaw axis.
+    return _with_parallel_jaw_gripper(_grasp_and_lift_box(), jaw_length=0.075)
+
+
+def _pick_up_box_with_parallel_jaw_gripper() -> Case:
+    return _with_parallel_jaw_gripper(
+        Case(
+            name="pick_up_box",
+            description="A 0.1 x 0.1 m box pushed by the left finger on its left face over the "
+            "table's edge at x = 0.15 until it overhangs, then held between the fingers on its "
+            "left and right faces, and lifted to 0.05 m above the table beyond the edge.",
+            problem=box_problem(0.1, 0.1, 0.1, 2, 0.3, 1.0, 0.15),
+            object_states=[
+                _flat(3),
+                _flat(3),
+                _flat(3, sliding=1),
+                _overhang(3, sliding=1),
+                _overhang(3),
+                NO_TABLE_CONTACT,
+            ],
+            finger_states=[
+                (_free(2), _free(0)),
+                (_contact(2), _free(0)),
+                (_contact(2), _free(0)),
+                (_contact(2), _free(0, beyond_table_edge=True)),
+                (_contact(2), _contact(0, beyond_table_edge=True)),
+                (_contact(2), _contact(0, beyond_table_edge=True)),
+            ],
+            initial_pose=PlanarPose(0.0, 0.05, 0.0),
+            initial_finger_positions=np.array([[-0.1, 0.0], [0.1, 0.0]]),
+            target_pose=PlanarPose(0.25, 0.1, 0.0),
+        ),
+        # The upper end of the search of _grasp_and_lift_box_with_parallel_jaw_gripper, since at
+        # every jaw length of the search a drawn jaw or the palm comes within 5 mm of the box.
+        jaw_length=0.1,
+    )
+
+
+def with_rotating_jaw_axis(case: Case) -> Case:
+    """Returns case with its parallel-jaw gripper's jaw axis rotating, with the rotation change
+    weight GRIPPER_ROTATION_CHANGE_WEIGHT, and a sentence on the rotation added to its
+    description. Returns case as it is when its jaw axis already rotates."""
+    gripper = case.problem.parallel_jaw_gripper
+    if gripper is None:
+        raise ValueError(f"Case {case.name} has no parallel-jaw gripper. Give a case with one.")
+    if gripper.rotates:
+        return case
+    return case._replace(
+        description=f"{case.description} The jaw axis rotates, at any angle.",
+        problem=dataclasses.replace(
+            case.problem,
+            parallel_jaw_gripper=dataclasses.replace(
+                gripper, rotates=True, rotation_change_weight=GRIPPER_ROTATION_CHANGE_WEIGHT
+            ),
+        ),
+    )
+
+
+def _pick_up_card_with_parallel_jaw_gripper() -> Case:
+    return Case(
+        name="pick_up_card_with_parallel_jaw_gripper",
+        description="A 0.2 x 0.01 m card dragged by the upper jaw on its top face over the "
+        "table's edge at x = 0.15, then pinched between the jaws on its top and bottom faces past "
+        "the edge, and lifted. The fingers cannot touch the card's 0.01 m sides, since the "
+        "contact point keeps the finger radius 0.015 m from the ends of its face. So the jaw axis "
+        "rotates, at any angle, from horizontal at the start to vertical for the pinch, with "
+        "jaw 0 the lower jaw. The palm is 0.12 m wide, which holds the start opening of 0.1 m and "
+        "the pinch opening of 0.04 m, the card's thickness plus two finger radii.",
+        problem=dataclasses.replace(
+            box_problem(0.2, 0.01, 0.02, 2, 0.3, 1.0, 0.15),
+            parallel_jaw_gripper=ParallelJawGripper(
+                palm_width=0.12,
+                jaw_length=0.1,
+                palm_displacement_weight=FINGER_DISPLACEMENT_WEIGHT,
+                opening_change_weight=FINGER_DISPLACEMENT_WEIGHT,
+                rotates=True,
+                rotation_change_weight=GRIPPER_ROTATION_CHANGE_WEIGHT,
+            ),
+        ),
+        object_states=[
+            _flat(3),
+            _flat(3, sliding=1),
+            _overhang(3, sliding=1),
+            _overhang(3),
+            _overhang(3),
+            NO_TABLE_CONTACT,
+        ],
+        finger_states=[
+            (_free(1), _free(1)),
+            (_free(1), _contact(1)),
+            (_free(0, beyond_table_edge=True), _contact(1)),
+            (_free(3, beyond_table_edge=True), _contact(1)),
+            (_contact(3, beyond_table_edge=True), _contact(1)),
+            (_contact(3, beyond_table_edge=True), _contact(1)),
+        ],
+        initial_pose=PlanarPose(0.0, 0.005, 0.0),
+        initial_finger_positions=np.array([[-0.05, 0.06], [0.05, 0.06]]),
+        target_pose=PlanarPose(0.2, 0.05, 0.0),
     )
 
 

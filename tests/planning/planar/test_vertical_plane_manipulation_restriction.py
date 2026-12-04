@@ -9,8 +9,10 @@ from pydrake.solvers import IpoptSolver, MathematicalProgram, SnoptSolver
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    JAW_SIGNS,
     Hand,
     ObjectState,
+    ParallelJawGripper,
     RelaxationMethod,
     RestrictionSolution,
     RoundingOptions,
@@ -21,11 +23,13 @@ from planning_through_contact.planning.planar.vertical_plane_manipulation import
     _build_state_sequence_program,
     add_arm_constraints,
     add_finger_positions_in_world,
+    add_jaw_constraints,
     add_object_segment_constraints,
     add_object_segment_variables,
     arm_angle_values_from_inverse_kinematics,
     arm_inverse_kinematics,
     corners_on_table_at_pose,
+    jaw_tip_in_world,
     point_in_world,
     solve_state_sequence_restriction,
     solve_state_sequence_with_snopt,
@@ -797,3 +801,306 @@ def test_rounding_runs_ipopt_only_when_the_linear_constraints_have_a_solution() 
     prog.AddLinearEqualityConstraint(x[0] == 2)
     result, runs = solve_with_snopt_and_ipopt(prog, np.zeros(1), with_ipopt=True)
     assert [run.solver for run in runs] == ["SNOPT"] and not result.is_success()
+
+
+GRIPPER = ParallelJawGripper(
+    palm_width=0.35,
+    jaw_length=0.1,
+    palm_displacement_weight=10.0,
+    opening_change_weight=10.0,
+    rotates=False,
+)
+ROTATING_GRIPPER = dataclasses.replace(GRIPPER, rotates=True, rotation_change_weight=1.0)
+
+
+@pytest.mark.parametrize(
+    "j, face, tip_offset, is_satisfied",
+    [
+        (0, 2, 0.0, True),
+        (1, 0, 0.0, True),
+        (0, 2, 0.01, False),
+        (0, 0, 0.0, False),
+        (1, 2, 0.0, False),
+    ],
+)
+def test_jaw_constraints_put_the_finger_at_the_jaw_tip_and_the_face_on_its_inner_side(
+    j: int, face: int, tip_offset: float, is_satisfied: bool
+) -> None:
+    """With the box level at p = (0, 0.05) and the gripper at p_h = (0, 0.05), w = 0.23, jaw j's
+    tip is at p_h + sⱼ (w/2) e_x, where s₀ = −1 and s₁ = 1. The finger is at the tip offset by
+    tip_offset along z. Checks that the constraints hold only when the finger is at the tip and
+    the face's outward normal points against the jaw's inner side: the left face, normal −e_x, for
+    jaw 0 and the right face, normal e_x, for jaw 1."""
+    problem = dataclasses.replace(_box(), num_fingers=2, parallel_jaw_gripper=GRIPPER)
+    prog = MathematicalProgram()
+    pose = np.asarray(prog.NewContinuousVariables(4, "pose"), dtype=object)
+    x = np.asarray(prog.NewContinuousVariables(2, "x"), dtype=object)
+    configuration = np.asarray(prog.NewContinuousVariables(3, "gripper"), dtype=object)
+    add_jaw_constraints(
+        prog,
+        problem,
+        j,
+        FingerState(face, True),
+        pose,
+        point_in_world(pose, x),
+        configuration,
+    )
+    configuration_values = np.array([0.0, 0.05, 0.23])
+    tip = jaw_tip_in_world(configuration_values, j)
+    np.testing.assert_allclose(tip, [JAW_SIGNS[j] * 0.115, 0.05])
+    finger_B = tip - np.array([0.0, 0.05]) + np.array([0.0, tip_offset])
+    values = {
+        **dict(zip(pose, [0.0, 0.05, 1.0, 0.0])),
+        **dict(zip(x, finger_B)),
+        **dict(zip(configuration, configuration_values)),
+    }
+    assert _is_satisfied(prog, values) == is_satisfied
+
+
+def _grasp_and_lift_with_gripper(gripper: ParallelJawGripper | None) -> RoundingSolution:
+    """Returns the rounded plan, from the restriction's first moments, of a 0.1 x 0.1 m box held
+    between two fingers on its left and right faces and lifted by 0.05 m, with the fingers at the
+    jaw tips of gripper, or free of a gripper when it is None. Both fingers start at height 0.05."""
+    arguments, restriction = _grasp_and_lift_arguments_and_restriction(gripper)
+    return solve_state_sequence_with_snopt(*arguments, restriction.knot_points)
+
+
+def _grasp_and_lift_arguments_and_restriction(
+    gripper: ParallelJawGripper | None,
+) -> tuple[
+    tuple[
+        VerticalPlaneProblem,
+        list[ObjectState],
+        list[tuple[FingerState, ...]],
+        int,
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+        npt.NDArray[np.float64],
+    ],
+    RestrictionSolution,
+]:
+    """Returns the arguments of solve_state_sequence_with_snopt before initial_guess for the grasp
+    and lift of _grasp_and_lift_with_gripper, and the restriction's solution."""
+    box = dataclasses.replace(
+        _box(),
+        object_vertices=np.array([[0.05, -0.05], [0.05, 0.05], [-0.05, 0.05], [-0.05, -0.05]]),
+        num_fingers=2,
+        parallel_jaw_gripper=gripper,
+    )
+    flat = ObjectState(TableContact.FLAT, 3, 0)
+    lifted = ObjectState(TableContact.NONE, 0, 0)
+    arguments = (
+        box,
+        [flat, flat, lifted, lifted],
+        [
+            (FingerState(2, False), FingerState(0, False)),
+            (FingerState(2, True), FingerState(0, True)),
+            (FingerState(2, True), FingerState(0, True)),
+            (FingerState(2, True), FingerState(0, True)),
+        ],
+        3,  # knot points per segment
+        np.array([0.0, 0.05, 1.0, 0.0]),
+        np.array([[-0.15, 0.0], [0.15, 0.0]]),
+        np.array([0.0, 0.1, 1.0, 0.0]),
+    )
+    restriction = solve_state_sequence_restriction(
+        *arguments, RelaxationMethod.EQUALITY_COORDINATES, 1
+    )
+    return arguments, restriction
+
+
+@pytest.mark.parametrize("gripper", [GRIPPER, ROTATING_GRIPPER])
+def test_rounding_program_with_gripper_leaves_out_rows_and_keeps_the_solutions(
+    gripper: ParallelJawGripper,
+) -> None:
+    """Checks, for the grasp and lift with a fixed and with a rotating jaw axis, that the rounding
+    program without redundant equalities has fewer equality rows than the full program, and that
+    every constraint of the full program, including the finger continuity at the joints of the
+    segments and the unit circle of the jaw axis that it leaves out, holds at SNOPT's solution."""
+    arguments, restriction = _grasp_and_lift_arguments_and_restriction(gripper)
+    full, _, full_entries = _build_state_sequence_program(*arguments)
+    reduced, _, entries = _build_state_sequence_program(*arguments, omit_redundant_equalities=True)
+    guess = guess_from_knot_points(reduced, entries, restriction.knot_points)
+    full_guess = guess_from_knot_points(full, full_entries, restriction.knot_points)
+    assert len(equality_jacobian(reduced, guess)) < len(equality_jacobian(full, full_guess))
+    # Drake's type stubs reject float arrays where they accept them at run time.
+    result = SnoptSolver().Solve(reduced, guess)  # pyright: ignore[reportArgumentType]
+    assert result.is_success()
+    # Both programs add their variables in the same order, so a value of the variables of the
+    # program without redundant equalities is one of the full program's.
+    assert full.CheckSatisfied(full.GetAllConstraints(), result.GetSolution(), 1e-6)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+def test_rounded_grasp_with_gripper_puts_the_fingers_at_the_jaw_tips() -> None:
+    """Checks SNOPT's plan of the grasp and lift with a parallel-jaw gripper. Each knot point is
+    (p, cos θ, sin θ, x₀, x₁, f₀, f₁, λ₀, …, λ₃, λ_e, p_h, w). At every knot point, finger j is at
+    p_h + sⱼ (w/2) e_x and 0 ≤ w ≤ w̄, the palm width."""
+    solution = _grasp_and_lift_with_gripper(GRIPPER)
+    assert solution.success
+    for z in solution.knot_points:
+        R = np.array([[z[2], -z[3]], [z[3], z[2]]])
+        configuration = z[-3:]
+        assert -1e-6 <= configuration[2] <= GRIPPER.palm_width + 1e-6
+        for j in range(2):
+            np.testing.assert_allclose(
+                z[:2] + R @ z[4 + 2 * j : 6 + 2 * j],
+                jaw_tip_in_world(configuration, j),
+                atol=1e-6,
+            )
+
+
+def test_grasp_without_gripper_has_no_gripper_entries_and_the_cost_with_free_fingers() -> None:
+    """Checks that without a gripper the knot points are (p, cos θ, sin θ, x₀, x₁, f₀, f₁, λ₀, …,
+    λ₃, λ_e), with 4 + 4 + 4 + 8 + 2 entries and no gripper entries, and that SNOPT's cost is
+    12.35484771770908."""
+    solution = _grasp_and_lift_with_gripper(None)
+    assert solution.success
+    assert all(len(z) == 22 for z in solution.knot_points)
+    np.testing.assert_allclose(solution.cost, 12.35484771770908, rtol=1e-6)
+
+
+def test_problem_rejects_a_gripper_without_two_fingers() -> None:
+    """Checks that a problem with a parallel-jaw gripper and one finger raises ValueError, since
+    the gripper has two jaw tips."""
+    with pytest.raises(ValueError, match="A problem with a parallel-jaw gripper has 2 fingers"):
+        dataclasses.replace(_box(), parallel_jaw_gripper=GRIPPER)
+
+
+def test_fixed_jaw_axis_keeps_three_gripper_entries_and_the_cost_of_the_grasp() -> None:
+    """Checks that with rotates=False the knot points end with the 3 entries (p_h, w), and that
+    the rounded cost of the grasp and lift is 12.505597717649167 to a relative 10⁻⁶."""
+    solution = _grasp_and_lift_with_gripper(GRIPPER)
+    assert solution.success
+    assert all(len(z) == 22 + 3 for z in solution.knot_points)
+    np.testing.assert_allclose(solution.cost, 12.505597717649167, rtol=1e-6)
+
+
+@pytest.mark.parametrize("theta_degrees", [0.0, 60.0, 90.0, 150.0])
+def test_jaw_tips_of_a_rotating_jaw_axis_are_on_the_axis_through_the_palm_position(
+    theta_degrees: float,
+) -> None:
+    """With p_h = (0.1, 0.2), w = 0.1 and the jaw axis a = (cos θ_h, sin θ_h), jaw j's tip is
+    p_h + sⱼ 0.05 a, with s₀ = −1 and s₁ = 1. Checks jaw_tip_in_world against these values."""
+    theta = np.radians(theta_degrees)
+    axis = np.array([np.cos(theta), np.sin(theta)])
+    configuration = np.array([0.1, 0.2, 0.1, *axis])
+    for j in range(2):
+        np.testing.assert_allclose(
+            jaw_tip_in_world(configuration, j), np.array([0.1, 0.2]) + JAW_SIGNS[j] * 0.05 * axis
+        )
+
+
+# The box level at p = (0, 0.05), and the rotating gripper with a vertical jaw axis, at
+# p_h = (0, 0.05) and w = 0.13, so that jaw 0's tip is 0.015 below the bottom face and jaw 1's
+# 0.015 above the top face.
+_LEVEL_POSE = np.array([0.0, 0.05, 1.0, 0.0])
+_VERTICAL_CONFIGURATION = np.array([0.0, 0.05, 0.13, 0.0, 1.0])
+
+
+@pytest.mark.parametrize(
+    "j, face, configuration, is_satisfied",
+    [
+        (0, 3, _VERTICAL_CONFIGURATION, True),
+        (1, 1, _VERTICAL_CONFIGURATION, True),
+        (0, 1, _VERTICAL_CONFIGURATION, False),
+        (1, 3, _VERTICAL_CONFIGURATION, False),
+        (1, 1, np.array([0.0, 0.05, 0.13, np.cos(np.pi / 3), np.sin(np.pi / 3)]), True),
+        (1, 1, np.array([0.0, 0.05, 0.13, 1.0, 0.0]), True),
+        (1, 0, np.array([0.0, 0.05, 0.13, np.cos(np.pi / 3), np.sin(np.pi / 3)]), True),
+        (1, 0, np.array([0.0, 0.05, 0.13, np.cos(2 * np.pi / 3), np.sin(2 * np.pi / 3)]), False),
+    ],
+)
+def test_jaw_constraints_with_a_rotating_jaw_axis_keep_the_face_on_the_jaws_inner_side(
+    j: int, face: int, configuration: npt.NDArray[np.float64], is_satisfied: bool
+) -> None:
+    """Puts finger j at the tip of jaw j for the box at _LEVEL_POSE and the rotating gripper's
+    configuration (p_h, w, cos θ_h, sin θ_h), in contact with a face. The inner-side rule is
+    sⱼ aᵀ R nᵢ ≥ 0, with a = (cos θ_h, sin θ_h) and R = I. Checks that the constraints hold only
+    when the rule holds: for a vertical axis, jaw 0 on the bottom face (normal −e_z) and jaw 1 on
+    the top face (normal e_z), for jaw 1 on the top face also at θ_h = 60° and at θ_h = 0, where
+    aᵀ e_z = 0, and for jaw 1 on the right face (normal e_x) at θ_h = 60° but not at θ_h = 120°."""
+    problem = dataclasses.replace(_box(), num_fingers=2, parallel_jaw_gripper=ROTATING_GRIPPER)
+    prog = MathematicalProgram()
+    pose = np.asarray(prog.NewContinuousVariables(4, "pose"), dtype=object)
+    x = np.asarray(prog.NewContinuousVariables(2, "x"), dtype=object)
+    configuration_variables = np.asarray(prog.NewContinuousVariables(5, "gripper"), dtype=object)
+    add_jaw_constraints(
+        prog,
+        problem,
+        j,
+        FingerState(face, True),
+        pose,
+        point_in_world(pose, x),
+        configuration_variables,
+    )
+    finger_B = jaw_tip_in_world(configuration, j) - _LEVEL_POSE[:2]
+    values = {
+        **dict(zip(pose, _LEVEL_POSE)),
+        **dict(zip(x, finger_B)),
+        **dict(zip(configuration_variables, configuration)),
+    }
+    assert _is_satisfied(prog, values) == is_satisfied
+
+
+@pytest.mark.parametrize(
+    "theta_degrees, axis_length, is_satisfied",
+    [
+        (0.0, 1.0, True),
+        (90.0, 1.0, True),
+        (180.0, 1.0, True),
+        (-10.0, 1.0, True),
+        (-90.0, 1.0, True),
+        (-90.0, 0.9, False),
+    ],
+)
+def test_rotating_jaw_axis_angle_can_be_any_angle(
+    theta_degrees: float, axis_length: float, is_satisfied: bool
+) -> None:
+    """Adds the segment's constraints for the box flat on face 3 over 3 knot points with the
+    rotating gripper, and sets every knot point's configuration to p_h = (0, 0.2), w = 0.1 and
+    the jaw axis axis_length (cos θ_h, sin θ_h). Checks that the constraints on the gripper's
+    configuration alone hold for every θ_h with a unit axis, and not for an axis of length
+    0.9."""
+    problem = dataclasses.replace(_box(), num_fingers=2, parallel_jaw_gripper=ROTATING_GRIPPER)
+    prog = MathematicalProgram()
+    state = ObjectState(TableContact.FLAT, 3, 0)
+    variables = add_object_segment_variables(prog, problem, state, 3, None)
+    add_object_segment_constraints(prog, problem, state, variables)
+    gripper_ids = {v.get_id() for v in variables.gripper_configurations.flatten()}
+    constraints = [
+        binding
+        for binding in prog.GetAllConstraints()
+        if all(v.get_id() in gripper_ids for v in binding.variables())
+    ]
+    theta = np.radians(theta_degrees)
+    point = np.zeros(prog.num_vars())
+    for row in variables.gripper_configurations:
+        for variable, value in zip(
+            row, [0.0, 0.2, 0.1, axis_length * np.cos(theta), axis_length * np.sin(theta)]
+        ):
+            point[prog.FindDecisionVariableIndex(variable)] = value
+    is_met = prog.CheckSatisfied(  # pyright: ignore[reportCallIssue]
+        constraints, point, tol=1e-9  # pyright: ignore[reportArgumentType]
+    )
+    assert is_met == is_satisfied
+
+
+def test_rounded_grasp_with_rotating_jaw_axis_puts_the_fingers_at_the_tips() -> None:
+    """Checks SNOPT's plan of the grasp and lift with a rotating jaw axis. Each knot point ends
+    with (p_h, w, cos θ_h, sin θ_h). At every knot point, cos² θ_h + sin² θ_h = 1, 0 ≤ w ≤ w̄
+    and finger j is at p_h + sⱼ (w/2) a, with a = (cos θ_h, sin θ_h). The checks are to 1e-5,
+    about SNOPT's feasibility tolerance."""
+    solution = _grasp_and_lift_with_gripper(ROTATING_GRIPPER)
+    assert solution.success
+    for z in solution.knot_points:
+        R = np.array([[z[2], -z[3]], [z[3], z[2]]])
+        configuration = z[-5:]
+        axis = configuration[3:]
+        np.testing.assert_allclose(axis @ axis, 1.0, atol=1e-5)
+        assert -1e-5 <= configuration[2] <= ROTATING_GRIPPER.palm_width + 1e-5
+        for j in range(2):
+            np.testing.assert_allclose(
+                z[:2] + R @ z[4 + 2 * j : 6 + 2 * j],
+                jaw_tip_in_world(configuration, j),
+                atol=1e-5,
+            )

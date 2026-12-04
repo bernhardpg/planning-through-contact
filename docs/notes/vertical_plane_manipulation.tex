@@ -1302,6 +1302,141 @@ has no such cap. With the elbow range of Section~\ref{sec:joint_limits}, only on
 configurations is in range wherever the tip is in reach, so the distance to the previous knot
 point's configuration never decides which configuration is taken.
 
+\section{A parallel-jaw gripper}
+\label{sec:parallel_jaw}
+
+\paragraph{Model.} Optionally, the two fingers are the tips of the jaws of a parallel-jaw gripper
+whose jaw axis is horizontal. Its configuration at every knot point is $(p_h, w)$, with palm
+position $p_h \in \mathbb{R}^2$ in W and opening $w \in [0, \bar w]$, where $\bar w$ is the
+width of the palm. Let $s_0 = -1$ and
+$s_1 = 1$. Jaw $j$'s tip is at
+\begin{equation}
+  p + R x_j = p_h + s_j \tfrac{w}{2} e_x,
+  \label{eq:jaw_tip}
+\end{equation}
+which is linear in $(p_h, w)$ and bilinear in the object's pose and $x_j$, as the arm's tip
+constraint is. Each tip is a sphere of the finger's radius $r$ with the finger's friction cone and
+contact modes. When jaw $j$ touches face $i$, with outward normal $n_i$ in B, we add
+$s_j (R n_i)_x \ge 0$, which is linear in $(\cos\theta, \sin\theta)$. It says that the contact
+point $p + R x_j - r R n_i$ lies on the half of the tip that faces the other jaw. We bound each entry of
+$p_h$ by the workspace's half width. The cost adds $\rho_p \|p_h' - p_h\|^2 + \rho_w (w' - w)^2$
+for every two consecutive knot points, where $(p_h', w')$ is the configuration at the later one.
+The gripper takes the place of arms and of a hand.
+
+Nothing ties the two jaws' forces to each other. A gripper that holds its opening can push with one
+jaw alone, and the palm then takes the force. With both jaws on the object, it can also add a force
+along the axis. So a constraint that makes the jaws' forces along the axis opposite would remove
+plans that such a gripper can carry out.
+
+The model leaves out these effects. Each tip is a point contact, not a pad, so a jaw touches a face at one
+point. A jaw touches the object only with the inner half of its tip. The model leaves out the jaws above the tips and the palm, so
+no constraint keeps them out of the object or the table. For a level box, the inner half of a tip
+includes its lowest point, so a jaw may touch the bottom face, although the jaw above that tip
+would pass through the box. A plan that does this has both tips below the box, by
+\eqref{eq:jaw_tip}. Neither rounded plan below does this.
+
+In the restriction and in SNOPT, every segment's knot points hold the configuration, and
+consecutive segments share it at their common instant. In the graph, the configuration is among the
+object's variables, as the hand's pose is: the object's vertex sets and the edges hold it, the
+pair sets of finger $j$ hold \eqref{eq:jaw_tip} for jaw $j$ and the inner-side constraint. The object graph of Section~\ref{sec:object_first}
+leaves out the gripper, so its optimal cost is a lower bound on the cost of every plan with the
+gripper, since the gripper's constraints only remove plans and its costs are nonnegative. SNOPT
+starts from the restriction's first moments, which include the configuration.
+
+\paragraph{Results.} The graph with pairs and contact face sets, 2 Mosek threads, $n = 3$, up to 100
+sampled sequences, $\rho = \rho_p = \rho_w = 10$ and $\bar w = 0.35$\,m:
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  & $L$ & $U$ & gap & sequences rounded & Mosek & build \\
+  \hline
+  grasp and lift & 7.716 & 7.716 & 0.0\,\% & 1 of 1 & 4.2\,s & 32\,s \\
+  push over the edge and lift & 4.176 & 4.979 & 16.1\,\% & 3 of 99 & 87.3\,s & 167\,s \\
+\end{tabular}
+\end{center}
+The gap is $(U - L)/U$, and the build time includes the checks of which sets are infeasible.
+Sequences rounded is the number of sequences SNOPT rounds, of the distinct sequences tried: the
+one of largest weight and the sampled ones. The cases are \texttt{grasp\_and\_lift\_box\_with\_parallel\_jaw\_gripper} and
+\texttt{pick\_up\_box\_with\_parallel\_jaw\_gripper}. In grasp and lift, the box ($0.1 \times 0.1$\,m) starts with both tips $0.3$\,m apart at its
+center's height, and is lifted by $0.05$\,m in 4 segments. The graph closes the jaws over three
+segments and grasps and lifts in the last, at $L = U$. With free point fingers instead of the
+gripper, the same graph picks the same sequence at $L = U = 7.655$, so the gripper's costs add
+0.061. In the push over the edge, the box ($0.1 \times 0.1$\,m, $\mu_T = 0.3$, $\mu = 1$) is pushed by jaw 0 on its left face over the table's edge at
+$x = 0.15$ and lifted to $(0.25, 0.1)$ in 6 segments. The best plan slides the box with jaw 0,
+overhangs it, and grasps it with the jaws on its left and right faces in the last segment. SNOPT
+rounds 3 of the 99 sequences. Many sequences put jaw 1 on the bottom face past the edge, and their
+restrictions are infeasible: by \eqref{eq:jaw_tip}, jaw 1 is then at the height of jaw 0, which
+touches the left face above the table. The relaxation holds \eqref{eq:jaw_tip} for each jaw in a
+separate pair set, so no set of it ties the two tips to one height.
+
+In both rounded plans, at every knot point:
+\begin{itemize}
+  \item each finger is within $10^{-9}$\,m of its jaw tip
+  \item $0.13 \le w \le 0.3$
+  \item no tip is in the box or below the table top by more than $10^{-9}$\,m
+  \item every jaw in contact touches with its inner side
+\end{itemize}
+The force and torque balance holds at the last knot point.
+
+\paragraph{A rotating jaw axis.} Optionally, the jaw axis is $a = (\cos\theta_h, \sin\theta_h)$,
+and the configuration at every knot point is $(p_h, w, \cos\theta_h, \sin\theta_h)$, with
+$\cos^2\theta_h + \sin^2\theta_h = 1$, written as the object's rotation is. Jaw $j$'s tip is at
+\begin{equation}
+  p + R x_j = p_h + s_j \tfrac{w}{2} a,
+  \label{eq:jaw_tip_rotating}
+\end{equation}
+whose products $w \cos\theta_h$ and $w \sin\theta_h$ are of degree 2 in the object's variables,
+which hold the configuration. So the moment matrices of the object's variables hold them, as they
+hold the products of the pose. The inner-side constraint becomes $s_j\, a^\top R n_i \ge 0$,
+bilinear in $(\cos\theta_h, \sin\theta_h)$ and $(\cos\theta, \sin\theta)$. The cost adds
+$\rho_a \|a' - a\|^2$ for every two consecutive knot points, as the cost of the object's rotation
+does. With $a = e_x$ fixed, every constraint and cost is the one above, and the two plans above have
+the same $L$ and $U$ as with the model of a fixed jaw axis.
+
+The angle $\theta_h$ covers the whole circle. The angle $\theta_h + \pi$ gives the same tips as
+$\theta_h$ with the jaws swapped. Finger $j$ is the tip of jaw $j$ for the whole plan, with its own
+graph, so the two angles give different plans. The palm is at $p_h + \ell a^\perp$, with $a^\perp$
+the axis turned by $+90^\circ$, so it can be on either side of the tips.
+
+\paragraph{The gripper's size.} The palm is a bar of width $\bar w$ along $a$, centered at
+$p_h + \ell a^\perp$, and jaw $j$ is a bar of length $\ell$ from $p_h + s_j \frac{w}{2} a + \ell
+a^\perp$ on the palm to its tip. The model uses $\bar w$ only in $w \le \bar w$, and does not use
+$\ell$: no constraint keeps the palm or the jaws out of the object or the table. We draw them, and
+count the video frames in which a jaw or the palm crosses the object.
+
+\paragraph{Results with a rotating jaw axis.} The same graph and settings, with $\rho_a = 1$, so
+that turning $a$ by a small angle $\Delta$ costs as much as moving the palm by about
+$\Delta/\sqrt{10}$\,m. With a rotating jaw axis:
+\begin{center}
+\begin{tabular}{lrrrrrr}
+  & $L$ & $U$ & gap & sequences rounded & Mosek & build \\
+  \hline
+  grasp and lift & 7.656 & 8.296 & 7.7\,\% & 1 of 1 & 13.7\,s & 456\,s \\
+  push over the edge and lift & 4.027 & 4.457 & 9.7\,\% & 35 of 93 & 204.4\,s & 863\,s \\
+  card & 0.898 & 1.442 & 37.7\,\% & 18 of 63 & 84.4\,s & 294\,s \\
+\end{tabular}
+\end{center}
+Other jobs ran on the machine during these runs, so the build times are longer than with the
+machine free. In grasp and lift, the plan keeps $\theta_h = 0$, and its $U$ is above the fixed
+axis's 7.716, although every plan with $a = e_x$ is a plan with a rotating axis. In the push over
+the edge, the best plan grasps the box with jaw 0 on its left face and jaw 1 on its bottom face
+past the edge, with the axis turned to $\theta_h = -25^\circ$, which the fixed axis cannot do, and
+its $U$ is below the fixed axis's. In all three rounded plans, at every knot point, each finger is
+within $2 \cdot 10^{-6}$\,m of its jaw tip, $\|a\| = 1$ to $10^{-6}$, and every jaw in contact
+touches with its inner side. The force and torque balance holds at the last knot point.
+
+In the card, \texttt{pick\_up\_card\_with\_parallel\_jaw\_gripper}, the graph picks a sequence
+other than the case's, with jaw 1 as the lower jaw. Its best plan drags the card
+with finger 0 on its top face, and turns the axis to $\theta_h = -90^\circ$ for the pinch, so jaw 1
+is the lower jaw, on the bottom face past the edge.
+
+The jaw length $\ell$ of each box case is the shortest, in steps of 5\,mm from 0.05\,m to 0.1\,m, at
+which no drawn jaw or palm comes within 5\,mm of the box in any video frame of the case's plans,
+or 0.1\,m when no length does. With $\bar w = 0.35$\,m, grasp and lift has $\ell = 0.075$\,m,
+and no jaw or palm crosses the box in its videos. The push over the edge has $\ell = 0.1$\,m, and
+a jaw or the palm crosses the box in 14 of 256 frames with a fixed axis and in 173 with a
+rotating one. In the card's video, with $\bar w = 0.12$\,m and $\ell = 0.1$\,m, a jaw or the palm
+crosses the card in 158 of 256 frames, and a tip goes up to 0.044\,m below the table top.
+
 \section{Limitations}
 
 The sequences of the test cases were chosen by hand. Fingers only stick, finger-finger collisions

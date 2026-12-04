@@ -4,14 +4,17 @@ A trajectory is a list of knot point values, ordered as knot_point_values of
 vertical_plane_manipulation: (p, cos θ, sin θ, x₀, …, f₀, …, λ₀, …, λ_e, λ_w,0, …), with x the
 finger positions and f the finger forces in the object frame, λ the forces at the object's corners,
 λ_e the force at the table's edge point and λ_w the forces of the wall at the object's corners, all
-in the world frame. Then come the hand's pose (h, cos ψ, sin ψ) and, for each finger's arm,
+in the world frame. Then come the parallel-jaw gripper's configuration, (p_h, w) with a fixed jaw
+axis and (p_h, w, cos θ_h, sin θ_h) with a rotating one, with the midpoint p_h of the jaw tips in the world frame,
+opening w and jaw axis angle θ_h, the hand's pose (h, cos ψ, sin ψ) and, for each finger's arm,
 (c₁, s₁, c₂, s₂, cos q₁, sin q₁, cos q₂, sin q₂). Here (c₁, s₁) and (c₂, s₂) are the cosine and sine
 of the angles of link 1 and link 2 from the world frame's x axis, q₁ is the angle of link 1 from the
 x axis of the hand's frame, or of the world frame without a hand, and q₂ is the angle from link 1
 to link 2.
 
-The wall forces are there only when the problem has a wall, the hand's pose only when it has a
-hand, and the entries of the arms only when it has arms.
+The wall forces are there only when the problem has a wall, the gripper's configuration only when
+it has a parallel-jaw gripper, the hand's pose only when it has a hand, and the entries of the arms
+only when it has arms.
 """
 
 from pathlib import Path
@@ -27,12 +30,16 @@ from matplotlib.animation import FuncAnimation, PillowWriter
 from planning_through_contact.geometry.planar.planar_pose import PlanarPose
 from planning_through_contact.planning.planar.multi_finger_pushing import FingerState
 from planning_through_contact.planning.planar.vertical_plane_manipulation import (
+    JAW_SIGNS,
     NUM_ARM_ANGLE_VALUES,
     Hand,
     ObjectState,
+    ParallelJawGripper,
     TableContact,
     TwoLinkArm,
     VerticalPlaneProblem,
+    jaw_axis,
+    jaw_tip_in_world,
 )
 
 GIF_FRAMES_PER_SECOND = 3
@@ -66,6 +73,10 @@ def animate_trajectories(
       nonzero
     - if the problem has arms, each finger's arm as two black links, with a legend entry
     - if the problem has a hand, the hand as a gray rectangle, with a legend entry
+    - if the problem has a parallel-jaw gripper, its jaws and palm as black bars and the midpoint
+      of its jaw tips as a black dot, each with a legend entry. The palm is a bar of width w̄ along
+      the jaw axis a, centered at p_h + ℓ a⊥, where p_h is the midpoint, ℓ the jaw length and a⊥
+      the jaw axis turned by +90°. Jaw j goes from its tip t_j to t_j + ℓ a⊥.
     - for each contact, its friction cone shaded and its force as a red arrow
 
     Values are drawn as they are, so an object with cos²θ + sin²θ < 1 is drawn distorted.
@@ -154,7 +165,10 @@ def _draw_knot_point(
     if problem.hand is not None:
         hand_corners_W = layout.hand_corners_in_world(z, problem.hand)
         ax.fill(hand_corners_W[:, 0], hand_corners_W[:, 1], color="0.6", label="hand")
-    if problem.arms is not None:
+    if problem.parallel_jaw_gripper is not None:
+        configuration = layout.gripper_configuration(z)
+        _draw_parallel_jaw_gripper(ax, problem.parallel_jaw_gripper, configuration)
+    if problem.arms is not None or problem.parallel_jaw_gripper is not None:
         ax.legend(loc="upper left", fontsize=7)
 
     for j, state in enumerate(finger_states):
@@ -208,6 +222,24 @@ def _draw_force(ax: plt.Axes, point: npt.NDArray[np.float64], force: npt.NDArray
         ax.arrow(point[0], point[1], arrow[0], arrow[1], color="tab:red", width=0.002, length_includes_head=True)
 
 
+
+def _draw_parallel_jaw_gripper(
+    ax: plt.Axes, gripper: ParallelJawGripper, configuration: npt.NDArray[np.float64]
+) -> None:
+    """Draws the jaws and the palm of the gripper as black bars, and the midpoint p_h of its jaw
+    tips as a black dot, for its configuration (p_h, w) or (p_h, w, cos θ_h, sin θ_h)."""
+    axis = jaw_axis(configuration)
+    # a⊥, the jaw axis turned by +90°.
+    normal = np.array([-axis[1], axis[0]])
+    palm_center = configuration[:2] + gripper.jaw_length * normal
+    palm = np.array([palm_center - gripper.palm_width / 2 * axis, palm_center + gripper.palm_width / 2 * axis])
+    ax.plot(palm[:, 0], palm[:, 1], color="black", lw=3, label="palm")
+    for j in range(len(JAW_SIGNS)):
+        tip = jaw_tip_in_world(configuration, j)
+        jaw = np.array([tip, tip + gripper.jaw_length * normal])
+        ax.plot(jaw[:, 0], jaw[:, 1], color="black", lw=1.5, label="jaws" if j == 0 else None)
+    ax.plot(*configuration[:2], "o", color="black", ms=4, label="midpoint of the jaw tips")
+
 class _Layout:
     """Reads the entries of a knot point value vector, ordered as knot_point_values."""
 
@@ -216,6 +248,11 @@ class _Layout:
         self.num_corners = problem.num_faces
         self.has_wall = problem.wall is not None
         self.has_hand = problem.hand is not None
+        self.num_gripper_entries = (
+            0
+            if problem.parallel_jaw_gripper is None
+            else problem.parallel_jaw_gripper.num_configuration_entries
+        )
 
     def finger_in_world(self, z: npt.NDArray[np.float64], j: int) -> npt.NDArray[np.float64]:
         """Returns p + R xⱼ."""
@@ -237,9 +274,21 @@ class _Layout:
         start = 6 + 4 * self.num_fingers + 2 * self.num_corners + 2 * c
         return z[start : start + 2]
 
-    def hand_pose(self, z: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        """Returns the hand's pose (h, cos ψ, sin ψ), the 4 entries after the wall forces."""
+    def gripper_configuration(self, z: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Returns the gripper's configuration, the entries after the wall forces."""
         start = 6 + 4 * self.num_fingers + 2 * self.num_corners + self._num_wall_force_entries()
+        return z[start : start + self.num_gripper_entries]
+
+    def hand_pose(self, z: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        """Returns the hand's pose (h, cos ψ, sin ψ), the 4 entries after the gripper's
+        configuration."""
+        start = (
+            6
+            + 4 * self.num_fingers
+            + 2 * self.num_corners
+            + self._num_wall_force_entries()
+            + self.num_gripper_entries
+        )
         return z[start : start + 4]
 
     def hand_corners_in_world(
